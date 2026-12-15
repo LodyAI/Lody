@@ -110,11 +110,21 @@ pub fn is_machine_pairing_credential(credential: &str) -> bool {
 
 pub(crate) fn derive_convex_site_url(convex_url: &str) -> String {
     let trimmed = convex_url.trim().trim_end_matches('/');
-    if trimmed.contains(".convex.cloud") {
-        trimmed.replace(".convex.cloud", ".convex.site")
-    } else {
-        trimmed.to_string()
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str().map(str::to_owned)
+            && let Some(stem) = host.strip_suffix(".convex.cloud")
+            && parsed
+                .set_host(Some(&format!("{stem}.convex.site")))
+                .is_ok()
+        {
+            parsed.set_path("");
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return parsed.to_string().trim_end_matches('/').to_string();
+        }
+        return trimmed.to_string();
     }
+    trimmed.to_string()
 }
 
 fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
@@ -256,9 +266,7 @@ pub fn resolve_cloud_auth_endpoints(
         .or_else(|| auth_site_url.clone())
         .or_else(|| server_url.clone())
         .unwrap_or_else(|| fallback.clone());
-    let site_url = auth_site_url
-        .or_else(|| server_url.clone())
-        .unwrap_or_else(|| derive_convex_site_url(&convex_url));
+    let site_url = auth_site_url.unwrap_or_else(|| derive_convex_site_url(&convex_url));
     let mut network = discovery_network;
     if network.https_proxy.as_deref().is_none_or(str::is_empty) {
         network.https_proxy = env.https_proxy.clone();
@@ -303,11 +311,14 @@ pub fn validate_cli_token_blocking_with_timeout(
             };
         }
     };
-    let url = build_convex_rpc_url(&endpoints.convex_url, "query");
+    // Match TS `validateExistingToken` (`apps/cli/src/lib/auth.ts`): query `{siteUrl}/api/query`
+    // with `{ path, args }` (no `"format": "json"`). On self-hosted profiles where `site_url`
+    // equals `controlApiUrl`, decode either top-level `{ valid, user, userId }` or a Convex
+    // `{ status, value }` envelope seamlessly.
+    let url = build_convex_rpc_url(&endpoints.site_url, "query");
     let mut req = client.post(&url).json(&json!({
         "path": "deviceAuth:validateCliToken",
         "args": { "token": trimmed },
-        "format": "json",
     }));
     if let Some(timeout) = request_timeout {
         req = req.timeout(timeout);
@@ -347,7 +358,7 @@ pub fn validate_cli_token_blocking_with_timeout(
         };
     }
 
-    let env: ConvexEnvelope = match resp.json() {
+    let raw_json: Value = match resp.json() {
         Ok(v) => v,
         Err(err) => {
             return ValidateCliTokenOutcome::Unreachable {
@@ -356,31 +367,50 @@ pub fn validate_cli_token_blocking_with_timeout(
             };
         }
     };
-    if env.status != "success" {
-        let classified = classify_convex_envelope_error(
-            "deviceAuth:validateCliToken",
-            None,
-            None,
-            &env,
-            ErrorCode::UpstreamUnavailable,
-        );
-        let msg = sanitize_secret(&classified.message, trimmed);
-        if classified.kind == PortErrorKind::Unauthorized
-            || classified.kind == PortErrorKind::Forbidden
-        {
-            return ValidateCliTokenOutcome::Invalid { reason: msg };
-        }
-        return ValidateCliTokenOutcome::Unreachable {
-            error_code: classified.code,
-            reason: msg,
+    let val = if raw_json.get("valid").is_some() {
+        raw_json
+    } else if raw_json.get("status").and_then(Value::as_str).is_some() {
+        let env: ConvexEnvelope = match serde_json::from_value(raw_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return ValidateCliTokenOutcome::Unreachable {
+                    error_code: ErrorCode::UpstreamUnavailable,
+                    reason: format!("invalid token validation envelope: {err}"),
+                };
+            }
         };
-    }
-
-    let Some(val) = env.value else {
-        return ValidateCliTokenOutcome::Invalid {
-            reason: "missing token validation payload".to_string(),
+        if env.status != "success" {
+            let classified = classify_convex_envelope_error(
+                "deviceAuth:validateCliToken",
+                None,
+                None,
+                &env,
+                ErrorCode::UpstreamUnavailable,
+            );
+            let msg = sanitize_secret(&classified.message, trimmed);
+            if classified.kind == PortErrorKind::Unauthorized
+                || classified.kind == PortErrorKind::Forbidden
+            {
+                return ValidateCliTokenOutcome::Invalid { reason: msg };
+            }
+            return ValidateCliTokenOutcome::Unreachable {
+                error_code: classified.code,
+                reason: msg,
+            };
+        }
+        let Some(val) = env.value else {
+            return ValidateCliTokenOutcome::Invalid {
+                reason: "missing token validation payload".to_string(),
+            };
+        };
+        val
+    } else {
+        return ValidateCliTokenOutcome::Unreachable {
+            error_code: ErrorCode::UpstreamUnavailable,
+            reason: "malformed validateCliToken payload: missing valid/status field".to_string(),
         };
     };
+
     let parsed: ValidateTokenValueRaw = match serde_json::from_value(val) {
         Ok(v) => v,
         Err(err) => {
@@ -409,9 +439,11 @@ pub fn validate_cli_token_blocking_with_timeout(
             reason: "validateCliToken returned valid=true without userId".to_string(),
         };
     };
+    let user_obj_id = non_empty_trimmed(user_raw.as_ref().and_then(|u| u.id.as_deref()))
+        .unwrap_or_else(|| user_id.clone());
     ValidateCliTokenOutcome::Valid {
         user: ValidatedUser {
-            id: user_id.clone(),
+            id: user_obj_id,
             email: non_empty_trimmed(user_raw.as_ref().and_then(|u| u.email.as_deref())),
             name: non_empty_trimmed(user_raw.as_ref().and_then(|u| u.name.as_deref())),
         },

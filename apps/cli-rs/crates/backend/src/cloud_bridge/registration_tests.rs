@@ -156,28 +156,29 @@ async fn fake_query(State(st): State<Arc<FakeCloudState>>, Json(body): Json<Valu
         .unwrap_or("");
 
     if path == "deviceAuth:validateCliToken" {
+        assert!(
+            body.get("format").is_none(),
+            "site validateCliToken must match TS payload without 'format': {body}"
+        );
         if st.validate_unavailable.load(Ordering::SeqCst) {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "status": "error", "errorMessage": "Server unavailable" })),
+                Json(json!({ "error": "Server unavailable" })),
             )
                 .into_response();
         }
         if st.valid_tokens.lock().contains(tok) {
             let uid = st.user_id.lock().clone();
             return Json(json!({
-                "status": "success",
-                "value": {
-                    "valid": true,
-                    "userId": uid,
-                    "user": { "id": uid, "email": "dev@lody.test", "name": "Dev" }
-                }
+                "valid": true,
+                "userId": uid,
+                "user": { "id": uid, "email": "dev@lody.test", "name": "Dev" }
             }))
             .into_response();
         }
         return Json(json!({
-            "status": "success",
-            "value": { "valid": false, "reason": "invalid_token" }
+            "valid": false,
+            "reason": "invalid_token"
         }))
         .into_response();
     }
@@ -1440,4 +1441,492 @@ async fn presence_token_refresh_failure_marks_degraded_without_closing_link() {
     assert_eq!(diag_ok.connection_state, "connected");
     assert!(diag_ok.workspaces[0].online);
     handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() {
+    use crate::cloud_auth::{derive_convex_site_url, validate_cli_token_blocking};
+
+    assert_eq!(
+        derive_convex_site_url("https://happy-otter-123.convex.cloud/sub"),
+        "https://happy-otter-123.convex.site"
+    );
+    assert_eq!(
+        derive_convex_site_url("https://self.example.com"),
+        "https://self.example.com"
+    );
+
+    let env_derived = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some("https://happy-otter-123.convex.cloud".to_string()),
+        auth_site_url: None,
+        server_url: Some("https://api.lody.ai".to_string()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let tmp_ep = tempfile::tempdir().unwrap();
+    let derived_ep = resolve_cloud_auth_endpoints(
+        tmp_ep.path(),
+        &env_derived,
+        None,
+        BackendNetworkPolicy::default(),
+        BackendNetworkPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        derived_ep.convex_url,
+        "https://happy-otter-123.convex.cloud"
+    );
+    assert_eq!(derived_ep.site_url, "https://happy-otter-123.convex.site");
+
+    // Separate Site (Next.js/auth/pairing/streams-token) and Convex (catalog/registration/canUse) servers.
+    let valid_tokens: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    valid_tokens.lock().insert("lody_api_dual_site".to_string());
+    let pairing_tokens: Arc<Mutex<BTreeMap<String, String>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    pairing_tokens.lock().insert(
+        "lody_pair_dual_site".to_string(),
+        "lody_api_dual_site".to_string(),
+    );
+    let site_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let convex_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Start Convex server first so Site can advertise Convex's /ds as gatewayBaseUrl (or its own).
+    let cvx_valid = Arc::clone(&valid_tokens);
+    let cvx_reqs = Arc::clone(&convex_requests);
+    let cvx_registered: Arc<Mutex<BTreeSet<(String, String)>>> =
+        Arc::new(Mutex::new(BTreeSet::new()));
+    let cvx_reg_q = Arc::clone(&cvx_registered);
+    let cvx_reg_m = Arc::clone(&cvx_registered);
+    let cvx_reqs_m = Arc::clone(&convex_requests);
+    let cvx_valid_m = Arc::clone(&valid_tokens);
+
+    let convex_app = Router::new()
+        .route(
+            "/api/query",
+            post(move |Json(body): Json<Value>| {
+                let cvx_reqs = Arc::clone(&cvx_reqs);
+                let cvx_valid = Arc::clone(&cvx_valid);
+                let cvx_reg_q = Arc::clone(&cvx_reg_q);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                    cvx_reqs.lock().push(path.clone());
+                    if path == "deviceAuth:validateCliToken" {
+                        // Exact production failure mode if Rust sends validateCliToken to Convex!
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "status": "error", "errorMessage": "Server Error" })),
+                        )
+                            .into_response();
+                    }
+                    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let tok = args
+                        .get("token")
+                        .or_else(|| args.get("cliToken"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !cvx_valid.lock().contains(tok) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "status": "error" })))
+                            .into_response();
+                    }
+                    match path.as_str() {
+                        "deviceAuth:listMyWorkspacesForCliToken" => Json(json!({
+                            "status": "success",
+                            "value": {
+                                "valid": true,
+                                "userId": "u_dual_site",
+                                "workspaces": [
+                                    { "id": "ws_dual", "name": "Dual", "slug": "dual", "role": "owner" }
+                                ]
+                            }
+                        }))
+                        .into_response(),
+                        "machines:canUseMachineFromCliToken" => {
+                            let ws = args.get("workspaceId").and_then(Value::as_str).unwrap_or("").to_string();
+                            let mid = args.get("machineId").and_then(Value::as_str).unwrap_or("").to_string();
+                            let allowed = cvx_reg_q.lock().contains(&(ws, mid));
+                            Json(json!({
+                                "status": "success",
+                                "value": if allowed { json!({ "allowed": true }) } else { json!({ "allowed": false, "reason": "machine_not_registered" }) }
+                            }))
+                            .into_response()
+                        }
+                        _ => (StatusCode::NOT_FOUND, "unexpected convex query").into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/mutation",
+            post(move |Json(body): Json<Value>| {
+                let cvx_reqs = Arc::clone(&cvx_reqs_m);
+                let cvx_valid = Arc::clone(&cvx_valid_m);
+                let cvx_reg = Arc::clone(&cvx_reg_m);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                    cvx_reqs.lock().push(path.clone());
+                    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let tok = args.get("cliToken").and_then(Value::as_str).unwrap_or("");
+                    if !cvx_valid.lock().contains(tok) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "status": "error" })))
+                            .into_response();
+                    }
+                    if path == "machines:upsertMachineRegistrationFromCliToken" {
+                        let ws = args.get("workspaceId").and_then(Value::as_str).unwrap_or("").to_string();
+                        let mid = args.get("machineId").and_then(Value::as_str).unwrap_or("").to_string();
+                        cvx_reg.lock().insert((ws, mid));
+                        return Json(json!({
+                            "status": "success",
+                            "value": { "success": true, "existing": false, "sharedWithTeam": false }
+                        }))
+                        .into_response();
+                    }
+                    (StatusCode::NOT_FOUND, "unexpected convex mutation").into_response()
+                }
+            }),
+        );
+    let convex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let convex_addr = convex_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        drop(axum::serve(convex_listener, convex_app).await);
+    });
+    let convex_url = format!("http://{convex_addr}");
+
+    let site_valid_q = Arc::clone(&valid_tokens);
+    let site_reqs_q = Arc::clone(&site_requests);
+    let site_pair_tokens = Arc::clone(&pairing_tokens);
+    let site_reqs_p = Arc::clone(&site_requests);
+    let site_valid_s = Arc::clone(&valid_tokens);
+    let site_reqs_s = Arc::clone(&site_requests);
+
+    let site_app = Router::new()
+        .route(
+            "/api/cli/machine-pairing/exchange",
+            post(move |Json(body): Json<Value>| {
+                let reqs = Arc::clone(&site_reqs_p);
+                let map = Arc::clone(&site_pair_tokens);
+                async move {
+                    reqs.lock().push("pairing_exchange".to_string());
+                    let tok = body.get("token").and_then(Value::as_str).unwrap_or("");
+                    if let Some(api_key) = map.lock().remove(tok) {
+                        Json(json!({ "apiKey": api_key })).into_response()
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid" }))).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/query",
+            post(move |Json(body): Json<Value>| {
+                let reqs = Arc::clone(&site_reqs_q);
+                let valid = Arc::clone(&site_valid_q);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                    reqs.lock().push(path.clone());
+                    if path != "deviceAuth:validateCliToken" {
+                        return (StatusCode::NOT_FOUND, "workspace rpc must hit convex_url").into_response();
+                    }
+                    assert!(
+                        body.get("format").is_none(),
+                        "site validateCliToken must omit format: {body}"
+                    );
+                    let tok = body
+                        .get("args")
+                        .and_then(|a| a.get("token"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if valid.lock().contains(tok) {
+                        // Top-level TS ValidateCliTokenResponseSchema shape (no `{ status, value }`).
+                        Json(json!({
+                            "valid": true,
+                            "userId": "u_dual_site",
+                            "user": { "id": "u_dual_site", "email": "dual@lody.test", "name": "Dual User" }
+                        }))
+                        .into_response()
+                    } else {
+                        Json(json!({ "valid": false, "reason": "revoked_at_site" })).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/loro-streams/token",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let reqs = Arc::clone(&site_reqs_s);
+                let valid = Arc::clone(&site_valid_s);
+                async move {
+                    reqs.lock().push("streams_token".to_string());
+                    let bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .unwrap_or("");
+                    if !valid.lock().contains(bearer) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauth" })))
+                            .into_response();
+                    }
+                    let host = headers
+                        .get(axum::http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("127.0.0.1");
+                    let ws = body.get("workspaceId").and_then(Value::as_str).unwrap_or("");
+                    Json(json!({
+                        "token": format!("streams_tok_{ws}"),
+                        "gatewayBaseUrl": format!("http://{host}"),
+                        "expiresIn": 300
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/ds/{*tail}",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("stream-next-offset", "1"), ("stream-up-to-date", "true")],
+                    Vec::<u8>::new(),
+                )
+            })
+            .post(|| async { (StatusCode::NO_CONTENT, Vec::<u8>::new()) }),
+        );
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_addr = site_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        drop(axum::serve(site_listener, site_app).await);
+    });
+    let site_url = format!("http://{site_addr}");
+
+    let dual_tmp = tempfile::tempdir().unwrap();
+    let dual_env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(convex_url.clone()),
+        auth_site_url: Some(site_url.clone()),
+        server_url: Some(convex_url.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let dual_endpoints = resolve_cloud_auth_endpoints(
+        dual_tmp.path(),
+        &dual_env,
+        None,
+        BackendNetworkPolicy::default(),
+        BackendNetworkPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(dual_endpoints.site_url, site_url);
+    assert_eq!(dual_endpoints.convex_url, convex_url);
+
+    let clock = VirtualClock::new(1_760_000_000_000);
+    let ep_login = dual_endpoints.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        login_with_credential_blocking(
+            &ep_login,
+            "lody_pair_dual_site",
+            "m-dual-1",
+            "DualHost",
+            &clock,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("dual-domain pairing + validateCliToken should succeed");
+    assert_eq!(outcome.user_id, "u_dual_site");
+    assert_eq!(outcome.email.as_deref(), Some("dual@lody.test"));
+    assert_eq!(outcome.name.as_deref(), Some("Dual User"));
+
+    let creds_raw = std::fs::read_to_string(dual_tmp.path().join("credentials.json")).unwrap();
+    let creds: Value = serde_json::from_str(&creds_raw).unwrap();
+    assert_eq!(creds["user"]["id"], "u_dual_site");
+    assert_eq!(creds["user"]["email"], "dual@lody.test");
+    assert_eq!(creds["user"]["name"], "Dual User");
+    assert_eq!(creds["machine"]["machineId"], "m-dual-1");
+    assert_eq!(creds["machine"]["machineName"], "DualHost");
+
+    let session_cfg = CloudSessionConfig::resolve(&dual_env, dual_tmp.path()).unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let convex_client = Arc::new(ConvexAsyncClient::new(session_cfg.clone()).unwrap());
+    let streams = StreamsHttpClient::new(&session_cfg.network).unwrap();
+    let clock_arc: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let roost = Arc::new(
+        RoostTransportCoordinator::new(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            Arc::clone(&clock_arc),
+            Arc::new(|_, _| {}),
+            Arc::new(NoopPushSink),
+            streams.clone(),
+            &session_cfg.network,
+            Arc::clone(&convex_client),
+            "m-dual-1".to_string(),
+        )
+        .unwrap(),
+    );
+    let (coord, handle) = {
+        let root_cancel = CancellationToken::new();
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+        let coord = Arc::new(CloudCoordinator {
+            ctx: RemoteSyncContext {
+                preview_control: None,
+                provider_check: None,
+                data_dir: dual_tmp.path().to_path_buf(),
+                machine_id: "m-dual-1".to_string(),
+                default_machine_name: "DualHost".to_string(),
+                cli_version: "0.1.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_dual_site".to_string(),
+                    machine_name: Some("DualHost".to_string()),
+                    workspaces: vec![RemoteCatalogWorkspace {
+                        workspace_id: "ws_dual".to_string(),
+                        name: "Dual".to_string(),
+                        slug: "dual".to_string(),
+                        role: "owner".to_string(),
+                    }],
+                },
+                sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                local_push_sink: Arc::new(NoopPushSink),
+                room_changed_notifier: Arc::new(|_, _| {}),
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock_arc),
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            session: CloudSessionRuntime::new(
+                convex_client,
+                session_cfg,
+                Some(dual_env.clone()),
+                None,
+                dual_tmp.path().to_path_buf(),
+            ),
+            streams,
+            roost,
+            monitor: CloudMachineMonitor::new(
+                "m-dual-1".to_string(),
+                None,
+                Arc::new(VirtualClock::new(1_760_000_000_000)),
+                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
+            ),
+            presence_instance_id: "pres-dual".to_string(),
+            root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
+            cloud_user_id: Mutex::new("u_dual_site".to_string()),
+            workspace_links: Mutex::new(BTreeMap::new()),
+            sync_machines: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(BTreeMap::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(BTreeMap::from([(
+                "ws_dual".to_string(),
+                "owner".to_string(),
+            )])),
+            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            registration: CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
+            link_ready_tx,
+            _link_ready_rx,
+        });
+        let handle = Arc::new(CloudSyncHandle {
+            coordinator: Arc::clone(&coord),
+            root_cancel,
+            rt: tokio::runtime::Handle::current(),
+        });
+        (coord, handle)
+    };
+    assert!(coord.try_bootstrap_workspace_once("ws_dual").await.unwrap());
+    let diag = handle.cloud_diagnostics().unwrap();
+    assert_eq!(diag.connection_state, "connected");
+    assert!(diag.workspaces[0].online);
+    assert!(
+        site_requests
+            .lock()
+            .iter()
+            .any(|r| r == "deviceAuth:validateCliToken")
+    );
+    assert!(site_requests.lock().iter().any(|r| r == "pairing_exchange"));
+    assert!(site_requests.lock().iter().any(|r| r == "streams_token"));
+    assert!(
+        !convex_requests
+            .lock()
+            .iter()
+            .any(|r| r == "deviceAuth:validateCliToken")
+    );
+    assert!(
+        convex_requests
+            .lock()
+            .iter()
+            .any(|r| r == "machines:upsertMachineRegistrationFromCliToken")
+    );
+    handle.shutdown();
+
+    // Verify self-hosted envelope compatibility (`{ status: "success", value: { valid, user, userId } }`)
+    // plus clear rejection diagnostics when site rejects token.
+    let self_app = Router::new().route(
+        "/api/query",
+        post(|Json(body): Json<Value>| async move {
+            let tok = body
+                .pointer("/args/token")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if tok == "tok_self_env" {
+                Json(json!({
+                    "status": "success",
+                    "value": {
+                        "valid": true,
+                        "userId": "u_self",
+                        "user": { "id": "u_self", "email": "self@lody.test", "name": "Self" }
+                    }
+                }))
+            } else {
+                Json(json!({ "valid": false, "reason": "selfhost_token_expired" }))
+            }
+        }),
+    );
+    let self_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let self_url = format!("http://{}", self_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        drop(axum::serve(self_listener, self_app).await);
+    });
+    let self_ep = crate::cloud_auth::CloudAuthEndpoints {
+        site_url: self_url.clone(),
+        convex_url: self_url,
+        network: BackendNetworkPolicy::default(),
+        effective_data_dir: dual_tmp.path().to_path_buf(),
+        has_isolated_backend_profile: true,
+        server_profile: None,
+    };
+    let ep_ok = self_ep.clone();
+    let self_ok =
+        tokio::task::spawn_blocking(move || validate_cli_token_blocking(&ep_ok, "tok_self_env"))
+            .await
+            .unwrap();
+    assert!(matches!(
+        self_ok,
+        crate::cloud_auth::ValidateCliTokenOutcome::Valid { ref user_id, .. } if user_id == "u_self"
+    ));
+    let ep_bad = self_ep;
+    let self_bad =
+        tokio::task::spawn_blocking(move || validate_cli_token_blocking(&ep_bad, "tok_bad"))
+            .await
+            .unwrap();
+    assert_eq!(
+        self_bad,
+        crate::cloud_auth::ValidateCliTokenOutcome::Invalid {
+            reason: "selfhost_token_expired".to_string()
+        }
+    );
 }

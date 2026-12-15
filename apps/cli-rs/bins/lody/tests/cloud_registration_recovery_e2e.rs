@@ -74,6 +74,10 @@ async fn e2e_query(State(st): State<Arc<E2eFakeCloud>>, Json(body): Json<Value>)
         .unwrap_or("");
 
     if path == "deviceAuth:validateCliToken" {
+        assert!(
+            body.get("format").is_none(),
+            "site validateCliToken must omit 'format': {body}"
+        );
         let delay_ms = st.validate_delay_ms.load(Ordering::SeqCst);
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -81,18 +85,15 @@ async fn e2e_query(State(st): State<Arc<E2eFakeCloud>>, Json(body): Json<Value>)
         if st.valid_tokens.lock().contains(tok) {
             let uid = st.user_id.lock().clone();
             return Json(json!({
-                "status": "success",
-                "value": {
-                    "valid": true,
-                    "userId": uid,
-                    "user": { "id": uid, "email": "e2e@lody.test", "name": "E2E User" }
-                }
+                "valid": true,
+                "userId": uid,
+                "user": { "id": uid, "email": "e2e@lody.test", "name": "E2E User" }
             }))
             .into_response();
         }
         return Json(json!({
-            "status": "success",
-            "value": { "valid": false, "reason": "invalid_token" }
+            "valid": false,
+            "reason": "invalid_token"
         }))
         .into_response();
     }
@@ -980,4 +981,447 @@ async fn doctor_never_reports_online_on_initial_presence_failure_marks_sustained
         &[&human_stdout],
         &["lody_api_key_pres_e2e"],
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_domain_site_auth_and_convex_registration_with_selfhost_compatibility_e2e() {
+    use std::io::Write as _;
+
+    let st = Arc::new(E2eFakeCloud::default());
+    *st.user_id.lock() = "u_dual_e2e".to_string();
+    st.pairing_tokens.lock().insert(
+        "lody_pair_dual_e2e".to_string(),
+        "lody_api_key_dual_e2e".to_string(),
+    );
+    st.valid_tokens
+        .lock()
+        .insert("lody_api_key_dual_e2e".to_string());
+    *st.workspaces.lock() = vec!["ws_dual_live".to_string(), "ws_dual_unreg".to_string()];
+    st.upsert_error_workspaces
+        .lock()
+        .insert("ws_dual_unreg".to_string());
+
+    let site_requests: Arc<parking_lot::Mutex<Vec<String>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let convex_requests: Arc<parking_lot::Mutex<Vec<String>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    // 1. Convex server: hosts catalog/registration/canUse & DS; rejects validateCliToken with 500!
+    let cvx_st_q = Arc::clone(&st);
+    let cvx_reqs_q = Arc::clone(&convex_requests);
+    let cvx_st_m = Arc::clone(&st);
+    let cvx_reqs_m = Arc::clone(&convex_requests);
+    let convex_app = Router::new()
+        .route(
+            "/api/query",
+            post(move |Json(body): Json<Value>| {
+                let st = Arc::clone(&cvx_st_q);
+                let reqs = Arc::clone(&cvx_reqs_q);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    reqs.lock().push(path.to_string());
+                    if path == "deviceAuth:validateCliToken" {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "status": "error", "errorMessage": "Server Error" })),
+                        )
+                            .into_response();
+                    }
+                    e2e_query(State(st), Json(body)).await
+                }
+            }),
+        )
+        .route(
+            "/api/mutation",
+            post(move |Json(body): Json<Value>| {
+                let st = Arc::clone(&cvx_st_m);
+                let reqs = Arc::clone(&cvx_reqs_m);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    reqs.lock().push(path.to_string());
+                    e2e_mutation(State(st), Json(body)).await
+                }
+            }),
+        )
+        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .with_state(Arc::clone(&st));
+    let convex_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind convex");
+    let convex_url = format!("http://{}", convex_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        drop(axum::serve(convex_listener, convex_app).await);
+    });
+
+    // 2. Site server: hosts /api/cli/machine-pairing/exchange, site /api/query (top-level validateCliToken),
+    //    and /api/loro-streams/token (returning convex_url as DS gatewayBaseUrl); rejects catalog/registration!
+    let site_st_p = Arc::clone(&st);
+    let site_reqs_p = Arc::clone(&site_requests);
+    let site_st_q = Arc::clone(&st);
+    let site_reqs_q = Arc::clone(&site_requests);
+    let site_st_s = Arc::clone(&st);
+    let site_reqs_s = Arc::clone(&site_requests);
+    let ds_gateway = convex_url.clone();
+    let site_app = Router::new()
+        .route(
+            "/api/cli/machine-pairing/exchange",
+            post(move |Json(body): Json<Value>| {
+                let st = Arc::clone(&site_st_p);
+                let reqs = Arc::clone(&site_reqs_p);
+                async move {
+                    reqs.lock().push("pairing_exchange".to_string());
+                    e2e_pairing_exchange(State(st), Json(body)).await
+                }
+            }),
+        )
+        .route(
+            "/api/query",
+            post(move |Json(body): Json<Value>| {
+                let st = Arc::clone(&site_st_q);
+                let reqs = Arc::clone(&site_reqs_q);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    reqs.lock().push(path.to_string());
+                    if path != "deviceAuth:validateCliToken" {
+                        return (StatusCode::NOT_FOUND, "convex rpc hit site_url").into_response();
+                    }
+                    assert!(
+                        body.get("format").is_none(),
+                        "site validateCliToken must omit format: {body}"
+                    );
+                    let tok = body
+                        .pointer("/args/token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if st.valid_tokens.lock().contains(tok) {
+                        Json(json!({
+                            "valid": true,
+                            "userId": "u_dual_e2e",
+                            "user": {
+                                "id": "u_dual_e2e",
+                                "email": "dual@lody.test",
+                                "name": "Dual Domain User"
+                            }
+                        }))
+                        .into_response()
+                    } else {
+                        Json(json!({
+                            "valid": false,
+                            "reason": "revoked_at_site"
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/loro-streams/token",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let st = Arc::clone(&site_st_s);
+                let reqs = Arc::clone(&site_reqs_s);
+                let gw = ds_gateway.clone();
+                async move {
+                    reqs.lock().push("streams_token".to_string());
+                    let bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .unwrap_or("");
+                    if !st.valid_tokens.lock().contains(bearer) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "unauthorized" })),
+                        )
+                            .into_response();
+                    }
+                    let ws = body
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    Json(json!({
+                        "token": format!("streams_{ws}"),
+                        "gatewayBaseUrl": gw,
+                        "expiresIn": 300
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind site");
+    let site_url = format!("http://{}", site_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        drop(axum::serve(site_listener, site_app).await);
+    });
+
+    let home = TempDirGuard::new("home-dual");
+    let data_dir = TempDirGuard::new("data-dual");
+    let locks_dir = TempDirGuard::new("locks-dual");
+
+    let run_dual = |args: &[&str], stdin_payload: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lody"));
+        cmd.env_clear()
+            .env("HOME", &home.path)
+            .env("USERPROFILE", &home.path)
+            .env("USER", "lody-e2e")
+            .env("PATH", "/usr/bin:/bin")
+            .env("LODY_PLATFORM", "cloud")
+            .env("LODY_DATA_DIR", &data_dir.path)
+            .env("LODY_LOCKS_DIR", &locks_dir.path)
+            .env("LODY_AUTH_SITE_URL", &site_url)
+            .env("LODY_AUTH_URL", &convex_url)
+            .env("LODY_SERVER_URL", &convex_url)
+            .env("LODY_MCP_HTTP_DISABLED", "1")
+            .env("LODY_LOG_LEVEL", "debug")
+            .args(args);
+        if let Some(payload) = stdin_payload {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn dual lody");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(payload.as_bytes()).expect("write stdin");
+            }
+            child.wait_with_output().expect("wait dual lody")
+        } else {
+            cmd.output().expect("run dual lody")
+        }
+    };
+
+    // 3. Pair & validate across site_url; verify user/machine saved accurately in credentials.json.
+    let login_out = run_dual(
+        &[
+            "login",
+            "--auth-stdin",
+            "--machine-name",
+            "DualBox",
+            "--json",
+        ],
+        Some("lody_pair_dual_e2e\n"),
+    );
+    assert!(
+        login_out.status.success(),
+        "dual login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let login_json: Value = serde_json::from_slice(&login_out.stdout).expect("dual login json");
+    assert_eq!(login_json["userId"], "u_dual_e2e");
+    let machine_id = login_json["machineId"].as_str().unwrap().to_string();
+
+    let creds: Value = serde_json::from_str(
+        &std::fs::read_to_string(data_dir.path.join("credentials.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(creds["user"]["id"], "u_dual_e2e");
+    assert_eq!(creds["user"]["email"], "dual@lody.test");
+    assert_eq!(creds["user"]["name"], "Dual Domain User");
+    assert_eq!(creds["machine"]["machineId"], machine_id);
+    assert_eq!(creds["machine"]["machineName"], "DualBox");
+
+    // 4. Start daemon (`daemon start` preflights site_url!), inspect degraded registration vs online sibling.
+    let start_out = run_dual(&["daemon", "start"], None);
+    assert!(
+        start_out.status.success(),
+        "dual daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    let doc_degraded: Value = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let out = run_dual(&["doctor", "--daemon", "--json"], None);
+            if out.status.success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+                && let Some(ws_list) = val.pointer("/cloud/workspaces").and_then(Value::as_array)
+                && ws_list.iter().any(|w| {
+                    w["workspaceId"] == "ws_dual_live"
+                        && w["state"] == "registered"
+                        && w["online"] == true
+                })
+                && ws_list.iter().any(|w| {
+                    w["workspaceId"] == "ws_dual_unreg"
+                        && w["state"] == "not_registered"
+                        && w["online"] == false
+                })
+            {
+                break val;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for dual-domain doctor diagnostics");
+    assert_eq!(doc_degraded["cloud"]["connectionState"], "degraded");
+
+    // Clear ws_dual_unreg error on convex_url and recover cleanly.
+    st.upsert_error_workspaces.lock().remove("ws_dual_unreg");
+    let reauth = run_dual(
+        &[
+            "login",
+            "--auth",
+            "-",
+            "--machine-name",
+            "DualBox",
+            "--json",
+        ],
+        Some("lody_api_key_dual_e2e\n"),
+    );
+    assert!(reauth.status.success());
+    let reauth_json: Value = serde_json::from_slice(&reauth.stdout).unwrap();
+    assert_eq!(reauth_json["machineId"], machine_id);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let out = run_dual(&["status", "--json"], None);
+            if out.status.success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+                && val
+                    .pointer("/cloud/connectionState")
+                    .and_then(Value::as_str)
+                    == Some("connected")
+                && val
+                    .pointer("/cloud/workspaces")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.len() == 2
+                            && arr
+                                .iter()
+                                .all(|w| w["state"] == "registered" && w["online"] == true)
+                    })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for dual-domain recovery");
+
+    assert!(run_dual(&["daemon", "stop"], None).status.success());
+
+    // Confirm domain separation: validateCliToken ONLY hit site_url, workspace/machine RPC ONLY hit convex_url.
+    assert!(
+        site_requests
+            .lock()
+            .iter()
+            .any(|p| p == "deviceAuth:validateCliToken")
+    );
+    assert!(
+        !convex_requests
+            .lock()
+            .iter()
+            .any(|p| p == "deviceAuth:validateCliToken")
+    );
+    assert!(
+        convex_requests
+            .lock()
+            .iter()
+            .any(|p| p == "machines:upsertMachineRegistrationFromCliToken")
+    );
+
+    // 5. Revoke on site_url -> readable rejection diagnostic, no secret leak.
+    st.valid_tokens.lock().clear();
+    let rej_out = run_dual(&["daemon", "start"], None);
+    assert!(!rej_out.status.success());
+    let rej_err = String::from_utf8_lossy(&rej_out.stderr);
+    assert!(
+        rej_err.contains("Stored cloud credentials were rejected")
+            && rej_err.contains("revoked_at_site"),
+        "expected readable site rejection diagnostic, got: {rej_err}"
+    );
+    assert_secrets_absent_in_logs_and_text(
+        &data_dir.path,
+        &[&rej_err],
+        &["lody_pair_dual_e2e", "lody_api_key_dual_e2e"],
+    );
+
+    // 6. Self-hosted single-origin `--server` compatibility (discovery + Convex envelope validateCliToken).
+    let self_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind selfhost");
+    let self_url = format!("http://{}", self_listener.local_addr().unwrap());
+    let self_origin = self_url.clone();
+    let self_app = Router::new()
+        .route(
+            "/.well-known/lody-configuration",
+            get(move || {
+                let origin = self_origin.clone();
+                async move {
+                    Json(json!({
+                        "schemaVersion": 1,
+                        "instanceId": "selfhost-e2e",
+                        "controlApiUrl": origin,
+                        "authIssuerUrl": origin,
+                        "siteOrigin": origin,
+                        "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/query",
+            post(|Json(body): Json<Value>| async move {
+                let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                let tok = body
+                    .pointer("/args/token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if path == "deviceAuth:validateCliToken" && tok == "lody_self_api_key_1" {
+                    Json(json!({
+                        "status": "success",
+                        "value": {
+                            "valid": true,
+                            "userId": "u_self_e2e",
+                            "user": {
+                                "id": "u_self_e2e",
+                                "email": "self@lody.test",
+                                "name": "Self User"
+                            }
+                        }
+                    }))
+                    .into_response()
+                } else {
+                    Json(json!({ "valid": false, "reason": "invalid_selfhost" })).into_response()
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        drop(axum::serve(self_listener, self_app).await);
+    });
+
+    let self_home = TempDirGuard::new("home-self");
+    let self_data = TempDirGuard::new("data-self");
+    let self_locks = TempDirGuard::new("locks-self");
+    let mut self_cmd = Command::new(env!("CARGO_BIN_EXE_lody"));
+    self_cmd
+        .env_clear()
+        .env("HOME", &self_home.path)
+        .env("USERPROFILE", &self_home.path)
+        .env("USER", "lody-e2e")
+        .env("PATH", "/usr/bin:/bin")
+        .env("LODY_DATA_DIR", &self_data.path)
+        .env("LODY_LOCKS_DIR", &self_locks.path)
+        .env("LODY_MCP_HTTP_DISABLED", "1")
+        .args([
+            "login",
+            "--server",
+            &self_url,
+            "--auth-stdin",
+            "--machine-name",
+            "SelfBox",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = self_cmd.spawn().expect("spawn selfhost login");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(b"lody_self_api_key_1\n")
+            .expect("write selfhost stdin");
+    }
+    let self_out = child.wait_with_output().expect("wait selfhost login");
+    assert!(
+        self_out.status.success(),
+        "selfhost login failed: {}",
+        String::from_utf8_lossy(&self_out.stderr)
+    );
+    let self_json: Value = serde_json::from_slice(&self_out.stdout).expect("selfhost login json");
+    assert_eq!(self_json["userId"], "u_self_e2e");
 }
