@@ -53,6 +53,8 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   which authority the receiving machine applies. Signer preparation, reply verification
   and the receiver all derive from it; a new Machine RPC method must be classified there
   or named local-only. `machine` work stays the machine owner's own membership.
+  `ownerOnly` entries (Sorbet credential/Provider stores and host settings) refuse a
+  shared member with a definite `e2ee_machine_not_owned` before execution on either lane.
   `session` and `project` work may come from a shared member, is authorized against what
   it names and runs as the verified signer, passed beside the signed request, never a
   requested user. `session-read` methods also accept a current, revocable Session read

@@ -1,6 +1,6 @@
 import { isPluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import { daemonLossProbeEnabled } from './e2ee/client-loss-observer';
-import { e2eeFeatureTarget, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
+import { e2eeFeatureTarget, e2eeRpcPolicy, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
 import { ENCRYPTED_ORDINARY_HANDLER_WRITES } from '@lody/loro-streams-rpc';
 import type { EncryptedFeatureContext } from './e2ee/feature-rpc';
 import {
@@ -63,6 +63,13 @@ export class MachineRuntime {
       !context
     )
       throw new Error('e2ee_feature_unavailable');
+    // Owner-only policy entries must execute as this machine's own membership. The
+    // receiver already refuses members fast; this is the last gate before side effects.
+    if (
+      e2eeRpcPolicy(request.method)?.ownerOnly === true &&
+      context?.machineOwner !== true
+    )
+      throw new Error('Verified machine owner required');
     const config = this.options.handlerConfig;
     if (
       !config.encryptedWorkspace ||
