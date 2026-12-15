@@ -460,50 +460,74 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
     assert.equal(preservedEdit.sync, 'synced');
     assert.equal(preservedEdit.node.mentions.length, 2);
 
-    // 4. Outage -> pending -> daemon restart/reconnect -> recovery -> TS peer convergence.
+    // 4. Same-process outage -> pending -> outage clears -> auto-replays to TS peer WITHOUT another edit.
     blockTodayWrites = true;
-    const pendingEdit = await callToday('lody_today_edit', 'edit', {
+    const reconnectPendingEdit = await callToday('lody_today_edit', 'edit', {
       date: rustDate,
       ref: nodeId,
-      text: `Pending offline lody://session/${accessibleSid}?workspace=${wsId} with lody://member/${collabUserId}`,
+      text: `Auto-replayed reconnect lody://session/${accessibleSid}?workspace=${wsId} with lody://member/${collabUserId}`,
       expectText: preservedEdit.node.text,
     });
-    assert.equal(pendingEdit.sync, 'pending');
+    assert.equal(reconnectPendingEdit.sync, 'pending');
+    assert.ok(
+      fs.existsSync(path.join(dataDir, 'today-pending-sync.json')),
+      'Dirty Today pending manifest must be persisted on failure'
+    );
+
+    blockTodayWrites = false;
+    await waitUntil(
+      () => {
+        const nodes = readTodayNodesWithMentions(peerDoc);
+        return (
+          nodes.length === 1 &&
+          nodes[0].rawText === 'Auto-replayed reconnect \uFFFC with \uFFFC' &&
+          nodes[0].mentions.length === 2
+        );
+      },
+      'TS peer automatically received pending Today edit after outage cleared (no follow-up edit)',
+      15_000
+    );
+    await waitUntil(
+      () => !fs.existsSync(path.join(dataDir, 'today-pending-sync.json')),
+      'Dirty Today pending manifest drained after auto-replay',
+      5_000
+    );
+
+    // 5. Outage -> pending -> daemon restart/reconnect -> auto-replays to TS peer WITHOUT another edit.
+    blockTodayWrites = true;
+    const restartPendingEdit = await callToday('lody_today_edit', 'edit', {
+      date: rustDate,
+      ref: nodeId,
+      text: `Auto-replayed restart lody://session/${accessibleSid}?workspace=${wsId}`,
+      expectText: reconnectPendingEdit.node.text,
+      allowDropMentions: true,
+    });
+    assert.equal(restartPendingEdit.sync, 'pending');
+    assert.ok(fs.existsSync(path.join(dataDir, 'today-pending-sync.json')));
 
     await daemon.stop({ preserveTmp: true });
     daemon = null;
     blockTodayWrites = false;
     daemon = await startConnectedDaemon();
 
-    const readAfterRestart = await callToday('lody_today', 'read', { date: rustDate });
-    assert.ok(
-      String(readAfterRestart.nodes[0].text).startsWith('Pending offline '),
-      `Pending edit lost across restart: ${readAfterRestart.nodes[0].text}`
-    );
-    assert.equal(readAfterRestart.nodes[0].mentions.length, 2);
-
-    const recoveredEdit = await callToday('lody_today_edit', 'edit', {
-      date: rustDate,
-      ref: nodeId,
-      text: `Recovered after reconnect lody://session/${accessibleSid}?workspace=${wsId}`,
-      expectText: readAfterRestart.nodes[0].text,
-      allowDropMentions: true,
-    });
-    assert.equal(recoveredEdit.sync, 'synced');
-
     await waitUntil(
       () => {
         const nodes = readTodayNodesWithMentions(peerDoc);
         return (
           nodes.length === 1 &&
-          nodes[0].rawText === 'Recovered after reconnect \uFFFC' &&
+          nodes[0].rawText === 'Auto-replayed restart \uFFFC' &&
           nodes[0].mentions.length === 1 &&
           nodes[0].mentions[0].kind === 'session' &&
           nodes[0].mentions[0].id === accessibleSid
         );
       },
-      'TS peer converged after Rust outage + daemon restart/reconnect',
+      'TS peer automatically received pending Today edit after daemon restart (no follow-up edit)',
       15_000
+    );
+    await waitUntil(
+      () => !fs.existsSync(path.join(dataDir, 'today-pending-sync.json')),
+      'Dirty Today pending manifest drained after restart auto-replay',
+      5_000
     );
   } finally {
     await rustPagePeer?.close().catch(() => {});
@@ -1036,7 +1060,7 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       `From TS E2EE peer [@${collabUserId}](lody://member/${collabUserId})`
     );
 
-    // E2EE outage (503 on Today stream write) -> pending -> daemon restart/reconnect -> synced -> TS peer decrypts.
+    // E2EE outage (503 on Today stream write) -> pending -> daemon restart -> auto-replays WITHOUT another edit -> TS E2EE peer decrypts.
     const pendingDate = '2026-12-16';
     const pendingDocId = `today-${encodeURIComponent(accountId)}-${pendingDate}`;
     const pendingStreamUrl = createLoroStreamUrl({
@@ -1045,39 +1069,23 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       streamId: getLoroStreamIdForDocId(wsId, pendingDocId),
     });
     const pendingPath = new URL(pendingStreamUrl).pathname;
+    // Fail initial push AND any immediate in-process retry before we stop the daemon for restart verification.
+    cloud.failOnce(pendingPath, 503);
     cloud.failOnce(pendingPath, 503);
     const pendingAdd = await callToday('lody_today_edit', 'add', {
       date: pendingDate,
       todo: true,
-      text: `${todayCanary} pending E2EE with lody://member/${collabUserId} on lody://session/${accessibleSid}?workspace=${wsId}`,
+      text: `${todayCanary} pending-restart E2EE with lody://member/${collabUserId} on lody://session/${accessibleSid}?workspace=${wsId}`,
     });
     assert.equal(pendingAdd.ok, true, JSON.stringify(pendingAdd));
     assert.equal(pendingAdd.sync, 'pending');
-    const pendingNodeId = pendingAdd.createdIds[0] as string;
-
-    // Restart Rust daemon against the same sandbox (re-mounting E2EE workspace) after fault clears.
-    await daemonProc.restart();
-    const readAfterE2eeRestart = await waitUntil(
-      async () => {
-        const res = await callToday('lody_today', 'read', { date: pendingDate });
-        return res.ok === true && res.exists === true ? res : null;
-      },
-      'Rust E2EE daemon ready after restart with pending Today page',
-      20_000
-    );
     assert.ok(
-      String(readAfterE2eeRestart.nodes[0].text).includes(`${todayCanary} pending E2EE`),
-      `Pending E2EE add lost across restart: ${readAfterE2eeRestart.nodes[0].text}`
+      fs.existsSync(path.join(sandbox.dataDir, 'today-pending-sync.json')),
+      'Dirty E2EE Today pending manifest must be persisted on failure'
     );
 
-    const recoveredEdit = await callToday('lody_today_edit', 'edit', {
-      date: pendingDate,
-      ref: pendingNodeId,
-      text: `${todayCanary} recovered E2EE with lody://member/${collabUserId} on lody://session/${accessibleSid}?workspace=${wsId}`,
-      expectText: readAfterE2eeRestart.nodes[0].text,
-    });
-    assert.equal(recoveredEdit.ok, true, JSON.stringify(recoveredEdit));
-    assert.equal(recoveredEdit.sync, 'synced');
+    // Restart Rust daemon against the same sandbox (re-mounting E2EE workspace) and do NOT issue any follow-up edit.
+    await daemonProc.restart();
 
     const pendingPeerDoc = new LoroDoc();
     configureTodayMentionStyle(pendingPeerDoc);
@@ -1091,21 +1099,78 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       }),
     });
     try {
-      await pendingPeerCrdt.join();
       await waitUntil(
         async () => {
-          await pendingPeerCrdt.sync();
+          try {
+            await pendingPeerCrdt.sync();
+          } catch {
+            return false;
+          }
           const nodes = readTodayNodesWithMentions(pendingPeerDoc);
           return nodes.some(
             (n: any) =>
-              n.rawText.includes(`${todayCanary} recovered E2EE`) && n.mentions.length === 2
+              n.rawText.includes(`${todayCanary} pending-restart E2EE`) && n.mentions.length === 2
           );
         },
-        'Independent TS E2EE peer decrypted recovered Today edit after outage + restart',
-        15_000
+        'Independent TS E2EE peer automatically decrypted pending Today page after daemon restart (no follow-up edit)',
+        20_000
+      );
+      await waitUntil(
+        () => !fs.existsSync(path.join(sandbox.dataDir, 'today-pending-sync.json')),
+        'Dirty E2EE Today pending manifest drained after restart auto-replay',
+        5_000
       );
     } finally {
       await pendingPeerCrdt.close().catch(() => {});
+    }
+
+    // E2EE in-process outage (single 503) -> pending -> auto-replays WITHOUT another edit -> TS E2EE peer decrypts.
+    const reconnectDate = '2026-12-17';
+    const reconnectDocId = `today-${encodeURIComponent(accountId)}-${reconnectDate}`;
+    const reconnectStreamUrl = createLoroStreamUrl({
+      baseUrl: gatewayBaseUrl,
+      bucketId: 'lody-ec',
+      streamId: getLoroStreamIdForDocId(wsId, reconnectDocId),
+    });
+    cloud.failOnce(new URL(reconnectStreamUrl).pathname, 503);
+    const reconnectAdd = await callToday('lody_today_edit', 'add', {
+      date: reconnectDate,
+      todo: true,
+      text: `${todayCanary} pending-reconnect E2EE with lody://member/${collabUserId}`,
+    });
+    assert.equal(reconnectAdd.ok, true, JSON.stringify(reconnectAdd));
+    assert.equal(reconnectAdd.sync, 'pending');
+
+    const reconnectPeerDoc = new LoroDoc();
+    configureTodayMentionStyle(reconnectPeerDoc);
+    const reconnectPeerCrdt = new LoroStreamsCrdt({
+      streamUrl: reconnectStreamUrl,
+      adapter: createLoroDocAdapter(reconnectPeerDoc),
+      auth: contentToken,
+      e2ee: await makeEncryptedPeerConfig(`doc:${reconnectDocId}`, 'loro', {
+        kind: 'doc',
+        docId: reconnectDocId,
+      }),
+    });
+    try {
+      await waitUntil(
+        async () => {
+          try {
+            await reconnectPeerCrdt.sync();
+          } catch {
+            return false;
+          }
+          const nodes = readTodayNodesWithMentions(reconnectPeerDoc);
+          return nodes.some(
+            (n: any) =>
+              n.rawText.includes(`${todayCanary} pending-reconnect E2EE`) && n.mentions.length === 1
+          );
+        },
+        'Independent TS E2EE peer automatically decrypted pending Today page after in-process outage (no follow-up edit)',
+        20_000
+      );
+    } finally {
+      await reconnectPeerCrdt.close().catch(() => {});
     }
 
     // Zero plaintext leaks on the fake E2EE server!
