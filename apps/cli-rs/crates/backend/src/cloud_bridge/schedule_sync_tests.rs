@@ -234,6 +234,7 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
         retained_observers: Mutex::new(BTreeMap::new()),
         bootstrap_inflight: Mutex::new(BTreeSet::new()),
         known_cloud_workspaces: Mutex::new(BTreeMap::new()),
+        e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         active_session_presence: Mutex::new(BTreeMap::new()),
         presence_states: Mutex::new(BTreeMap::new()),
         link_ready_tx,

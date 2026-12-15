@@ -157,6 +157,7 @@ struct CloudCoordinator {
     retained_observers: Mutex<BTreeMap<String, BTreeSet<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
+    e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
     link_ready_tx: tokio::sync::watch::Sender<u64>,
@@ -432,8 +433,10 @@ impl CloudCoordinator {
             .into_iter()
             .map(|workspace| (workspace.workspace_id, workspace.role))
             .collect();
+        let e2ee_roles = self.e2ee_workspace_roles.read().clone();
         for id in self.e2ee_unlocked_workspace_ids() {
-            desired.entry(id).or_default();
+            let role = e2ee_roles.get(&id).cloned().unwrap_or_default();
+            desired.entry(id).or_insert(role);
         }
         let removed: Vec<String> = {
             let mut known = self.known_cloud_workspaces.lock();

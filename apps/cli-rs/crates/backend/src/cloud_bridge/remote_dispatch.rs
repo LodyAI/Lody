@@ -178,13 +178,26 @@ impl CloudCoordinator {
     }
 
     pub(super) fn authorize_today_write(&self, ws: &str) -> PortResult<()> {
-        let roles = self.known_cloud_workspaces.lock();
-        if !roles.get(ws).is_some_and(|role| {
+        let is_writable_role = |role: &str| {
             !matches!(
                 role.trim().to_ascii_lowercase().as_str(),
                 "" | "guest" | "viewer" | "read_only" | "readonly"
             )
-        }) {
+        };
+        let known_role = self.known_cloud_workspaces.lock().get(ws).cloned();
+        let allowed = match known_role.as_deref() {
+            Some(role) if !role.trim().is_empty() => is_writable_role(role),
+            _ if self.workspace_stream_mode(ws)
+                == crate::cloud_link::WorkspaceStreamMode::Encrypted =>
+            {
+                self.e2ee_workspace_roles
+                    .read()
+                    .get(ws)
+                    .is_some_and(|role| is_writable_role(role))
+            }
+            _ => false,
+        };
+        if !allowed {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "Workspace does not allow Today edits",
