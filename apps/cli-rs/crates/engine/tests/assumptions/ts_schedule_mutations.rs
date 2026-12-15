@@ -1147,54 +1147,42 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         .unwrap()
         .expect("expected seeded executable registry row");
 
-    // 1) Switching trigger to manual, switching destination to own_session, or adding unsupported
-    //    agent.memory must reject with Unavailable and zero writes while keeping the executable
-    //    interval schedule intact.
-    let mut manual_edit = executable_draft.clone();
-    manual_edit["trigger"] = json!({ "kind": "manual" });
-
-    let mut own_sess_edit = executable_draft.clone();
-    own_sess_edit["destination"] = json!({ "kind": "own_session", "epoch": 0 });
-
+    // 1) Unsupported fields (agent.memory) must reject with Unavailable and zero writes while
+    //    keeping the executable interval schedule intact.
     let mut agent_memory_edit = executable_draft.clone();
     agent_memory_edit["agent"] = json!({
         "agentConfigId": "agent_codex",
         "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
     });
 
-    for (req_id, bad_draft) in [
-        ("req_edit_manual", manual_edit.clone()),
-        ("req_edit_own_sess", own_sess_edit),
-        ("req_edit_agent_memory", agent_memory_edit),
-    ] {
-        assert_eq!(
-            repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable,
-            "ineligible edit {req_id} must fail closed"
-        );
-        let Ok(RpcResult::DocSnapshot {
-            value: doc_after_wire,
-            ..
-        }) = hub.engine().execute(ClientRequest::DocRead {
-            namespace: ws.0.clone(),
-            room: RoomKey::doc("schedule-sched_exec_1"),
-            path: WirePath(Default::default()),
-        })
-        else {
-            panic!("expected doc to remain readable after {req_id}");
-        };
-        assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
-        let row_after = hub
-            .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
-            .unwrap()
-            .expect("expected registry row to remain readable");
-        assert_eq!(row_after, row_before);
-        let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
-        assert_eq!(still_exec.len(), 1);
-        assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
-    }
+    let (req_id, bad_draft) = ("req_edit_agent_memory", agent_memory_edit.clone());
+    assert_eq!(
+        repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable,
+        "ineligible edit {req_id} must fail closed"
+    );
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_after_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_exec_1"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected doc to remain readable after {req_id}");
+    };
+    assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
+    let row_after = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+        .unwrap()
+        .expect("expected registry row to remain readable");
+    assert_eq!(row_after, row_before);
+    let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(still_exec.len(), 1);
+    assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
 
     // 2) Title-only edit preserves execution eligibility: succeeds and stays in list_ts_executable_schedules.
     let mut title_only_edit = executable_draft.clone();
@@ -1231,7 +1219,7 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
     );
     assert_eq!(exec_after_title[0].record.activation_id, "req_edit_title");
 
-    // 3) Paused schedule can still be edited into non-executable forms (manual, etc.) and stays paused.
+    // 3) Paused schedule can still be edited into non-executable forms (agent.memory) and stays paused.
     clock.advance_ms(1_000);
     assert!(
         repo.pause_schedule(&ws, None, &owner, "sched_exec_1", "req_pause_exec")
@@ -1242,12 +1230,12 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         &ws,
         &owner,
         "sched_exec_1",
-        "req_paused_manual",
-        &manual_edit,
+        "req_paused_memory",
+        &agent_memory_edit,
     )
     .unwrap();
-    let paused_manual = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
-    assert!(!paused_manual.enabled);
+    let paused_memory = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(!paused_memory.enabled);
     assert!(
         repo.list_ts_executable_schedules(&ws, 10, 0)
             .unwrap()
@@ -1463,22 +1451,15 @@ fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
         assert_eq!(exec.len(), 1);
         assert_eq!(exec[0].record.activation_id, "req_resume_b2");
 
-        // 4) Negative gates: unsupported fields / cloud / e2ee / unregistered owner fail closed
-        //    with zero partial writes on both create and paused resume.
-        let mut manual_draft = executable_draft.clone();
-        manual_draft["trigger"] = json!({ "kind": "manual" });
-        let mut own_sess_draft = executable_draft.clone();
-        own_sess_draft["destination"] = json!({ "kind": "own_session", "epoch": 0 });
+        // 4) Negative gates: unsupported fields (agent.memory) / cloud / e2ee / unregistered owner
+        //    fail closed with zero partial writes on both create and paused resume.
         let mut memory_draft = executable_draft.clone();
         memory_draft["agent"] = json!({
             "agentConfigId": "agent_codex",
             "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
         });
 
-        for (idx, bad_draft) in [manual_draft, own_sess_draft, memory_draft]
-            .into_iter()
-            .enumerate()
-        {
+        for (idx, bad_draft) in [memory_draft].into_iter().enumerate() {
             let sid = format!("sched_bad_sub_{idx}");
             assert_eq!(
                 repo.create_schedule(&ws, &owner, &sid, &format!("r_bad_{idx}"), &bad_draft)
@@ -2178,4 +2159,252 @@ fn ts_half_written_resume_allows_pause_and_delete_when_admission_revoked_while_b
                 .is_none()
         );
     }
+}
+
+#[test]
+fn ts_schedule_create_edit_request_run_supports_own_existing_manual_and_message() {
+    use lody_ports::VirtualClock;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let data_dir = temp_dir.path().to_path_buf();
+    let ws = WorkspaceId("lw_ts_msgs_targets".to_string());
+    let mid = MachineId("m_ts_msgs_1".to_string());
+    let owner = UserId("local:owner_1".to_string());
+    let stranger = UserId("local:stranger_2".to_string());
+    seed_pure_local_origin_files(&data_dir, &ws, &mid, &owner);
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let meta_room = RoomKey::meta();
+    let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "agent_codex"],
+        &json!({ "id": "agent_codex", "machineId": mid.0, "cliType": "codex" }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["e", &format!("machine-{}", mid.0)],
+        &json!(true),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &format!("machine-{}", mid.0), "ownerUserId"],
+        &json!(owner.0),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &format!("machine-{}", mid.0), "id"],
+        &json!(mid.0),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["e", "session-existing_live"],
+        &json!(true),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", "session-existing_live", "id"],
+        &json!("existing_live"),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", "session-existing_live", "userId"],
+        &json!(owner.0),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", "session-existing_live", "machineId"],
+        &json!(mid.0),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", "session-existing_live", "agentConfigId"],
+        &json!("agent_codex"),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["e", "session-existing_deleted"],
+        &json!(false),
+    )
+    .unwrap();
+
+    let clock = Arc::new(VirtualClock::new(1_776_100_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    // 1) `create_schedule` with `own_session` + omitted `mcpServerIds` + `cron` succeeds and is executable.
+    let own_cron_draft = json!({
+        "title": "Own Cron",
+        "trigger": { "kind": "cron", "expression": "*/15 * * * *", "timeZone": "UTC" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "own_session", "epoch": 2 },
+        "machineId": mid.0,
+        "agent": { "agentConfigId": "agent_codex" },
+        "prompt": "Run own cron check"
+    });
+    repo.create_schedule(&ws, &owner, "sched_own_cron", "req_own_1", &own_cron_draft)
+        .unwrap();
+    let exec_own = repo
+        .get_ts_executable_schedule(&ws, "sched_own_cron")
+        .unwrap()
+        .expect("own_session + cron without mcpServerIds should be executable");
+    assert_eq!(
+        exec_own.record.destination,
+        lody_ports::ScheduleDestination::OwnSession { epoch: 2 }
+    );
+    assert!(exec_own.message_payload.is_none());
+
+    // 2) Deleted destination session or existing_session + project must fail closed.
+    let mut bad_deleted_dest = json!({
+        "title": "Once Deleted Target",
+        "trigger": { "kind": "once", "at": "2026-04-12T10:05:00.000Z" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "existing_session", "sessionId": "existing_deleted" },
+        "machineId": mid.0,
+        "agent": { "agentConfigId": "agent_codex" },
+        "prompt": "Hello"
+    });
+    assert_eq!(
+        repo.create_schedule(
+            &ws,
+            &owner,
+            "sched_del_dest",
+            "req_del_d",
+            &bad_deleted_dest
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::InvalidInput
+    );
+    bad_deleted_dest["destination"] =
+        json!({ "kind": "existing_session", "sessionId": "existing_live" });
+    bad_deleted_dest["project"] = json!({ "kind": "local", "localProjectId": "proj_1" });
+    assert_eq!(
+        repo.create_schedule(
+            &ws,
+            &owner,
+            "sched_bad_proj",
+            "req_bad_p",
+            &bad_deleted_dest
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::InvalidInput
+    );
+
+    // 3) `once` + `existing_session` + `messageVersion: 1` (attachment-only, empty authored prompt) persists `message`.
+    let msg_draft = json!({
+        "title": "Attachment Only",
+        "trigger": { "kind": "once", "at": "2026-04-12T10:05:00.000Z" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "existing_session", "sessionId": "existing_live" },
+        "machineId": mid.0,
+        "agent": { "agentConfigId": "agent_codex" },
+        "prompt": "",
+        "messageVersion": 1,
+        "message": {
+            "inputBlocks": [{
+                "type": "image",
+                "imageId": "img_1",
+                "mimeType": "image/png",
+                "sizeBytes": 128,
+                "transport": "local",
+                "machineId": mid.0,
+                "localImageId": "img_1"
+            }],
+            "rolePromptPrefix": "Act concisely.",
+            "agentRoleId": "role_reviewer",
+            "agentRoleRevision": 3,
+            "agentRoleSnapshot": { "name": "Reviewer" }
+        }
+    });
+    repo.create_schedule(&ws, &owner, "sched_msg_1", "req_msg_1", &msg_draft)
+        .unwrap();
+    let exec_msg = repo
+        .get_ts_executable_schedule(&ws, "sched_msg_1")
+        .unwrap()
+        .expect("scheduled message with image block and empty prompt must be executable");
+    assert_eq!(exec_msg.record.prompt_text, "");
+    let saved_msg = exec_msg
+        .message_payload
+        .as_ref()
+        .expect("message payload must be preserved in schedule doc");
+    assert_eq!(saved_msg["rolePromptPrefix"], "Act concisely.");
+    assert_eq!(saved_msg["agentRoleId"], "role_reviewer");
+
+    // 4) `manual` schedule + `request_run` persists manual trigger entry and supports paused run lookup.
+    let manual_draft = json!({
+        "title": "Manual Check",
+        "trigger": { "kind": "manual" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "own_session", "epoch": 1 },
+        "machineId": mid.0,
+        "agent": { "agentConfigId": "agent_codex" },
+        "prompt": "Manual run prompt"
+    });
+    repo.create_schedule(&ws, &owner, "sched_manual_1", "req_man_init", &manual_draft)
+        .unwrap();
+    assert!(
+        repo.pause_schedule(&ws, None, &owner, "sched_manual_1", "req_man_pause")
+            .unwrap()
+    );
+    assert_eq!(
+        repo.request_run(&ws, &stranger, "sched_manual_1", "req_run_1")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Forbidden
+    );
+    clock.advance_ms(2_000);
+    repo.request_run(&ws, &owner, "sched_manual_1", "req_run_1")
+        .unwrap();
+    let reqs = repo.list_ts_manual_run_requests(&ws).unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].schedule_id, "sched_manual_1");
+    assert_eq!(reqs[0].manual_run_id, "req_run_1");
+    assert_eq!(reqs[0].activation_id, "req_man_pause");
+    assert!(
+        repo.get_ts_executable_schedule(&ws, "sched_manual_1")
+            .unwrap()
+            .is_none(),
+        "disabled schedule excluded from auto-planning"
+    );
+    let paused_for_manual = repo
+        .get_ts_executable_schedule_for_run(&ws, "sched_manual_1", true)
+        .unwrap()
+        .expect("manual run resolves disabled schedule when activation matches");
+    assert!(!paused_for_manual.record.enabled);
+
+    // Tombstoned schedule cannot receive `request_run`.
+    repo.delete_schedule(&ws, &owner, "sched_manual_1").unwrap();
+    assert_eq!(
+        repo.request_run(&ws, &owner, "sched_manual_1", "req_run_2")
+            .unwrap_err()
+            .kind,
+        PortErrorKind::NotFound
+    );
 }

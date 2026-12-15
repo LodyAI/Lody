@@ -310,6 +310,12 @@ pub enum AppCommand {
         invoking_session_id: Option<SessionId>,
         schedule_id: String,
     },
+    RunSchedule {
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+        request_id: String,
+    },
     AutomationRegister {
         workspace_id: WorkspaceId,
         invoking_session_id: Option<SessionId>,
@@ -410,6 +416,7 @@ impl AppCommand {
             | Self::EditSchedule { workspace_id, .. }
             | Self::ResumeSchedule { workspace_id, .. }
             | Self::DeleteSchedule { workspace_id, .. }
+            | Self::RunSchedule { workspace_id, .. }
             | Self::AutomationRegister { workspace_id, .. }
             | Self::AutomationRun { workspace_id, .. }
             | Self::AutomationConfigure { workspace_id, .. }
@@ -1030,7 +1037,8 @@ pub fn enforce_command_policy(
             AppCommand::CreateSchedule { .. }
             | AppCommand::EditSchedule { .. }
             | AppCommand::ResumeSchedule { .. }
-            | AppCommand::DeleteSchedule { .. } => {
+            | AppCommand::DeleteSchedule { .. }
+            | AppCommand::RunSchedule { .. } => {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "Schedule enablement requires a human action",

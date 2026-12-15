@@ -1254,3 +1254,323 @@ async fn github_project_fails_closed_when_local_or_unauthorized_and_uses_worktre
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn explicit_mcp_with_existing_session_and_manual_run() {
+    let env = TestEnv::new_pure_local("lw_mcp_existing_manual", "local:owner-combo");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-combo-1");
+
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", env.ws.0, env.mid.0),
+    };
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &mf_room,
+        vec![(
+            vec![json!("acpCapability"), json!("cfg-combo-1")],
+            json!({
+                "modes": [{ "id": "agent", "name": "Agent" }],
+                "models": [{ "modelId": "gpt-5", "name": "GPT-5" }],
+                "configOptions": []
+            }),
+        )],
+    );
+
+    // Seed an existing Loro session with a prior turn that used `mcp-session-old`.
+    let existing_sid = "sess-existing-combo-1";
+    let sess_room = format!("session-{existing_sid}");
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &DataPlaneRoom::Meta,
+        vec![
+            (vec![json!("e"), json!(sess_room)], json!(true)),
+            (
+                vec![json!("m"), json!(sess_room), json!("id")],
+                json!(existing_sid),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("userId")],
+                json!(env.owner),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("machineId")],
+                json!(env.mid.0),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("agentConfigId")],
+                json!("cfg-combo-1"),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("historyBackend")],
+                json!("loro"),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("isArchived")],
+                json!(false),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("lastHandledUserMsgId")],
+                json!("prior-turn-1"),
+            ),
+            (
+                vec![json!("m"), json!(sess_room), json!("latestUserMsgId")],
+                json!("prior-turn-1"),
+            ),
+        ],
+    );
+    let prior_doc = LoroDoc::new();
+    let history = prior_doc.get_list("history");
+    let prior_turn: loro::LoroValue = serde_json::from_value(json!({
+        "id": "prior-turn-1",
+        "role": "user",
+        "status": "handled",
+        "items": [{ "type": "text", "text": "prior" }],
+        "inputConfig": { "mcpServerIds": ["mcp-session-old"] },
+        "finished": true
+    }))
+    .unwrap();
+    history.push(prior_turn).unwrap();
+    prior_doc.commit();
+    hub.import_room_delta(
+        &env.ws,
+        &DataPlaneRoom::Doc { doc_id: sess_room },
+        DataPlaneDelta::DocUpdate {
+            data_base64: STANDARD.encode(prior_doc.export(loro::ExportMode::Snapshot).unwrap()),
+        },
+    )
+    .unwrap();
+
+    // Seed a manual schedule targeting existing_session with explicit MCP + agent overrides.
+    let mut def = make_base_definition(
+        "sched-manual-existing-mcp",
+        &env.owner,
+        &env.mid.0,
+        "act-manual-1",
+        "cfg-combo-1",
+    );
+    let obj = def.as_object_mut().unwrap();
+    obj.insert("trigger".into(), json!({ "kind": "manual" }));
+    obj.insert(
+        "destination".into(),
+        json!({ "kind": "existing_session", "sessionId": existing_sid }),
+    );
+    obj.insert(
+        "mcpServerIds".into(),
+        json!([" mcp-override-1 ", "mcp-override-2", "mcp-override-1"]),
+    );
+    obj.insert(
+        "agent".into(),
+        json!({
+            "agentConfigId": "cfg-combo-1",
+            "modeId": "agent",
+            "modelId": "gpt-5",
+            "configOptionValues": { "fast": "true" }
+        }),
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-manual-existing-mcp",
+        &def,
+        "manual existing session run [SCRIPTED:REPLY:combo-ok]",
+        false,
+    );
+
+    let now_ms: i64 = 1_776_000_070_000;
+    let clock = Arc::new(VirtualClock::new(now_ms as u64));
+    let wt = Arc::new(ManagedGithubWorktreeStub::new(
+        env.data_dir.join("worktrees"),
+    ));
+    let (runtime, ledger, acp) = env.open_runtime(&hub, clock, None, wt);
+
+    // Trigger via RunSchedule -> plans manual run and dispatches into existing_session.
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(env.owner.clone())),
+    };
+    let resp = runtime
+        .execute_async(
+            &caller,
+            AppCommand::RunSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-manual-existing-mcp".to_string(),
+                request_id: "manual-req-1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(resp, AppResponse::ScheduleMutated { .. }));
+
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
+    wait_for_launch(&acp, 1).await;
+
+    let rk = lody_kernel::manual_schedule_run_key("sched-manual-existing-mcp", "manual-req-1");
+    let run = ledger.get_run(&rk).unwrap().expect("manual ledger run");
+    let payload: Value = serde_json::from_str(&run.payload_json).unwrap();
+    assert_eq!(payload["sessionId"], json!(existing_sid));
+    assert_eq!(payload["manual"], json!(true));
+    let icfg = payload.pointer("/prepared/userTurn/inputConfig").unwrap();
+    assert_eq!(
+        icfg["mcpServerIds"],
+        json!(["mcp-override-1", "mcp-override-2"])
+    );
+    assert_eq!(icfg["modeId"], json!("agent"));
+    assert_eq!(icfg["modelId"], json!("gpt-5"));
+    assert_eq!(icfg["configOptionValues"], json!({ "fast": true }));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn github_project_with_agent_overrides_and_explicit_mcp_combo() {
+    let env = TestEnv::new_connected("ws_gh_agent_combo", "user_gh_combo");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-gh-combo");
+
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", env.ws.0, env.mid.0),
+    };
+    let wf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf", env.ws.0),
+    };
+    let gh_mcp_key = serde_json::to_string(&["v1", "github", "lodyai/demo"]).unwrap();
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &wf_room,
+        vec![
+            (
+                vec![json!("mcpServer"), json!("mcp-gh-default")],
+                json!({ "id": "mcp-gh-default", "enabledByDefault": true }),
+            ),
+            (
+                vec![json!("projectMcpDefault"), json!(gh_mcp_key)],
+                json!({ "ids": ["mcp-gh-default"] }),
+            ),
+        ],
+    );
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &mf_room,
+        vec![(
+            vec![json!("acpCapability"), json!("cfg-gh-combo")],
+            json!({
+                "modes": [
+                    { "id": "agent", "name": "Agent" },
+                    { "id": "agent-full-access", "name": "Full Access" }
+                ],
+                "models": [{ "modelId": "gpt-5", "name": "GPT-5" }],
+                "configOptions": [
+                    { "id": "plan_mode", "type": "boolean" },
+                    {
+                        "id": "reasoning_effort",
+                        "type": "select",
+                        "options": [{ "value": "low" }, { "value": "high" }]
+                    }
+                ]
+            }),
+        )],
+    );
+
+    let mut def = make_base_definition(
+        "sched-gh-agent-combo",
+        &env.owner,
+        &env.mid.0,
+        "act-gh-combo",
+        "cfg-gh-combo",
+    );
+    let obj = def.as_object_mut().unwrap();
+    obj.insert(
+        "project".into(),
+        json!({
+            "kind": "github",
+            "repoFullName": "lodyai/demo",
+            "branch": "release/v2"
+        }),
+    );
+    obj.insert("mcpServerIds".into(), json!(["mcp-gh-explicit"]));
+    obj.insert(
+        "agent".into(),
+        json!({
+            "agentConfigId": "cfg-gh-combo",
+            "modeId": "agent-full-access",
+            "modelId": "gpt-5",
+            "configOptionValues": {
+                "plan_mode": "true",
+                "reasoning_effort": "high"
+            }
+        }),
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-gh-agent-combo",
+        &def,
+        "github + agent + explicit mcp combo",
+        true,
+    );
+    env.mark_room_synced(
+        &hub,
+        &DataPlaneRoom::Doc {
+            doc_id: "schedule-sched-gh-agent-combo".to_string(),
+        },
+    );
+
+    let backend = MockGithubBackend::new(
+        &env.owner,
+        &env.mid.0,
+        vec![GithubRepository {
+            full_name: "LodyAI/Demo".to_string(),
+            default_branch: Some("main".to_string()),
+        }],
+    );
+    let now_ms: i64 = 1_776_000_070_000;
+    let clock = Arc::new(VirtualClock::new(now_ms as u64));
+    let wt_root = env.data_dir.join("worktrees");
+    let wt = Arc::new(ManagedGithubWorktreeStub::new(wt_root.clone()));
+    let (runtime, ledger, acp) = env.open_runtime(
+        &hub,
+        clock,
+        Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+        Arc::clone(&wt) as Arc<dyn WorktreePort>,
+    );
+
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
+    wait_for_launch(&acp, 1).await;
+
+    let rk =
+        lody_kernel::schedule_run_key("sched-gh-agent-combo", "act-gh-combo", 1_776_000_060_000);
+    let run = ledger.get_run(&rk).unwrap().expect("combo ledger run");
+    let payload: Value = serde_json::from_str(&run.payload_json).unwrap();
+    assert_eq!(
+        payload.pointer("/prepared/meta/repoFullName"),
+        Some(&json!("LodyAI/Demo"))
+    );
+    assert_eq!(
+        payload.pointer("/prepared/meta/baseBranch"),
+        Some(&json!("release/v2"))
+    );
+    let icfg = payload.pointer("/prepared/userTurn/inputConfig").unwrap();
+    assert_eq!(icfg["mcpServerIds"], json!(["mcp-gh-explicit"]));
+    assert_eq!(icfg["modeId"], json!("agent-full-access"));
+    assert_eq!(icfg["modelId"], json!("gpt-5"));
+    assert_eq!(
+        icfg["configOptionValues"],
+        json!({ "plan_mode": true, "reasoning_effort": "high" })
+    );
+    let sid = payload["sessionId"].as_str().unwrap();
+    assert_eq!(
+        acp.launches()[0].cwd,
+        wt_root
+            .join("github---lodyai---demo")
+            .join("worktrees")
+            .join(sid)
+    );
+
+    runtime.shutdown().await;
+}

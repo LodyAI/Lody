@@ -1495,6 +1495,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
         TriggerManual,
         MalformedCron,
         DestExistingSession,
+        DestExistingSessionMalformed,
         DestOwnSession,
         ProjectPresent,
         ScheduledMessagePresent,
@@ -1506,7 +1507,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
         GithubProjectBadBranch,
     }
 
-    let cases: [(&str, GateMutation); 27] = [
+    let cases: [(&str, GateMutation); 28] = [
         ("backend_present", GateMutation::WithBackend),
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
@@ -1528,6 +1529,10 @@ async fn ts_subset_negative_gates_never_dispatch() {
         ("trigger_manual", GateMutation::TriggerManual),
         ("malformed_cron", GateMutation::MalformedCron),
         ("dest_existing_session", GateMutation::DestExistingSession),
+        (
+            "dest_existing_session_malformed",
+            GateMutation::DestExistingSessionMalformed,
+        ),
         ("dest_own_session", GateMutation::DestOwnSession),
         ("project_present", GateMutation::ProjectPresent),
         ("message_present", GateMutation::ScheduledMessagePresent),
@@ -1681,6 +1686,9 @@ async fn ts_subset_negative_gates_never_dispatch() {
                     json!({ "kind": "existing_session", "sessionId": "sess-1" }),
                 );
             }
+            GateMutation::DestExistingSessionMalformed => {
+                obj.insert("destination".into(), json!({ "kind": "existing_session" }));
+            }
             GateMutation::DestOwnSession => {
                 obj.insert("destination".into(), json!({ "kind": "own_session" }));
             }
@@ -1752,10 +1760,22 @@ async fn ts_subset_negative_gates_never_dispatch() {
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         assert_eq!(acp.launches().len(), 0, "{label}: must never launch ACP");
-        assert!(
-            query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-neg").is_empty(),
-            "{label}: must not plan run in schedule_runs ledger"
-        );
+        let runs = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-neg");
+        if matches!(mutation, GateMutation::DestExistingSession) {
+            assert_eq!(
+                runs.len(),
+                1,
+                "{label}: missing existing_session plans deferred retry_wait run"
+            );
+            assert_eq!(runs[0].1, "retry_wait");
+            assert_eq!(runs[0].2["errorCode"], "SESSION_UNAVAILABLE");
+            assert_eq!(runs[0].2["attempts"], 0);
+        } else {
+            assert!(
+                runs.is_empty(),
+                "{label}: must not plan run in schedule_runs ledger"
+            );
+        }
         runtime.shutdown().await;
     }
 }
@@ -3831,4 +3851,679 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     );
 
     runtime.shutdown().await;
+}
+
+struct ExistingSessionSeed<'a> {
+    session_id: &'a str,
+    owner: &'a str,
+    machine_id: &'a str,
+    agent_config_id: &'a str,
+    history_backend: &'a str,
+    title: &'a str,
+    mcp_server_ids: &'a [&'a str],
+}
+
+fn seed_existing_session(hub: &LoroEngineHub, ws: &WorkspaceId, spec: ExistingSessionSeed<'_>) {
+    let ExistingSessionSeed {
+        session_id,
+        owner,
+        machine_id,
+        agent_config_id,
+        history_backend,
+        title,
+        mcp_server_ids,
+    } = spec;
+    let room_id = format!("session-{session_id}");
+    import_flock_entries(
+        hub,
+        ws,
+        &DataPlaneRoom::Meta,
+        vec![
+            (vec![json!("e"), json!(&room_id)], json!(true)),
+            (
+                vec![json!("m"), json!(&room_id), json!("id")],
+                json!(session_id),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("userId")],
+                json!(owner),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("machineId")],
+                json!(machine_id),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("agentConfigId")],
+                json!(agent_config_id),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("cliType")],
+                json!("custom"),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("agentType")],
+                json!("scripted-conformance"),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("historyBackend")],
+                json!(history_backend),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("title")],
+                json!(title),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("titleSource")],
+                json!("user"),
+            ),
+            (
+                vec![json!("m"), json!(&room_id), json!("isArchived")],
+                json!(false),
+            ),
+        ],
+    );
+    let seed_turn = json!({
+        "id": "turn-seed-0",
+        "role": "user",
+        "timestamp": "2026-04-12T09:50:00.000Z",
+        "status": "handled",
+        "read": true,
+        "items": [{ "type": "text", "text": "initial seed" }],
+        "inputConfig": {
+            "mcpServerIds": mcp_server_ids,
+            "prompt": "initial seed"
+        },
+        "finished": true
+    });
+    hub.mutate_loro_session_doc(
+        ws,
+        session_id,
+        history_backend == "roost",
+        &lody_ports::LoroSessionDocMutation::EnsurePreparedHistoryEntries {
+            entries: vec![seed_turn],
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_own_session_multi_run_reuses_same_session_and_rejects_deleted_tombstone() {
+    let env = FixtureEnv::new("lw_own_sess_1", "local:owner-1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let anchor_ms: i64 = 1_775_988_000_000;
+    let clock = Arc::new(VirtualClock::new(anchor_ms as u64));
+    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+
+    let own_draft = json!({
+        "title": "Own Session Check",
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 60_000,
+            "anchorAt": "2026-04-12T10:00:00.000Z"
+        },
+        "destination": { "kind": "own_session", "epoch": 1 },
+        "misfirePolicy": { "kind": "run_once" },
+        "overlapPolicy": "queue_one",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "machineId": env.mid.0,
+        "agent": { "agentConfigId": "cfg-ts-local-1" },
+        "prompt": "Own session prompt"
+    });
+    repo.create_schedule(
+        &env.ws,
+        &UserId(env.owner.clone()),
+        "sched-own",
+        "req-own-create",
+        &own_draft,
+    )
+    .unwrap();
+
+    let expected_own_sid = lody_kernel::schedule_own_session_id("sched-own", 1);
+
+    // Run 1 creates the deterministic own session and completes.
+    let now_1 = anchor_ms + 70_000;
+    clock.set_epoch_ms(now_1 as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, now_1).await;
+    let runs_1 = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-own");
+    assert_eq!(runs_1.len(), 1);
+    let rk_1 = runs_1[0].0.clone();
+    assert_eq!(runs_1[0].2["sessionId"], expected_own_sid);
+    let fin_1 = wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &rk_1,
+        &clock,
+        now_1,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    let p1: Value = serde_json::from_str(&fin_1.payload_json).unwrap();
+    let turn_1 = p1["userTurnId"].as_str().unwrap().to_string();
+    assert_eq!(acp.launches().len(), 1);
+
+    // Customize existing session title after Run 1 to prove Run 2 reuses without overwriting Meta.
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &DataPlaneRoom::Meta,
+        vec![(
+            vec![
+                json!("m"),
+                json!(format!("session-{expected_own_sid}")),
+                json!("title"),
+            ],
+            json!("User Custom Own Title"),
+        )],
+    );
+
+    // Run 2 on next interval reuses the exact same sessionId with a new userTurnId.
+    let now_2 = anchor_ms + 130_000;
+    clock.set_epoch_ms(now_2 as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, now_2).await;
+    let runs_2 = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-own");
+    assert_eq!(runs_2.len(), 2);
+    let rk_2 = runs_2[1].0.clone();
+    assert_eq!(runs_2[1].2["sessionId"], expected_own_sid);
+    let fin_2 = wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &rk_2,
+        &clock,
+        now_2,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    let p2: Value = serde_json::from_str(&fin_2.payload_json).unwrap();
+    let turn_2 = p2["userTurnId"].as_str().unwrap().to_string();
+    assert_ne!(turn_1, turn_2);
+    let launches_after_2 = acp.launches().len();
+    assert_eq!(
+        launches_after_2, 1,
+        "own_session Run 2 reuses the live ACP process"
+    );
+    let prompt_ends_after_2 = read_acp_events(&env.acp_log)
+        .iter()
+        .filter(|e| e.event == "prompt-end")
+        .count();
+    assert_eq!(
+        prompt_ends_after_2, 2,
+        "own_session Run 2 must execute second prompt turn on the same session"
+    );
+
+    let meta_after_2 = hub
+        .read_session_meta_fields_map(&env.ws, &expected_own_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta_after_2["title"], "User Custom Own Title");
+    let history = hub
+        .read_loro_session_history_entries(&env.ws, &expected_own_sid)
+        .unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|e| e["id"] == turn_1 && e["role"] == "user")
+    );
+    assert!(
+        history
+            .iter()
+            .any(|e| e["id"] == turn_2 && e["role"] == "user")
+    );
+
+    // Deleting the own session tombstone must defer subsequent runs as SESSION_UNAVAILABLE.
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &DataPlaneRoom::Meta,
+        vec![(
+            vec![json!("e"), json!(format!("session-{expected_own_sid}"))],
+            json!(false),
+        )],
+    );
+    let now_3 = anchor_ms + 190_000;
+    clock.set_epoch_ms(now_3 as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, now_3).await;
+    let runs_3 = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-own");
+    assert_eq!(runs_3.len(), 3);
+    assert_eq!(runs_3[2].1, "retry_wait");
+    assert_eq!(runs_3[2].2["errorCode"], "SESSION_UNAVAILABLE");
+    assert_eq!(acp.launches().len(), launches_after_2);
+    assert_eq!(
+        read_acp_events(&env.acp_log)
+            .iter()
+            .filter(|e| e.event == "prompt-end")
+            .count(),
+        prompt_ends_after_2
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_scheduled_message_existing_session_loro_and_roost_attachment_busy_and_restart_dedup() {
+    let env = FixtureEnv::new("lw_msg_exec_1", "local:owner-1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    // 1) Loro existing_session with inherited MCP IDs and initially busy turn.
+    seed_existing_session(
+        &hub,
+        &env.ws,
+        ExistingSessionSeed {
+            session_id: "sess-loro-1",
+            owner: &env.owner,
+            machine_id: &env.mid.0,
+            agent_config_id: "cfg-ts-local-1",
+            history_backend: "loro",
+            title: "Existing Loro Title",
+            mcp_server_ids: &["mcp-inherited-1"],
+        },
+    );
+    let mut busy_fields = BTreeMap::new();
+    busy_fields.insert("latestUserMsgId".to_string(), json!("turn-active-busy"));
+    hub.update_loro_session_meta_fields(&env.ws, "sess-loro-1", &busy_fields)
+        .unwrap();
+
+    let now_1: i64 = 1_776_000_070_000;
+    let clock = Arc::new(VirtualClock::new(now_1 as u64));
+    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+
+    let loromsg_draft = json!({
+        "title": "Attachment Message",
+        "trigger": { "kind": "once", "at": "2026-04-12T10:00:30.000Z" },
+        "misfirePolicy": { "kind": "run_once" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "existing_session", "sessionId": "sess-loro-1" },
+        "machineId": env.mid.0,
+        "agent": { "agentConfigId": "cfg-ts-local-1" },
+        "prompt": "",
+        "messageVersion": 1,
+        "message": {
+            "inputBlocks": [{
+                "type": "image",
+                "imageId": "img-once-1",
+                "mimeType": "image/png",
+                "sizeBytes": 512,
+                "transport": "local",
+                "machineId": env.mid.0,
+                "localImageId": "img-once-1"
+            }],
+            "rolePromptPrefix": "Review attached screenshot.",
+            "agentRoleId": "role-qa",
+            "agentRoleRevision": 2,
+            "agentRoleSnapshot": { "name": "QA" }
+        }
+    });
+    repo.create_schedule(
+        &env.ws,
+        &UserId(env.owner.clone()),
+        "sched-msg-loro",
+        "req-msg-loro",
+        &loromsg_draft,
+    )
+    .unwrap();
+
+    // Tick while busy -> defers to retry_wait with SESSION_BUSY and attempts == 0.
+    tick_schedules(&runtime, &env.ws, &env.owner, now_1).await;
+    let busy_runs = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-msg-loro");
+    assert_eq!(busy_runs.len(), 1);
+    assert_eq!(busy_runs[0].1, "retry_wait");
+    assert_eq!(busy_runs[0].2["errorCode"], "SESSION_BUSY");
+    assert_eq!(busy_runs[0].2["attempts"], 0);
+    assert_eq!(acp.launches().len(), 0);
+
+    // Clear busy turn, advance past retryDelay (30s) -> dispatches and finishes cleanly.
+    let mut idle_fields = BTreeMap::new();
+    idle_fields.insert(
+        "lastHandledUserMsgId".to_string(),
+        json!("turn-active-busy"),
+    );
+    hub.update_loro_session_meta_fields(&env.ws, "sess-loro-1", &idle_fields)
+        .unwrap();
+
+    let now_idle = now_1 + 35_000;
+    clock.set_epoch_ms(now_idle as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, now_idle).await;
+    let fin_loro = wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &busy_runs[0].0,
+        &clock,
+        now_idle,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    let fin_payload: Value = serde_json::from_str(&fin_loro.payload_json).unwrap();
+    let msg_turn_id = fin_payload["userTurnId"].as_str().unwrap();
+    assert_eq!(acp.launches().len(), 1);
+
+    let loro_hist = hub
+        .read_loro_session_history_entries(&env.ws, "sess-loro-1")
+        .unwrap();
+    let msg_entry = loro_hist
+        .iter()
+        .find(|e| e["id"] == msg_turn_id && e["role"] == "user")
+        .expect("scheduled message user turn must exist in Loro history");
+    assert_eq!(msg_entry["items"][0]["type"], "image");
+    assert_eq!(
+        msg_entry["inputConfig"]["mcpServerIds"],
+        json!(["mcp-inherited-1"])
+    );
+    assert_eq!(msg_entry["inputConfig"]["agentRoleId"], "role-qa");
+    assert_eq!(msg_entry["inputConfig"]["agentRoleRevision"], 2);
+    assert!(
+        msg_entry["inputConfig"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Review attached screenshot.")
+    );
+    let loro_meta = hub
+        .read_session_meta_fields_map(&env.ws, "sess-loro-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(loro_meta["title"], "Existing Loro Title");
+
+    runtime.shutdown().await;
+
+    // 2) Restart check: consumed complete message prevents manual re-dispatch (`MESSAGE_ALREADY_SENT`),
+    //    AND Roost-backed existing_session dispatches & reconciles via roost_read_raw_entries.
+    let (runtime_2, ledger_2, repo_2, acp_2) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    assert!(
+        ledger_2
+            .has_consumed_complete_message(&env.ws, "sched-msg-loro")
+            .unwrap()
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(env.owner.clone())),
+    };
+    runtime_2
+        .execute_async(
+            &caller,
+            AppCommand::RunSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-msg-loro".to_string(),
+                request_id: "req-dup-msg".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    tick_schedules(&runtime_2, &env.ws, &env.owner, now_idle + 5_000).await;
+    assert_eq!(
+        acp_2.launches().len(),
+        0,
+        "consumed scheduled message must never re-send across restart"
+    );
+
+    seed_existing_session(
+        &hub,
+        &env.ws,
+        ExistingSessionSeed {
+            session_id: "sess-roost-1",
+            owner: &env.owner,
+            machine_id: &env.mid.0,
+            agent_config_id: "cfg-ts-local-1",
+            history_backend: "roost",
+            title: "Existing Roost Title",
+            mcp_server_ids: &["mcp-roost-1"],
+        },
+    );
+    let roost_msg_draft = json!({
+        "title": "Roost Message",
+        "trigger": { "kind": "once", "at": "2026-04-12T10:00:45.000Z" },
+        "misfirePolicy": { "kind": "run_once" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "existing_session", "sessionId": "sess-roost-1" },
+        "machineId": env.mid.0,
+        "agent": { "agentConfigId": "cfg-ts-local-1" },
+        "prompt": "Roost hello",
+        "messageVersion": 1,
+        "message": {
+            "inputBlocks": [{ "type": "text", "text": "Roost hello" }],
+            "rolePromptPrefix": "Be concise."
+        }
+    });
+    repo_2
+        .create_schedule(
+            &env.ws,
+            &UserId(env.owner.clone()),
+            "sched-msg-roost",
+            "req-msg-roost",
+            &roost_msg_draft,
+        )
+        .unwrap();
+    tick_schedules(&runtime_2, &env.ws, &env.owner, now_idle + 10_000).await;
+    let roost_runs = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-msg-roost");
+    assert_eq!(roost_runs.len(), 1);
+    let fin_roost = wait_for_run_state(
+        &runtime_2,
+        &ledger_2,
+        &env,
+        &roost_runs[0].0,
+        &clock,
+        now_idle + 10_000,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    let roost_p: Value = serde_json::from_str(&fin_roost.payload_json).unwrap();
+    let roost_tid = roost_p["userTurnId"].as_str().unwrap();
+    assert_eq!(acp_2.launches().len(), 1);
+    let roost_entries = hub.roost_read_raw_entries(&env.ws, "sess-roost-1").unwrap();
+    let roost_entry = roost_entries
+        .iter()
+        .find(|e| e["id"] == roost_tid && e["role"] == "user")
+        .expect("scheduled message user turn must be stored in Roost");
+    assert_eq!(
+        roost_entry["inputConfig"]["mcpServerIds"],
+        json!(["mcp-roost-1"])
+    );
+    let roost_meta = hub
+        .read_session_meta_fields_map(&env.ws, "sess-roost-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(roost_meta["title"], "Existing Roost Title");
+
+    runtime_2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_manual_trigger_enabled_and_paused_restart_dedup_and_cancel_on_pause_edit_delete() {
+    let env = FixtureEnv::new("lw_manual_1", "local:owner-1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let now_0: i64 = 1_776_000_070_000;
+    let clock = Arc::new(VirtualClock::new(now_0 as u64));
+    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(env.owner.clone())),
+    };
+
+    // 1) Enabled manual schedule executes via AppCommand::RunSchedule.
+    repo.create_schedule(
+        &env.ws,
+        &UserId(env.owner.clone()),
+        "sched-man-enabled",
+        "req-man-create-1",
+        &json!({
+            "title": "Manual Enabled",
+            "trigger": { "kind": "manual" },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+            "destination": { "kind": "own_session", "epoch": 1 },
+            "machineId": env.mid.0,
+            "agent": { "agentConfigId": "cfg-ts-local-1" },
+            "prompt": "Manual enabled prompt"
+        }),
+    )
+    .unwrap();
+
+    // 2) Paused interval schedule ALSO executes manually while activationId matches.
+    repo.create_schedule(
+        &env.ws,
+        &UserId(env.owner.clone()),
+        "sched-man-paused",
+        "req-man-create-2",
+        &json!({
+            "title": "Paused Schedule",
+            "trigger": {
+                "kind": "interval",
+                "everyMs": 60_000,
+                "anchorAt": "2026-04-12T10:00:00.000Z"
+            },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+            "destination": { "kind": "new_session" },
+            "machineId": env.mid.0,
+            "agent": { "agentConfigId": "cfg-ts-local-1" },
+            "prompt": "Manual on paused prompt"
+        }),
+    )
+    .unwrap();
+    assert!(
+        repo.pause_schedule(
+            &env.ws,
+            None,
+            &UserId(env.owner.clone()),
+            "sched-man-paused",
+            "req-pause-man-init",
+        )
+        .unwrap()
+    );
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::RunSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-man-enabled".to_string(),
+                request_id: "man-run-1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::RunSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-man-paused".to_string(),
+                request_id: "man-run-2".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+    tick_schedules(&runtime, &env.ws, &env.owner, now_0 + 1_000).await;
+    let runs_e = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-man-enabled");
+    let runs_p = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-man-paused");
+    assert_eq!(runs_e.len(), 1);
+    assert_eq!(runs_p.len(), 1);
+    assert_eq!(runs_e[0].2["manual"], true);
+    assert_eq!(runs_p[0].2["manual"], true);
+
+    wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &runs_e[0].0,
+        &clock,
+        now_0 + 1_000,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &runs_p[0].0,
+        &clock,
+        now_0 + 2_000,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    assert_eq!(acp.launches().len(), 2);
+
+    runtime.shutdown().await;
+
+    // 3) Restart deduplication: re-opening with the same `:sr` manual entries never duplicates.
+    let (runtime_2, ledger_2, repo_2, acp_2) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let now_r = now_0 + 5_000;
+    clock.set_epoch_ms(now_r as u64);
+    tick_schedules(&runtime_2, &env.ws, &env.owner, now_r).await;
+    assert_eq!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-man-enabled").len(),
+        1
+    );
+    assert_eq!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-man-paused").len(),
+        1
+    );
+    assert_eq!(acp_2.launches().len(), 0);
+
+    // 4) Pre-dispatch cancellation on pause/edit (bump activationId) and delete:
+    let owner_uid = UserId(env.owner.clone());
+    repo_2
+        .pause_schedule(
+            &env.ws,
+            None,
+            &owner_uid,
+            "sched-man-enabled",
+            "req-pause-man",
+        )
+        .unwrap();
+    repo_2
+        .resume_schedule(&env.ws, &owner_uid, "sched-man-enabled", "req-resume-man")
+        .unwrap();
+    let stale_rk = lody_kernel::manual_schedule_run_key("sched-man-enabled", "man-run-revoked");
+    ledger_2
+        .commit_manual_run(&ScheduleLedgerRunRecord {
+            run_key: stale_rk.clone(),
+            workspace_id: env.ws.clone(),
+            schedule_id: "sched-man-enabled".to_string(),
+            state: ScheduleRunState::Pending,
+            planned_at: now_r,
+            payload_json: json!({
+                "runKey": stale_rk,
+                "workspaceId": env.ws.0,
+                "scheduleId": "sched-man-enabled",
+                "activationId": "req-man-create-1",
+                "definitionFingerprint": "stale-fp",
+                "state": "pending",
+                "manual": true,
+                "plannedAt": now_r,
+                "nextAttemptAt": now_r,
+            })
+            .to_string(),
+        })
+        .unwrap();
+    tick_schedules(&runtime_2, &env.ws, &env.owner, now_r + 1_000).await;
+    let revoked_run = ledger_2.get_run(&stale_rk).unwrap().unwrap();
+    assert_eq!(revoked_run.state, ScheduleRunState::Skipped);
+    let revoked_p: Value = serde_json::from_str(&revoked_run.payload_json).unwrap();
+    assert_eq!(revoked_p["errorCode"], "ACTIVATION_REVOKED");
+
+    // Delete prevents pending manual request from planning or launching.
+    repo_2
+        .request_run(&env.ws, &owner_uid, "sched-man-enabled", "man-run-del")
+        .unwrap();
+    repo_2
+        .delete_schedule(&env.ws, &owner_uid, "sched-man-enabled")
+        .unwrap();
+    tick_schedules(&runtime_2, &env.ws, &env.owner, now_r + 2_000).await;
+    assert_eq!(acp_2.launches().len(), 0);
+
+    runtime_2.shutdown().await;
 }

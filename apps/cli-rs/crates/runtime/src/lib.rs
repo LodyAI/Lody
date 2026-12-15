@@ -60,6 +60,7 @@ pub mod tonbo_hold;
 mod ts_schedule_params;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
+mod ts_schedule_targets;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
@@ -1532,6 +1533,21 @@ impl DaemonRuntime {
             } => {
                 self.handle_delete_schedule(caller, workspace_id, invoking_session_id, schedule_id)
                     .await
+            }
+            AppCommand::RunSchedule {
+                workspace_id,
+                invoking_session_id,
+                schedule_id,
+                request_id,
+            } => {
+                self.handle_run_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                )
+                .await
             }
             AppCommand::AutomationRegister {
                 workspace_id,
