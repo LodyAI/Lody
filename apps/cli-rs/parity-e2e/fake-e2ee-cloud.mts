@@ -141,6 +141,9 @@ function makeCanaryAudit() {
   return {
     registerCanary,
     getViolations: () => violations.map((violation) => ({ ...violation })),
+    clearViolations: () => {
+      violations.length = 0;
+    },
     scan,
     scanRequest,
   };
@@ -161,6 +164,8 @@ export async function startFakeE2eeCloud(options: {
   durableStreamsUpstreamUrl?: string;
   enableStreamsWebSocket?: boolean;
   now?: () => number;
+  resolveGatewayBaseUrl?: (req: IncomingMessage) => string | undefined;
+  extraConvex?: (path: string, args: unknown, req?: IncomingMessage) => unknown | Promise<unknown>;
   githubRepositories?: Array<{
     id: number;
     name: string;
@@ -472,6 +477,7 @@ export async function startFakeE2eeCloud(options: {
         : 'unauthorized',
     hooks: {
       now,
+      resolveGatewayBaseUrl: options.resolveGatewayBaseUrl,
       websocket: (req, frame) => {
         const url = new URL(req.url ?? '/', baseUrl);
         if (frame === undefined) {
@@ -678,7 +684,11 @@ export async function startFakeE2eeCloud(options: {
         }
         return body;
       },
-      convex: async (path, wire) => {
+      convex: async (path, wire, req) => {
+        if (options.extraConvex) {
+          const override = await options.extraConvex(path, wire, req);
+          if (override !== undefined) return override;
+        }
         if (path.includes('listMyWorkspacesForCliToken')) {
           const input = wire as { includeEncrypted?: boolean; token?: string };
           if (input.token !== cliToken) return { valid: false, userId: null, workspaces: [] };
@@ -819,7 +829,7 @@ export async function startFakeE2eeCloud(options: {
               token,
               attachmentToken,
               bucketId,
-              gatewayBaseUrl: baseUrl,
+              gatewayBaseUrl: (req && options.resolveGatewayBaseUrl?.(req)) ?? baseUrl,
               expiresIn,
               expiresAt,
             };
@@ -933,7 +943,8 @@ export async function startFakeE2eeCloud(options: {
         audit,
         sockets: streamsSockets,
         takeFault: takeStreamsFault,
-        authorize: (token) => authorizeToken(tokens, token),
+        authorizeE2ee: (token) => authorizeToken(tokens, token),
+        authorizePlaintext: (token) => cloud.isValidStreamsToken(token),
         now,
       });
     }
@@ -948,6 +959,24 @@ export async function startFakeE2eeCloud(options: {
     baseUrl,
     registerCanary: audit.registerCanary,
     getViolations: audit.getViolations,
+    clearViolations: audit.clearViolations,
+    listMachineSharingVersions: (targetWorkspaceId: string) => {
+      const out: Array<{ machineId: string; generation: string; revision: number }> = [];
+      for (const versions of sharing.values()) {
+        const latest = versions.at(-1);
+        if (latest && latest.workspaceId === targetWorkspaceId) {
+          out.push({
+            machineId: latest.machineId,
+            generation: latest.generation,
+            revision: latest.revision,
+          });
+        }
+      }
+      return out;
+    },
+    clearTransientAudit: () => {
+      plaintextAttachmentHits.length = 0;
+    },
     listAttachments: () => [...attachments.keys()],
     getAttachmentBytes: (fileId: string) => attachments.get(fileId),
     getPlaintextAttachmentHits: () => [...plaintextAttachmentHits],
@@ -1085,7 +1114,8 @@ async function startStreamsGateway(
     audit: ReturnType<typeof makeCanaryAudit>;
     sockets: Set<Ws>;
     takeFault: (status: StreamFault) => boolean;
-    authorize: (token: string) => boolean;
+    authorizeE2ee: (token: string) => boolean;
+    authorizePlaintext: (token: string) => boolean;
     now: () => number;
   }
 ) {
@@ -1188,6 +1218,9 @@ async function startStreamsGateway(
       let pending: Buffer[] = [];
       let pendingBytes = 0;
       let token = '';
+      const aliasBuckets = new Map<number, 'lody' | 'lody-ec'>();
+      const authorizeAny = (tok: string) =>
+        options.authorizeE2ee(tok) || options.authorizePlaintext(tok);
       const close = () => {
         client.terminate();
         remote.terminate();
@@ -1204,7 +1237,8 @@ async function startStreamsGateway(
         pending = [];
       });
       remote.on('message', (frame) => {
-        if (!options.authorize(token)) return close();
+        if (!token) return;
+        if (!authorizeAny(token)) return close();
         if (client.readyState === WebSocket.OPEN) client.send(frame);
       });
       client.on('message', (rawFrame) => {
@@ -1213,15 +1247,36 @@ async function startStreamsGateway(
         try {
           const frame = decodeClientFrame(bytes, v11);
           if (frame.type === 'auth') token = frame.token;
-          if (
-            !options.authorize(token) ||
-            ('stream' in frame && frame.stream && !frame.stream.startsWith(`${bucketId}/`))
-          ) {
+          if (!authorizeAny(token)) {
+            return close();
+          }
+          if (frame.type === 'join' || frame.type === 'eph_join') {
+            let bucket: 'lody' | 'lody-ec' | undefined;
+            if ('stream' in frame && frame.stream) {
+              if (frame.stream.startsWith(`${bucketId}/`)) bucket = 'lody-ec';
+              else if (frame.stream.startsWith('lody/')) bucket = 'lody';
+              else return close();
+            } else if ('baseAlias' in frame && frame.baseAlias !== undefined) {
+              bucket = aliasBuckets.get(frame.baseAlias);
+            }
+            if (!bucket) return close();
+            if (bucket === 'lody-ec' && !options.authorizeE2ee(token)) return close();
+            if (bucket === 'lody' && !options.authorizePlaintext(token)) return close();
+            aliasBuckets.set(frame.alias, bucket);
+          } else if (frame.type === 'leave') {
+            aliasBuckets.delete(frame.alias);
+          }
+          const frameBucket =
+            'alias' in frame && frame.alias !== undefined
+              ? aliasBuckets.get(frame.alias)
+              : undefined;
+          if (frame.type === 'append' && !frameBucket) {
             return close();
           }
           let wire = bytes;
           if (
             frame.type === 'append' &&
+            frameBucket === 'lody-ec' &&
             frame.payload.length &&
             options.takeFault('tamper_ciphertext_1byte')
           ) {

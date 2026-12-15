@@ -74,6 +74,8 @@ export interface FakeCloudServer {
   }>;
   readonly streams: Map<string, StreamEntry>;
   tokenGeneration: () => number;
+  isValidStreamsToken: (token: string) => boolean;
+  resetState: () => void;
   appendRaw: (bucket: string, streamId: string, body: Uint8Array, ephemeral?: string) => void;
   close: () => Promise<void>;
 }
@@ -89,7 +91,8 @@ export type FakeCloudHooks = {
   }) => Promise<Buffer | null>;
   websocket?: (req: http.IncomingMessage, frame?: Buffer | string) => void;
   /** Return undefined to use the ordinary fake cloud's response. */
-  convex?: (path: string, args: unknown) => unknown | Promise<unknown>;
+  convex?: (path: string, args: unknown, req?: http.IncomingMessage) => unknown | Promise<unknown>;
+  resolveGatewayBaseUrl?: (req: http.IncomingMessage) => string | undefined;
 };
 
 export async function startFakeCloudServer(opts: {
@@ -110,6 +113,7 @@ export async function startFakeCloudServer(opts: {
   const sseSubscribers = new Map<string, Set<SseSubscriber>>();
   const upstreamAbortControllers = new Set<AbortController>();
   const requests: FakeCloudServer['requests'] = [];
+  const issuedStreamsTokens = new Set<string>();
   let tokenGeneration = 0;
 
   const ensureStream = (key: string, contentType = 'application/octet-stream'): StreamEntry => {
@@ -121,8 +125,16 @@ export async function startFakeCloudServer(opts: {
     return entry;
   };
 
-  const resolveConvexFunction = async (convexPath: string, args: unknown): Promise<unknown> => {
-    const custom = await opts.hooks?.convex?.(convexPath, Array.isArray(args) ? args[0] : args);
+  const resolveConvexFunction = async (
+    convexPath: string,
+    args: unknown,
+    req?: http.IncomingMessage
+  ): Promise<unknown> => {
+    const custom = await opts.hooks?.convex?.(
+      convexPath,
+      Array.isArray(args) ? args[0] : args,
+      req
+    );
     if (custom !== undefined) return custom;
     if (convexPath.includes('listMyWorkspacesForCliToken')) {
       return {
@@ -256,12 +268,14 @@ export async function startFakeCloudServer(opts: {
           tokenGeneration === 1
             ? 'parity-cloud-streams-token'
             : `parity-cloud-streams-token-g${tokenGeneration}`;
+        issuedStreamsTokens.add(issuedToken);
+        const gatewayBaseUrl = opts.hooks?.resolveGatewayBaseUrl?.(req) ?? baseUrl;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
             token: issuedToken,
             expiresIn: 3600,
-            gatewayBaseUrl: baseUrl,
+            gatewayBaseUrl,
           })
         );
         return;
@@ -278,7 +292,7 @@ export async function startFakeCloudServer(opts: {
         requests.push({ method, url: url.pathname, convexPath });
         let value: unknown;
         try {
-          value = await resolveConvexFunction(convexPath, body.args);
+          value = await resolveConvexFunction(convexPath, body.args, req);
         } catch (error) {
           const errorMessage = error instanceof Error ? error.message : 'fixture_error';
           res.writeHead(560, { 'content-type': 'application/json' });
@@ -500,12 +514,9 @@ export async function startFakeCloudServer(opts: {
           if (url.searchParams.get('direction') === 'backward') {
             const beforeParam = url.searchParams.get('before');
             const limitBytesParam = url.searchParams.get('limit_bytes');
-            const requestedLimit =
-              limitBytesParam !== null ? Number(limitBytesParam) : 131_072;
+            const requestedLimit = limitBytesParam !== null ? Number(limitBytesParam) : 131_072;
             const limitBytes =
-              Number.isSafeInteger(requestedLimit) && requestedLimit > 0
-                ? requestedLimit
-                : 131_072;
+              Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : 131_072;
             const requestedBefore =
               beforeParam !== null
                 ? parseStreamOffset(beforeParam, entry.totalBytes)
@@ -560,13 +571,8 @@ export async function startFakeCloudServer(opts: {
             const atRetainedStart = collected.length === 0 ? true : atStart;
             const parts: Uint8Array[] = [Uint8Array.of(1)];
             for (const frame of collected) {
-              const flags =
-                (frame.continuesBefore ? 1 : 0) | (frame.continuesAfter ? 2 : 0);
-              parts.push(
-                Uint8Array.of(flags),
-                encodeUvarint(frame.data.byteLength),
-                frame.data
-              );
+              const flags = (frame.continuesBefore ? 1 : 0) | (frame.continuesAfter ? 2 : 0);
+              parts.push(Uint8Array.of(flags), encodeUvarint(frame.data.byteLength), frame.data);
             }
             const frameBody = Buffer.concat(parts.map((part) => Buffer.from(part)));
             res.writeHead(200, {
@@ -745,7 +751,7 @@ export async function startFakeCloudServer(opts: {
                 if (m.type === 'Add') {
                   const udfPath = String(m.udfPath ?? '');
                   requests.push({ method: 'WS', url, convexPath: udfPath });
-                  const value = await resolveConvexFunction(udfPath, m.args);
+                  const value = await resolveConvexFunction(udfPath, m.args, req);
                   outMods.push({
                     type: 'QueryUpdated',
                     queryId: m.queryId,
@@ -780,7 +786,7 @@ export async function startFakeCloudServer(opts: {
             if (msg.type === 'Mutation') {
               const udfPath = String(msg.udfPath ?? '');
               requests.push({ method: 'WS', url, convexPath: udfPath });
-              const reply = await resolveConvexFunction(udfPath, msg.args).then(
+              const reply = await resolveConvexFunction(udfPath, msg.args, req).then(
                 (result) => ({ success: true, result }),
                 (error) => ({ success: false, result: String(error) })
               );
@@ -799,7 +805,7 @@ export async function startFakeCloudServer(opts: {
             if (msg.type === 'Action') {
               const udfPath = String(msg.udfPath ?? '');
               requests.push({ method: 'WS', url, convexPath: udfPath });
-              const reply = await resolveConvexFunction(udfPath, msg.args).then(
+              const reply = await resolveConvexFunction(udfPath, msg.args, req).then(
                 (result) => ({ success: true, result }),
                 (error) => ({ success: false, result: String(error) })
               );
@@ -841,6 +847,21 @@ export async function startFakeCloudServer(opts: {
     requests,
     streams,
     tokenGeneration: () => tokenGeneration,
+    isValidStreamsToken: (token: string) => issuedStreamsTokens.has(token),
+    resetState: () => {
+      requests.length = 0;
+      streams.clear();
+      for (const subs of sseSubscribers.values()) {
+        for (const sub of subs) {
+          if (!sub.res.writableEnded) sub.res.end();
+        }
+      }
+      sseSubscribers.clear();
+      for (const waiters of longPollWaiters.values()) {
+        for (const wake of waiters) wake();
+      }
+      longPollWaiters.clear();
+    },
     appendRaw: (bucket, streamId, body, ephemeral) => {
       const base = `/ds/${encodeURIComponent(bucket)}/${encodeURIComponent(streamId)}`;
       const key = ephemeral ? `${base}?ephemeral=${ephemeral}` : base;
