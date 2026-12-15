@@ -414,4 +414,35 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<Value> {
         machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
     }
+
+    fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
+        self.deps
+            .backend
+            .as_deref()
+            .and_then(|b| b.cloud_attachment_upload())
+    }
+
+    fn record_uploaded_session_attachments(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        kind: &str,
+        items: &[Value],
+    ) -> PortResult<Option<(String, String)>> {
+        let Some(runner) = &self.loro_runner else {
+            return Ok(None);
+        };
+        let cb = runner.roost_mutated.read().clone();
+        let sink = runner.push_sink.read().clone();
+        crate::attachments::record_uploaded_session_attachments_with(
+            &self.deps,
+            &runner.data_plane,
+            cb.as_ref(),
+            sink.as_ref(),
+            workspace_id,
+            session_id,
+            kind,
+            items,
+        )
+    }
 }

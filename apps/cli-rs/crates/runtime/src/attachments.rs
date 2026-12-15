@@ -129,19 +129,54 @@ fn infer_mime_type(path: &Path) -> &'static str {
     }
 }
 
+fn trimmed_utf8_prefix(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    for trim in 0..=3usize.min(bytes.len()) {
+        let candidate = &bytes[..bytes.len() - trim];
+        if std::str::from_utf8(candidate).is_ok() {
+            return candidate;
+        }
+    }
+    bytes
+}
+
 fn is_text_previewable(mime_type: &str, bytes: &[u8]) -> bool {
-    let lower = mime_type.trim().to_ascii_lowercase();
+    let lower = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    let sample_len = bytes
+        .len()
+        .min(lody_ports::SESSION_FILE_PREVIEW_SNIFF_BYTES);
+    let prefix = trimmed_utf8_prefix(&bytes[..sample_len]);
+    let valid_text_bytes = !prefix
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x08 | 0x0c)))
+        && std::str::from_utf8(prefix).is_ok();
     if lower.starts_with("text/")
         || matches!(
             lower.as_str(),
-            "application/json" | "application/xml" | "application/javascript"
+            "application/json"
+                | "application/ld+json"
+                | "application/x-ndjson"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/graphql"
+                | "image/svg+xml"
         )
     {
-        return true;
+        return valid_text_bytes;
     }
-    let sample_len = bytes.len().min(8192);
-    let sample = &bytes[..sample_len];
-    !sample.contains(&0) && std::str::from_utf8(sample).is_ok()
+    !prefix.is_empty() && valid_text_bytes
 }
 
 fn ensure_dir_private(dir: &Path) -> PortResult<()> {
@@ -489,5 +524,990 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             });
         }
         Ok(records)
+    }
+
+    fn resolve_local_sent_file(
+        &self,
+        session_id: &lody_ports::SessionId,
+        storage_session_id: Option<&str>,
+        file_id: &str,
+    ) -> PortResult<Option<PathBuf>> {
+        let safe_file_id = validate_safe_id("fileId", file_id)?;
+        let primary_sid = storage_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(session_id.0.as_str());
+        let safe_primary = validate_safe_id("sessionId", primary_sid)?;
+        let mut candidates = vec![safe_primary];
+        if let Ok(fallback) = validate_safe_id("sessionId", &session_id.0)
+            && !candidates.contains(&fallback)
+        {
+            candidates.push(fallback);
+        }
+        let base_root = self.root_dir().join("session-files");
+        for sid in candidates {
+            let files_dir = base_root.join(&sid).join("files");
+            let candidate = files_dir.join(&safe_file_id);
+            if candidate.is_file()
+                && let Ok(canonical_dir) = fs::canonicalize(&files_dir)
+                && let Ok(canonical_file) = fs::canonicalize(&candidate)
+                && canonical_file.starts_with(&canonical_dir)
+            {
+                return Ok(Some(canonical_file));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_uploaded_session_attachments_with(
+    deps: &crate::DaemonDependencies,
+    data_plane: &Arc<dyn lody_ports::DataPlaneSyncPort>,
+    roost_mutated: Option<&crate::session_history_sink::RoostMutatedCallback>,
+    push_sink: Option<&Arc<dyn lody_ports::DataPlanePushSink>>,
+    workspace_id: &lody_ports::WorkspaceId,
+    session_id: &lody_ports::SessionId,
+    kind: &str,
+    items: &[serde_json::Value],
+) -> PortResult<Option<(String, String)>> {
+    use lody_ports::{DataPlaneRoom, ErrorCode, LoroSessionDocMutation};
+    use serde_json::{Value, json};
+
+    let Some(meta) = data_plane.read_session_meta_entry(workspace_id, &session_id.0)? else {
+        return Ok(None);
+    };
+    if meta.is_deleted {
+        return Err(PortError::with_code(
+            ErrorCode::SessionNotFound,
+            format!("Session not found: {}", session_id.0),
+        ));
+    }
+    if meta.is_archived {
+        return Err(PortError::session_archived(&session_id.0));
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let cleaned_items: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let Some(obj) = item.as_object() else {
+                return item.clone();
+            };
+            let mut cloned = obj.clone();
+            cloned.remove("downloadUrl");
+            Value::Object(cloned)
+        })
+        .collect();
+
+    let is_image = kind == "image" || kind == "images";
+    let history_items = if is_image {
+        vec![json!({
+            "type": "image_group",
+            "images": cleaned_items,
+        })]
+    } else {
+        cleaned_items
+    };
+
+    let prefix = if is_image {
+        "assistant-image"
+    } else {
+        "assistant-file"
+    };
+    let entry_id = format!("{prefix}-{}", deps.ids.next_uuid());
+    let entry = json!({
+        "id": entry_id,
+        "role": "assistant",
+        "items": history_items,
+        "timestamp": deps.clock.now_iso_utc(),
+        "finished": true,
+        "fileDiff": [],
+    });
+    let is_roost = meta.history_backend.as_deref() == Some("roost");
+    data_plane.mutate_loro_session_doc(
+        workspace_id,
+        &session_id.0,
+        is_roost,
+        &LoroSessionDocMutation::UpsertSystemNotice {
+            notice_id: entry_id.clone(),
+            entry,
+            before_turn_id: None,
+        },
+    )?;
+    if is_roost && let Some(cb) = roost_mutated {
+        cb(workspace_id, &session_id.0);
+    }
+    if let Some(sink) = push_sink {
+        sink.notify_room_updated(
+            &workspace_id.0,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", session_id.0),
+            },
+        );
+    }
+    Ok(Some((entry_id, "new_entry".to_string())))
+}
+
+pub(crate) async fn materialize_turn_async(
+    deps: Arc<crate::DaemonDependencies>,
+    attachments: Arc<dyn SessionAttachmentPort>,
+    workspace_id: &lody_ports::WorkspaceId,
+    session_id: &str,
+    cwd: &Path,
+    turn: &lody_ports::LoroPendingUserTurn,
+    workspace_encrypted: bool,
+) -> lody_ports::LoroPendingUserTurn {
+    let needs_processing = turn.input_blocks.iter().any(|b| {
+        matches!(
+            b.get("type").and_then(serde_json::Value::as_str),
+            Some("file" | "image")
+        )
+    });
+    if !needs_processing {
+        return turn.clone();
+    }
+    let ws = workspace_id.clone();
+    let sid = session_id.to_string();
+    let cwd_buf = cwd.to_path_buf();
+    let turn_clone = turn.clone();
+    let fallback = turn.clone();
+    tokio::task::spawn_blocking(move || {
+        materialize_effective_turn_attachments_blocking(
+            &deps,
+            &attachments,
+            &ws,
+            &sid,
+            &cwd_buf,
+            turn_clone,
+            workspace_encrypted,
+        )
+    })
+    .await
+    .unwrap_or(fallback)
+}
+
+fn sanitize_attachment_basename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if (ch as u32) < 0x20 || ch == '\x7f' || matches!(ch, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(128).collect()
+    }
+}
+
+fn materialize_effective_turn_attachments_blocking(
+    deps: &crate::DaemonDependencies,
+    attachments: &Arc<dyn SessionAttachmentPort>,
+    workspace_id: &lody_ports::WorkspaceId,
+    session_id: &str,
+    cwd: &Path,
+    mut turn: lody_ports::LoroPendingUserTurn,
+    workspace_encrypted: bool,
+) -> lody_ports::LoroPendingUserTurn {
+    use lody_ports::SessionId;
+    use serde_json::{Value, json};
+
+    let mut out_blocks = Vec::with_capacity(turn.input_blocks.len());
+    let attachments_dir = cwd.join(".lody").join("attachments");
+    let uploader = deps
+        .backend
+        .as_deref()
+        .and_then(|b| b.cloud_attachment_upload());
+    let current_sid = SessionId(session_id.to_string());
+
+    for block in &turn.input_blocks {
+        let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+        match block_type {
+            "file" => {
+                let file_id = block
+                    .get("fileId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let raw_name = block
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("attachment");
+                let safe_name = sanitize_attachment_basename(raw_name);
+                let mime_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("application/octet-stream");
+                let size_bytes = block.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+                let expected_sha = block
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let transport = block
+                    .get("transport")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let machine_id = block
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let storage_sid = block
+                    .get("storageSessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let prefix: String = file_id.chars().take(8).collect();
+                let dest_name = if prefix.is_empty() {
+                    safe_name.clone()
+                } else {
+                    format!("{prefix}-{safe_name}")
+                };
+                let dest_path = attachments_dir.join(&dest_name);
+
+                let mut resolved_bytes: Option<Vec<u8>> = None;
+                if (transport.is_empty() || transport == "local")
+                    && (machine_id.is_empty() || machine_id == deps.machine_id.0)
+                    && !file_id.is_empty()
+                    && let Ok(Some(blob_path)) =
+                        attachments.resolve_local_sent_file(&current_sid, storage_sid, file_id)
+                    && let Ok(bytes) = fs::read(&blob_path)
+                {
+                    resolved_bytes = Some(bytes);
+                }
+                if resolved_bytes.is_none()
+                    && !workspace_encrypted
+                    && !file_id.is_empty()
+                    && let Some(cloud) = uploader
+                {
+                    let dl_sid = storage_sid
+                        .map(|s| SessionId(s.to_string()))
+                        .unwrap_or_else(|| current_sid.clone());
+                    if let Ok(bytes) =
+                        cloud.download_session_file_bytes(workspace_id, &dl_sid, file_id)
+                    {
+                        let sha_ok = expected_sha
+                            .is_none_or(|exp| sha256_hex(&bytes).eq_ignore_ascii_case(exp));
+                        if sha_ok {
+                            resolved_bytes = Some(bytes);
+                        }
+                    }
+                }
+
+                if let Some(bytes) = resolved_bytes
+                    && fs::create_dir_all(&attachments_dir).is_ok()
+                    && fs::write(&dest_path, &bytes).is_ok()
+                {
+                    let actual_size = bytes.len() as u64;
+                    out_blocks.push(json!({
+                        "type": "local_attachment",
+                        "kind": "file",
+                        "machineId": deps.machine_id.0,
+                        "path": dest_path.to_string_lossy(),
+                        "fileName": raw_name,
+                        "mimeType": mime_type,
+                        "sizeBytes": actual_size,
+                    }));
+                } else {
+                    out_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("[Attached file: {raw_name} ({size_bytes} bytes, {mime_type})]"),
+                    }));
+                }
+            }
+            "image" => {
+                let has_inline = block
+                    .get("data")
+                    .or_else(|| block.get("base64"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_local = block
+                    .get("localImageId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && block
+                        .get("machineId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                if has_inline || has_local {
+                    out_blocks.push(block.clone());
+                    continue;
+                }
+                let image_id = block
+                    .get("imageId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let storage_sid = block
+                    .get("storageSessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut inlined = false;
+                if !workspace_encrypted
+                    && !image_id.is_empty()
+                    && let Some(cloud) = uploader
+                {
+                    let dl_sid = storage_sid
+                        .map(|s| SessionId(s.to_string()))
+                        .unwrap_or_else(|| current_sid.clone());
+                    if let Ok(bytes) =
+                        cloud.download_session_image_bytes(workspace_id, &dl_sid, image_id)
+                        && !bytes.is_empty()
+                    {
+                        let mut cloned = block.clone();
+                        if let Some(obj) = cloned.as_object_mut() {
+                            obj.insert("data".to_string(), Value::String(STANDARD.encode(&bytes)));
+                        }
+                        out_blocks.push(cloned);
+                        inlined = true;
+                    }
+                }
+                if !inlined {
+                    let name = block
+                        .get("fileName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or((!image_id.is_empty()).then_some(image_id))
+                        .unwrap_or("image");
+                    let mime = block
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    out_blocks.push(block.clone());
+                    out_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("[Attached image: {name} ({mime})]"),
+                    }));
+                }
+            }
+            _ => out_blocks.push(block.clone()),
+        }
+    }
+    turn.input_blocks = out_blocks;
+    turn
+}
+
+#[cfg(test)]
+mod upload_attachment_tests {
+    use super::*;
+    use crate::loro_prompt_blocks::build_loro_prompt_blocks;
+    use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
+    use lody_app::MachineId;
+    use lody_ports::{
+        AcpEventSink, AcpLauncherPort, AcpPromptBlock, AcpSessionPort, AcpSpawnSpec,
+        AdmittedTurnInput, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneRoom,
+        DataPlaneSyncPort, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort, EnginePort,
+        EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
+        LocalProjectId, LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn,
+        LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision, ManagedArtifactSource,
+        PortErrorKind, ProfileId, ProjectStorePort, QueuedDraftItem, SessionId,
+        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken,
+        TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
+        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
+        UnavailableScheduleLedger, UnavailableScheduleRepo, UploadedSessionFile,
+        UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
+        WorktreeLease, WorktreePort,
+    };
+    use parking_lot::Mutex;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct StubEngine;
+    impl EnginePort for StubEngine {
+        fn is_connected(&self) -> bool {
+            false
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+        fn read_session_meta(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _: &WorkspaceId,
+            _: &[EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StubInbox;
+    impl InboxStorePort for StubInbox {
+        fn store_name(&self) -> &'static str {
+            "stub"
+        }
+        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
+            Ok(lody_ports::AdmissionVerdict::Admitted)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: lody_ports::SubmissionStage,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn record_delegated_result(
+            &self,
+            _: &lody_ports::DelegatedResultRecord,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StubHistory;
+    impl HistoryPort for StubHistory {
+        fn backend_name(&self) -> &'static str {
+            "stub"
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Ok(Vec::new())
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct StubDiff;
+    impl DiffStorePort for StubDiff {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+
+    struct StubArtifacts(ManagedArtifactSource);
+    impl lody_ports::ArtifactRegistryPort for StubArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.0
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &Path,
+            _: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            Ok(AcpSpawnSpec {
+                adapter_id: cfg.agent_type.clone(),
+                command: PathBuf::from("true"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+    }
+
+    struct StubLauncher;
+    impl AcpLauncherPort for StubLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            2
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+    }
+
+    struct StubProjects;
+    impl ProjectStorePort for StubProjects {
+        fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
+            Ok(LocalProjectRecord {
+                project_id: LocalProjectId("p1".to_string()),
+                name: name.to_string(),
+                root_path: root.to_path_buf(),
+                git_summary: None,
+            })
+        }
+        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubWorktree;
+    impl WorktreePort for StubWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                project_id: pid.clone(),
+                session_id: sid.clone(),
+                worktree_path: root.to_path_buf(),
+                branch_name: format!("branch-{}", sid.0),
+                base_branch: base_branch.map(ToOwned::to_owned),
+            })
+        }
+        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingDataPlane {
+        mutations: Mutex<Vec<LoroSessionDocMutation>>,
+    }
+
+    impl DataPlaneSyncPort for RecordingDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn read_session_meta_entry(
+            &self,
+            _: &WorkspaceId,
+            session_id: &str,
+        ) -> PortResult<Option<LoroMetaSessionInfo>> {
+            Ok(Some(LoroMetaSessionInfo {
+                session_id: session_id.to_string(),
+                machine_id: "m-local".to_string(),
+                owner_user_id: Some("u-1".to_string()),
+                agent_config_id: None,
+                cli_type: "claude".to_string(),
+                agent_type: "claude".to_string(),
+                project_kind: None,
+                local_project_id: None,
+                local_project_path: None,
+                use_worktree: false,
+                is_worktree: false,
+                project_branch: None,
+                base_branch: None,
+                branch_name: None,
+                parent_session_id: None,
+                repo_full_name: None,
+                acp_session_id: None,
+                history_backend: Some("loro".to_string()),
+                message_queue_updated_at: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                processing_user_msg_id: None,
+                last_canceled_turn: None,
+                is_archived: false,
+                is_deleted: false,
+            }))
+        }
+        fn mutate_loro_session_doc(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: bool,
+            mutation: &LoroSessionDocMutation,
+        ) -> PortResult<Option<String>> {
+            self.mutations.lock().push(mutation.clone());
+            Ok(Some("ok".to_string()))
+        }
+    }
+
+    struct StubCloudUploader {
+        file_bytes: Vec<u8>,
+        image_bytes: Vec<u8>,
+    }
+
+    impl CloudAttachmentUploadPort for StubCloudUploader {
+        fn base_url(&self) -> Option<&str> {
+            Some("https://mock.lody.local")
+        }
+        fn upload_session_image(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &Path,
+            _: Option<&str>,
+        ) -> PortResult<UploadedSessionImage> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn upload_session_file(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &Path,
+            _: Option<&str>,
+        ) -> PortResult<UploadedSessionFile> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn download_session_file_bytes(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<Vec<u8>> {
+            Ok(self.file_bytes.clone())
+        }
+        fn download_session_image_bytes(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<Vec<u8>> {
+            Ok(self.image_bytes.clone())
+        }
+    }
+
+    struct StubControlPlane;
+    impl ControlPlanePort for StubControlPlane {
+        fn verify_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn verify_delegated_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("stub"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct StubBackend {
+        profile: BackendProfile,
+        control: StubControlPlane,
+        uploader: StubCloudUploader,
+    }
+
+    impl BackendPort for StubBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.control
+        }
+        fn cloud_attachment_upload(&self) -> Option<&dyn CloudAttachmentUploadPort> {
+            Some(&self.uploader)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attachment_only_turn_materializes_local_and_cloud_files_and_images_and_records_history()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dp: Arc<RecordingDataPlane> = Arc::new(RecordingDataPlane {
+            mutations: Mutex::new(Vec::new()),
+        });
+        let cloud_file = b"cloud file attachment body".to_vec();
+        let cloud_file_sha = sha256_hex(&cloud_file);
+        let cloud_png = b"\x89PNG\r\n\x1a\nmockpng".to_vec();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let attachments: Arc<dyn SessionAttachmentPort> =
+            Arc::new(LocalSessionAttachmentStore::new(
+                "m-local".to_string(),
+                dir.path().to_path_buf(),
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+            ));
+        let backend: Arc<dyn BackendPort> = Arc::new(StubBackend {
+            profile: BackendProfile {
+                profile_id: ProfileId("prof-att-test".to_string()),
+                server_origin: "https://mock.lody.local".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-att".to_string(),
+                    control_api_url: "https://mock.lody.local".to_string(),
+                    auth_issuer_url: "https://mock.lody.local".to_string(),
+                    site_origin: None,
+                    auth_methods: Vec::new(),
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::local_only(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            control: StubControlPlane,
+            uploader: StubCloudUploader {
+                file_bytes: cloud_file.clone(),
+                image_bytes: cloud_png.clone(),
+            },
+        });
+        let mid = MachineId("m-local".to_string());
+        let deps = Arc::new(DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: dir.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(StubEngine),
+            history: Arc::new(StubHistory),
+            inbox: Arc::new(StubInbox),
+            projects: Arc::new(StubProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(StubDiff),
+            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(StubLauncher),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(StubWorktree),
+            backend: Some(backend),
+            clock,
+            ids,
+        });
+
+        let ws = WorkspaceId("ws-cloud".to_string());
+        let sid = SessionId("sess-att-1".to_string());
+        let local_src = dir.path().join("local-note.txt");
+        fs::write(&local_src, b"local attachment text").expect("write local");
+        let sent = attachments
+            .send_local_files(&SendLocalFilesRequest {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                paths: vec![local_src],
+            })
+            .expect("send local file");
+        assert_eq!(sent.len(), 1);
+
+        let dp_dyn: Arc<dyn DataPlaneSyncPort> = Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>;
+        let rec = record_uploaded_session_attachments_with(
+            &deps,
+            &dp_dyn,
+            None,
+            None,
+            &ws,
+            &sid,
+            "images",
+            &[json!({
+                "imageId": "img-cloud-1",
+                "mimeType": "image/png",
+                "fileName": "snap.png",
+                "sizeBytes": 16,
+                "downloadUrl": "https://mock.lody.local/secret-url",
+            })],
+        )
+        .expect("record images")
+        .expect("some entry");
+        assert_eq!(rec.1, "new_entry");
+        {
+            let mutations = dp.mutations.lock();
+            assert_eq!(mutations.len(), 1);
+            let LoroSessionDocMutation::UpsertSystemNotice { entry, .. } = &mutations[0] else {
+                panic!("expected UpsertSystemNotice");
+            };
+            assert_eq!(entry["items"][0]["type"], "image_group");
+            assert!(entry["items"][0]["images"][0].get("downloadUrl").is_none());
+        }
+
+        let turn = LoroPendingUserTurn {
+            turn_id: "t-att-only".to_string(),
+            user_id: Some("u-1".to_string()),
+            prompt: "   ".to_string(),
+            input_blocks: vec![
+                json!({
+                    "type": "file",
+                    "fileId": sent[0].file_id,
+                    "fileName": "local-note.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": sent[0].size_bytes,
+                    "sha256": sent[0].sha256,
+                    "transport": "local",
+                    "machineId": "m-local",
+                }),
+                json!({
+                    "type": "file",
+                    "fileId": "file-cloud-1",
+                    "fileName": "remote.md",
+                    "mimeType": "text/markdown",
+                    "sizeBytes": cloud_file.len(),
+                    "sha256": cloud_file_sha,
+                    "transport": "r2",
+                }),
+                json!({
+                    "type": "image",
+                    "imageId": "img-cloud-1",
+                    "mimeType": "image/png",
+                    "fileName": "snap.png",
+                    "sizeBytes": cloud_png.len(),
+                }),
+            ],
+            mcp_server_ids: Vec::new(),
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+
+        let workdir = dir.path().join("workdir");
+        fs::create_dir_all(&workdir).expect("mkdir workdir");
+        let effective = materialize_turn_async(
+            Arc::clone(&deps),
+            Arc::clone(&attachments),
+            &ws,
+            &sid.0,
+            &workdir,
+            &turn,
+            false,
+        )
+        .await;
+        let prompt_blocks =
+            build_loro_prompt_blocks(&attachments, &ws, &sid.0, &effective, false, Some("u-1"))
+                .await
+                .expect("build_loro_prompt_blocks");
+
+        let resource_links: Vec<_> = prompt_blocks
+            .iter()
+            .filter(|b| matches!(b, AcpPromptBlock::ResourceLink { .. }))
+            .collect();
+        let images: Vec<_> = prompt_blocks
+            .iter()
+            .filter(|b| matches!(b, AcpPromptBlock::Image { .. }))
+            .collect();
+        assert_eq!(
+            resource_links.len(),
+            2,
+            "both local sent file and downloaded cloud file must produce resource_link blocks"
+        );
+        assert_eq!(
+            images.len(),
+            1,
+            "downloaded cloud image must inline as ACP image block"
+        );
     }
 }

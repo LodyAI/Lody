@@ -951,6 +951,16 @@ async fn handle_session_control(
             )
             .await
         }
+        "session/image-upload" => {
+            crate::attachments_ipc::handle_session_image_upload(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
         "session/file-upload" => {
             crate::attachments_ipc::handle_session_file_upload(
                 &st,

@@ -226,12 +226,17 @@ fn load_server_backend_for_profile(
     clock: Arc<dyn ClockPort>,
 ) -> Option<Arc<dyn BackendPort>> {
     let bearer_token = lody_backend::load_server_bearer_token(base_data_dir, profile);
-    let control =
-        lody_backend::ConvexControlBackend::from_profile(profile.clone(), bearer_token, clock)
-            .ok()?;
-    Some(Arc::new(lody_backend::ControlBackendPortAdapter::new(
-        Arc::new(control),
-    )))
+    let control = lody_backend::ConvexControlBackend::from_profile(
+        profile.clone(),
+        bearer_token.clone(),
+        clock,
+    )
+    .ok()?;
+    let mut adapter = lody_backend::ControlBackendPortAdapter::new(Arc::new(control));
+    if let Ok(uploader) = lody_backend::CloudAttachmentClient::from_profile(profile, bearer_token) {
+        adapter = adapter.with_cloud_attachments(Arc::new(uploader));
+    }
+    Some(Arc::new(adapter))
 }
 
 #[cfg(feature = "connected")]
@@ -284,10 +289,17 @@ fn resolve_connected_composition(
             &effective_data_dir,
         )?;
         let (backend, remote_sync) = match &bridge {
-            Some(b) => (
-                Some(b.backend_port(Arc::clone(clock))?),
-                Some(Arc::clone(b) as Arc<dyn RemoteSyncBridge>),
-            ),
+            Some(b) => {
+                let mut port = b.backend_port(Arc::clone(clock))?;
+                let bearer_token =
+                    lody_backend::load_server_bearer_token(&host_env.data_dir, &profile);
+                if let Ok(uploader) =
+                    lody_backend::CloudAttachmentClient::from_profile(&profile, bearer_token)
+                {
+                    port = lody_backend::attach_cloud_uploader(port, Arc::new(uploader));
+                }
+                (Some(port), Some(Arc::clone(b) as Arc<dyn RemoteSyncBridge>))
+            }
             None => (
                 load_server_backend_for_profile(&host_env.data_dir, &profile, Arc::clone(clock)),
                 None,
@@ -305,11 +317,19 @@ fn resolve_connected_composition(
     }
 
     let bridge =
-        lody_backend::CloudSyncBridge::from_env_and_data_dir(cloud_env, &host_env.data_dir);
+        lody_backend::CloudSyncBridge::from_env_and_data_dir(cloud_env.clone(), &host_env.data_dir);
     let backend = bridge
         .as_ref()
         .and_then(|b| match b.backend_port(Arc::clone(clock)) {
-            Ok(port) => Some(port),
+            Ok(mut port) => {
+                if let Some(uploader) = lody_backend::CloudAttachmentClient::from_env_and_data_dir(
+                    &cloud_env,
+                    &host_env.data_dir,
+                ) {
+                    port = lody_backend::attach_cloud_uploader(port, Arc::new(uploader));
+                }
+                Some(port)
+            }
             Err(err) => {
                 lody_telemetry::tracing::warn!(
                     error = %err.message,

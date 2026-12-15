@@ -1055,6 +1055,7 @@ impl LodyControlBackend for ConvexControlBackend {
 pub struct ControlBackendPortAdapter {
     control: Arc<dyn LodyControlBackend>,
     port_profile: BackendProfile,
+    cloud_attachments: Option<Arc<dyn lody_ports::CloudAttachmentUploadPort>>,
 }
 
 impl ControlBackendPortAdapter {
@@ -1063,7 +1064,16 @@ impl ControlBackendPortAdapter {
         Self {
             control,
             port_profile,
+            cloud_attachments: None,
         }
+    }
+
+    pub fn with_cloud_attachments(
+        mut self,
+        uploader: Arc<dyn lody_ports::CloudAttachmentUploadPort>,
+    ) -> Self {
+        self.cloud_attachments = Some(uploader);
+        self
     }
 
     pub fn server_profile(&self) -> &ServerProfile {
@@ -1198,6 +1208,10 @@ impl BackendPort for ControlBackendPortAdapter {
         self.control
             .entitlement()
             .map(|_| self as &dyn EntitlementPort)
+    }
+
+    fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
+        self.cloud_attachments.as_deref()
     }
 }
 

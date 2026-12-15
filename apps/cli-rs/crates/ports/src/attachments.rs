@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SESSION_IMAGE_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+pub const SESSION_IMAGE_MAX_COUNT: usize = 8;
 pub const SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES: u64 = 20 * 1024 * 1024;
 pub const SESSION_FILE_MAX_SIZE_BYTES: u64 = 100 * 1024 * 1024;
 pub const SESSION_FILE_MAX_COUNT: usize = 8;
+pub const SESSION_FILE_PART_SIZE_BYTES: usize = 16 * 1024 * 1024;
+pub const SESSION_FILE_PREVIEW_SNIFF_BYTES: usize = 8 * 1024;
 
 /// Whether a session or attachment id is safe to use as one path segment under
 /// the local `session-files` directory (workspace bundles pack and restore by it).
@@ -159,4 +162,120 @@ pub trait SessionAttachmentPort: Send + Sync {
         &self,
         request: &SendLocalFilesRequest,
     ) -> PortResult<Vec<SentLocalFileRecord>>;
+
+    /// Resolves the on-disk blob path of a locally stored `session/file-send-local` file, if present.
+    fn resolve_local_sent_file(
+        &self,
+        _session_id: &SessionId,
+        _storage_session_id: Option<&str>,
+        _file_id: &str,
+    ) -> PortResult<Option<PathBuf>> {
+        Ok(None)
+    }
+}
+
+/// Metadata for an image uploaded to the cloud session image store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedSessionImage {
+    pub image_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_image_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploaded_at: Option<u64>,
+}
+
+/// Metadata for a downloadable file uploaded to the cloud session file store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedSessionFile {
+    #[serde(rename = "type")]
+    pub block_type: String,
+    pub file_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub text_preview: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_session_id: Option<String>,
+    pub uploaded_at: u64,
+}
+
+/// Port for uploading and downloading plaintext cloud session images and files.
+pub trait CloudAttachmentUploadPort: Send + Sync {
+    /// Returns the base HTTP origin used to construct attachment download URLs, if available.
+    fn base_url(&self) -> Option<&str> {
+        None
+    }
+
+    /// Uploads a single local image file to the cloud session image store.
+    fn upload_session_image(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        file_path: &std::path::Path,
+        mime_type_hint: Option<&str>,
+    ) -> PortResult<UploadedSessionImage>;
+
+    /// Uploads a single local file to the cloud session file store (single-shot or multipart).
+    fn upload_session_file(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        file_path: &std::path::Path,
+        mime_type_hint: Option<&str>,
+    ) -> PortResult<UploadedSessionFile>;
+
+    /// Downloads plaintext cloud session file bytes when materializing a prompt attachment.
+    fn download_session_file_bytes(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _file_id: &str,
+    ) -> PortResult<Vec<u8>> {
+        Err(crate::error::PortError::with_code(
+            crate::error::ErrorCode::CapabilityUnavailable,
+            "cloud_attachment_download_unavailable",
+        ))
+    }
+
+    /// Downloads plaintext cloud session image bytes when materializing a prompt attachment.
+    fn download_session_image_bytes(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _image_id: &str,
+    ) -> PortResult<Vec<u8>> {
+        Err(crate::error::PortError::with_code(
+            crate::error::ErrorCode::CapabilityUnavailable,
+            "cloud_attachment_download_unavailable",
+        ))
+    }
 }

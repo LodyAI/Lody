@@ -22,11 +22,13 @@ pub mod workspace_catalog;
 
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use attachments::{
-    LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
-    PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
-    ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
-    SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
-    SentLocalFileRecord, SessionAttachmentPort,
+    CloudAttachmentUploadPort, LocalImageSource, PrepareAttachmentRequest,
+    PrepareLocalImageRequest, PreparedAttachmentResult, PreparedSessionImage,
+    ResolveLocalAttachmentRequest, ResolveLocalImageRequest, ResolvedLocalAttachment,
+    SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES, SESSION_FILE_PART_SIZE_BYTES,
+    SESSION_FILE_PREVIEW_SNIFF_BYTES, SESSION_IMAGE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES,
+    SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest, SentLocalFileRecord,
+    SessionAttachmentPort, UploadedSessionFile, UploadedSessionImage,
 };
 pub use backend::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobTransferPort,
