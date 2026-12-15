@@ -770,7 +770,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   const { createWorkspacePluginRegistry } =
     await import('../src/plugins/workspace-plugin-registry');
   const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
-  const { RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const { PluginSidebar, RoutedSurface } = await import('../src/plugins/shell-surfaces');
   const { SettingsStoryProviders, RoutedStory } =
     await import('../src/stories/settings-story-shell');
   const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
@@ -1018,6 +1018,11 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
                     params={{ range: '7d' }}
                   />
                 </RoutedStory>
+                <div data-testid="plugin-sidebar-probe">
+                  <PluginSidebar workspaceId={workspaceId}>
+                    <span data-testid="plugin-sidebar-body" />
+                  </PluginSidebar>
+                </div>
               </WorkspaceClientPluginsContext.Provider>
             </Provider>
           </AuthenticatedConvexContext.Provider>
@@ -1042,6 +1047,19 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     }
 
     expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
+    const sidebarProbe = container.querySelector<HTMLElement>(
+      '[data-testid="plugin-sidebar-probe"]'
+    );
+    const pulseSidebarButton = Array.from(sidebarProbe?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === 'Pulse'
+    );
+    expect(pulseSidebarButton).not.toBeUndefined();
+    // The entry belongs to the sidebar header slot, before the native sidebar body.
+    expect(
+      pulseSidebarButton!.compareDocumentPosition(
+        sidebarProbe!.querySelector('[data-testid="plugin-sidebar-body"]')!
+      ) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
     expect(container.textContent).toContain('cargo test --workspace');
     expect(container.textContent).toContain('92%');
 
