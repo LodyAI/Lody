@@ -4,7 +4,8 @@ use super::{
 };
 use crate::kernel_action_exec::SessionSlot;
 use crate::loro_session_lifecycle::{
-    SupervisorWakeCallback, collect_active_session_ids, wait_for_slot_drain_finish,
+    SupervisorWakeCallback, collect_active_session_ids, collect_busy_or_draining_session_ids,
+    wait_for_slot_drain_finish,
 };
 use futures_util::future::join_all;
 use lody_kernel::{KernelAction, KernelEvent};
@@ -245,6 +246,10 @@ impl LoroSessionRunner {
 
     pub(crate) fn active_session_ids(&self) -> Vec<String> {
         collect_active_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
+    }
+
+    pub(crate) fn busy_or_draining_session_ids(&self) -> Vec<String> {
+        collect_busy_or_draining_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
     }
 
     pub(super) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)

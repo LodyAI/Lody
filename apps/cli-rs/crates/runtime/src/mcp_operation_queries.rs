@@ -207,6 +207,9 @@ impl DaemonRuntime {
             if did_cancel || updated.state != OperationState::Active {
                 self.release_delegated_operation_watch(&req.invoking_session_id.0, op_id);
                 notify_wait_operation(&req.invoking_session_id.0, op_id);
+                if did_cancel && !updated.items.iter().any(|item| item.standalone) {
+                    self.wake_workspace_supervisor(&req.workspace_id);
+                }
             }
             (before, updated, did_cancel)
         };

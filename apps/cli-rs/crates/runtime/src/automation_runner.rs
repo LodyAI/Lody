@@ -2692,6 +2692,9 @@ impl DaemonRuntime {
             &operation_id,
             turn_id,
         )?;
+        if probe.as_ref().is_some_and(|p| p.mq_unreadable) {
+            return Ok(false);
+        }
         let submitted = probe.is_some_and(|p| {
             p.in_message_queue
                 || p.in_doc_history

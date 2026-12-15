@@ -318,6 +318,19 @@ impl LoroHistorySink {
         ok
     }
 
+    pub(crate) async fn mark_turn_seen(&self, turn_id: &str) {
+        if self
+            .mutate_doc_checked(LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: turn_id.to_string(),
+                status: "seen".to_string(),
+                mark_read: true,
+            })
+            .await
+        {
+            self.notify_doc_room();
+        }
+    }
+
     pub(crate) async fn mark_turn_processing_checked(
         &self,
         turn_id: &str,
@@ -333,6 +346,9 @@ impl LoroHistorySink {
                 mark_read: true,
             })
             .await;
+        if user_ok {
+            self.notify_doc_room();
+        }
         let init_status = json!({ "type": "initializing", "stage": "acp" });
         let mut start_meta = BTreeMap::new();
         start_meta.insert("status".to_string(), init_status.clone());
@@ -340,7 +356,6 @@ impl LoroHistorySink {
         start_meta.insert("lastRunningSeen".to_string(), json!(started_ms));
         self.update_meta(start_meta).await;
         self.push_presence(Some(init_status));
-        self.notify_doc_room();
         self.notify_meta_room();
 
         let assistant_ok = self
@@ -352,9 +367,11 @@ impl LoroHistorySink {
                 model_info,
             })
             .await;
+        if assistant_ok {
+            self.notify_doc_room();
+        }
         self.sync_steer_meta_status(turn_id, "processing", "submitted")
             .await;
-        self.notify_doc_room();
         user_ok && assistant_ok
     }
 
@@ -2720,6 +2737,111 @@ rl.on("line", (line) => {
                 assert_eq!(tool_name.as_deref(), Some("Read"));
             }
             other => panic!("expected ToolCall block, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_turn_seen_persists_read_true_and_notifies_doc_room_before_processing() {
+        use lody_engine::LoroEngineHub;
+        use lody_ports::MachineId;
+
+        struct RecordingPushSink {
+            rooms: Mutex<Vec<DataPlaneRoom>>,
+        }
+        impl DataPlanePushSink for RecordingPushSink {
+            fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
+                self.rooms.lock().push(room);
+            }
+            fn push_session_presence(
+                &self,
+                _workspace_id: &str,
+                _session_id: &str,
+                _status: Option<Value>,
+            ) {
+            }
+        }
+
+        let hub = LoroEngineHub::in_memory(MachineId("m-seen".to_string()));
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let ws = WorkspaceId("local".to_string());
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(2_000));
+
+        for is_roost in [false, true] {
+            let sid = if is_roost {
+                "sess-seen-roost"
+            } else {
+                "sess-seen-loro"
+            };
+            let turn_id = "turn-seen-1";
+            if is_roost {
+                dp.roost_upsert_raw_entry(
+                    &ws,
+                    sid,
+                    &json!({
+                        "id": turn_id,
+                        "role": "user",
+                        "status": "pending",
+                        "read": false,
+                        "items": [{ "type": "text", "text": "hello" }]
+                    }),
+                )
+                .unwrap();
+            } else {
+                dp.mutate_loro_session_doc(
+                    &ws,
+                    sid,
+                    false,
+                    &LoroSessionDocMutation::AppendUserTurn {
+                        turn_id: turn_id.to_string(),
+                        user_id: "u1".to_string(),
+                        author: None,
+                        status: "pending".to_string(),
+                        timestamp: "2026-12-12T00:00:00Z".to_string(),
+                        text: "hello".to_string(),
+                        items: Some(vec![json!({ "type": "text", "text": "hello" })]),
+                        input_config: json!({ "prompt": "hello" }),
+                    },
+                )
+                .unwrap();
+            }
+
+            let push = Arc::new(RecordingPushSink {
+                rooms: Mutex::new(Vec::new()),
+            });
+            let sink = LoroHistorySink {
+                data_plane: Arc::clone(&dp),
+                push_sink: Arc::new(RwLock::new(Some(
+                    Arc::clone(&push) as Arc<dyn DataPlanePushSink>
+                ))),
+                roost_mutated: Arc::new(RwLock::new(None)),
+                clock: Arc::clone(&clock),
+                workspace_id: ws.clone(),
+                session_id: sid.to_string(),
+                is_roost,
+                writer: None,
+                unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            };
+
+            sink.mark_turn_seen(turn_id).await;
+
+            let entries = if is_roost {
+                dp.roost_read_raw_entries(&ws, sid).unwrap()
+            } else {
+                dp.read_loro_session_history_entries(&ws, sid).unwrap()
+            };
+            let user_row = entries
+                .iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))
+                .expect("user row present");
+            assert_eq!(user_row.get("status"), Some(&json!("seen")));
+            assert_eq!(user_row.get("read"), Some(&json!(true)));
+            assert!(
+                push.rooms.lock().iter().any(|r| matches!(
+                    r,
+                    DataPlaneRoom::Doc { doc_id } if doc_id == &format!("session-{sid}")
+                )),
+                "mark_turn_seen must immediately notify doc room push sink"
+            );
         }
     }
 }

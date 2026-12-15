@@ -669,7 +669,15 @@ impl DaemonRuntime {
         .await
         .warn_on_err("mcp_orchestration.settle_failed_join")
         {
-            res.log_warn_if_err(log_label);
+            match res {
+                Ok(Some(settled)) => {
+                    if !standalone && settled.state == OperationState::Finished {
+                        self.wake_workspace_supervisor(&WorkspaceId(settled.workspace_id));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => Err::<(), _>(err).log_warn_if_err(log_label),
+            }
         }
     }
 

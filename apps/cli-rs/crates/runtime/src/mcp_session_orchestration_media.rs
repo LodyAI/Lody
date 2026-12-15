@@ -181,7 +181,7 @@ impl DaemonRuntime {
     ) -> PortResult<AppResponse> {
         let key = (invoking_session_id.to_string(), operation_id.to_string());
         let (tx, mut rx) = register_wait_notifier(invoking_session_id, operation_id);
-        let _cleanup = WaitNotifierCleanup { key, tx };
+        let cleanup = WaitNotifierCleanup { key, tx };
         let started_mono_ms = self.deps.clock.now_monotonic_ms().as_u64();
         let timeout_u64 = timeout_ms.max(1) as u64;
         let mut deadline_fut =
@@ -204,15 +204,18 @@ impl DaemonRuntime {
                     let deps_ack = Arc::clone(&self.deps);
                     let req_ack = invoking_session_id.to_string();
                     let op_ack = operation_id.to_string();
-                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         deps_ack
                             .inbox
                             .acknowledge_operation_receipt(&req_ack, &op_ack, now_ms)
                     })
                     .await
                     {
-                        Err::<(), _>(PortError::new(PortErrorKind::Internal, err.to_string()))
-                            .log_warn_if_err("mcp_orchestration.wait_ack_join");
+                        Ok(res) => res.log_warn_if_err("mcp_orchestration.wait_ack"),
+                        Err(err) => {
+                            Err::<(), _>(PortError::new(PortErrorKind::Internal, err.to_string()))
+                                .log_warn_if_err("mcp_orchestration.wait_ack_join");
+                        }
                     }
                     let duration_ms = self
                         .deps
@@ -256,6 +259,8 @@ impl DaemonRuntime {
                 .as_u64()
                 .saturating_sub(started_mono_ms);
             if clock_timed_out || clock_elapsed >= timeout_u64 {
+                drop(cleanup);
+                self.wake_workspace_supervisor(workspace_id);
                 let final_snapshot = current
                     .as_ref()
                     .map(StoredOperationRecord::to_snapshot_json)

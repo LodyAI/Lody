@@ -518,6 +518,11 @@ impl DaemonRuntime {
         match reload_res {
             Ok(Some(reloaded)) if reloaded.state != OperationState::Active => {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
+                crate::mcp_session_orchestration::notify_wait_operation(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                );
+                self.wake_workspace_supervisor(&WorkspaceId(op.workspace_id.clone()));
                 Some(Ok(reloaded))
             }
             Ok(None) => {
@@ -1504,6 +1509,33 @@ impl DaemonRuntime {
         }
     }
 
+    fn remote_op_meta_signals_completion(&self, op: &StoredOperationRecord) -> bool {
+        if op.state != OperationState::Active {
+            return false;
+        }
+        let Some(dp) = self.data_plane.as_ref() else {
+            return false;
+        };
+        let Some(ctx) = build_remote_op_target_context(dp, &self.deps.machine_id.0, op) else {
+            return false;
+        };
+        if !ctx.input_durable || ctx.standalone {
+            return false;
+        }
+        let ws = WorkspaceId(op.workspace_id.clone());
+        let Ok(Some(fields)) = dp.read_session_meta_fields_map(&ws, &ctx.target_sid) else {
+            return false;
+        };
+        let is_archived = fields.get("isArchived").and_then(Value::as_bool) == Some(true);
+        let handled = fields.get("lastHandledUserMsgId").and_then(Value::as_str)
+            == Some(ctx.user_turn_id.as_str());
+        let failed = fields.get("lastFailedUserMsgId").and_then(Value::as_str)
+            == Some(ctx.user_turn_id.as_str());
+        let canceled = fields.get("lastCanceledTurn").and_then(Value::as_str)
+            == Some(ctx.user_turn_id.as_str());
+        is_archived || handled || failed || canceled
+    }
+
     fn remote_op_needs_recovery_retry(&self, op: &StoredOperationRecord) -> bool {
         if op.state != OperationState::Active {
             return false;
@@ -1648,11 +1680,26 @@ impl DaemonRuntime {
                 let now_ms = this.deps.clock.now_epoch_ms().as_i64();
                 let this_reap = this.clone();
                 let (has_held_watches, min_remaining_ms) = tokio::task::spawn_blocking(move || {
-                    this_reap
-                        .deps
-                        .inbox
-                        .expire_overdue_operations(now_ms)
-                        .log_warn_if_err("mcp_remote_dispatch.deadline_reaper");
+                    let watched_workspaces: BTreeSet<WorkspaceId> = this_reap
+                        .remote_retry_state
+                        .held_session_watches
+                        .lock()
+                        .values()
+                        .map(|entry| entry.workspace_id.clone())
+                        .collect();
+                    let expired = match this_reap.deps.inbox.expire_overdue_operations(now_ms) {
+                        Ok(count) => count,
+                        Err(err) => {
+                            Err::<(), _>(err)
+                                .log_warn_if_err("mcp_remote_dispatch.deadline_reaper");
+                            0
+                        }
+                    };
+                    if expired > 0 {
+                        for ws in &watched_workspaces {
+                            this_reap.wake_workspace_supervisor(ws);
+                        }
+                    }
                     this_reap.sync_held_delegated_operation_watches();
                     let held_keys: BTreeSet<(String, String)> = this_reap
                         .remote_retry_state
@@ -2684,7 +2731,8 @@ impl DaemonRuntime {
                         .into_iter()
                         .filter(|op| {
                             op.workspace_id == workspace_id.0
-                                && self.remote_op_needs_recovery_retry(op)
+                                && (self.remote_op_needs_recovery_retry(op)
+                                    || self.remote_op_meta_signals_completion(op))
                                 && !inflight.contains(&(
                                     op.requester_session_id.clone(),
                                     op.operation_id.clone(),
@@ -2699,6 +2747,14 @@ impl DaemonRuntime {
                             }
                         }));
                     }
+                }
+                if self
+                    .deps
+                    .inbox
+                    .pending_operation_receipts(workspace_id, &self.deps.machine_id.0)
+                    .is_ok_and(|rows| !rows.is_empty())
+                {
+                    self.wake_workspace_supervisor(workspace_id);
                 }
             }
             DataPlaneRoom::FlockDoc { .. } => {}
