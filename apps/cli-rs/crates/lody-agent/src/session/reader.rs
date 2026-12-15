@@ -417,7 +417,10 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 .unwrap_or("ACP request error")
                 .to_string();
             let data = err.get("data").cloned();
-            let mut failure = AcpFailure::from_rpc_error(waiter.method, code, message, data);
+            let mut failure = crate::quirks::normalize_open_error(
+                rpc.supervisor.adapter_id(),
+                AcpFailure::from_rpc_error(waiter.method, code, message, data),
+            );
             if rpc.supervisor.has_external_mcp_credentials() {
                 // An agent may echo connection parameters in its error message or data.
                 match &mut failure {

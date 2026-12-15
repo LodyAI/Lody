@@ -1123,6 +1123,12 @@ fn ts_pause_rejects_stale_or_syncing_doc_and_publishes_atomic_pause_across_resta
     assert_eq!(proposal.status, "pending_confirmation");
     assert_eq!(proposal.schedule_id.as_deref(), Some("sched_pause_1"));
     assert_eq!(proposal.base_revision, Some(before_edit.content_revision));
+    let edit_card = reopened
+        .flock_get_value(&ws, &sr_room, &["proposal", &proposal.proposal_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(edit_card["baseActivityId"], "actv_create");
+    assert_eq!(edit_card["title"], before_edit.title);
     let replayed = repo
         .propose_schedule_edit(
             &ws,

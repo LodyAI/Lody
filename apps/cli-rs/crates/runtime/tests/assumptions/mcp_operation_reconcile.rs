@@ -6,7 +6,7 @@ use lody_app::{
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, AcpInboundEvent, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
+    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort, ControlPlanePort,
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
     LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision, OperationItemError,
     OperationItemRecord, OperationItemStatus, OperationKind, OperationState, ProfileId,
@@ -27,6 +27,7 @@ struct ReconcileTestInbox {
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
     get_overrides: Mutex<VecDeque<PortResult<Option<StoredOperationRecord>>>>,
     acked: Mutex<BTreeSet<(String, String)>>,
+    receipt_delivered: tokio::sync::Notify,
     receipts: Mutex<BTreeSet<(String, String)>>,
 }
 
@@ -299,7 +300,24 @@ impl InboxStorePort for ReconcileTestInbox {
             .lock()
             .expect("acked")
             .insert((requester_session_id.to_string(), operation_id.to_string()));
+        self.receipt_delivered.notify_one();
         Ok(())
+    }
+
+    fn pending_operation_receipts(
+        &self,
+        workspace: &WorkspaceId,
+        machine: &str,
+    ) -> PortResult<Vec<StoredOperationRecord>> {
+        let ops = self.ops.lock().unwrap();
+        let receipts = self.receipts.lock().unwrap();
+        let acked = self.acked.lock().unwrap();
+        Ok(receipts
+            .difference(&acked)
+            .filter_map(|k| ops.get(k))
+            .filter(|op| op.workspace_id == workspace.0 && op.owner_machine_id == machine)
+            .cloned()
+            .collect())
     }
 
     fn list_active_operations(&self) -> PortResult<Vec<StoredOperationRecord>> {
@@ -3484,5 +3502,64 @@ async fn mcp_create_and_chat_in_lock_reload_rejects_error_and_missing_without_us
     }
     assert_eq!(push_attempts.load(Ordering::SeqCst), pushes_before);
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn mounting_a_workspace_delivers_a_missed_child_result_without_operation_get() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-receipt".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "child-result",
+        "child",
+        "child-turn",
+        false,
+        true,
+    );
+    inbox
+        .settle_operation_direct(
+            "sess-caller",
+            "child-result",
+            OperationItemStatus::Succeeded,
+            Some("child"),
+            Some("child-turn"),
+            Some("answer"),
+            Some("synthetic child reply"),
+            None,
+            false,
+            false,
+            clock.now_epoch_ms().as_i64(),
+        )
+        .unwrap();
+
+    runtime.attach_workspace(&ws, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("automatic delivery before any MCP query");
+    let snapshot = hub
+        .read_session_doc_snapshot_fields(&ws, "sess-caller")
+        .unwrap()
+        .unwrap();
+    // Queue promotion can happen before this read. Either way there must be
+    // exactly one durable continuation at the point of acknowledgement.
+    let replies = snapshot
+        .history
+        .iter()
+        .filter(|turn| {
+            turn["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("inbox-"))
+        })
+        .count();
+    assert_eq!(snapshot.queued_count + replies, 1);
+    assert!(
+        inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty()
+    );
     runtime.shutdown().await;
 }

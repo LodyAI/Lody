@@ -8,6 +8,8 @@ use crate::{DaemonDependencies, DaemonRuntime};
 
 #[path = "mcp_chat_recovery.rs"]
 mod mcp_chat_recovery;
+#[path = "mcp_inbox_delivery.rs"]
+mod mcp_inbox_delivery;
 #[path = "mcp_operation_queries.rs"]
 mod mcp_operation_queries;
 #[path = "mcp_operation_reconcile.rs"]
@@ -517,10 +519,12 @@ pub(super) fn build_delegated_author(
 pub(crate) fn build_turn_settlement_hook(
     deps: Arc<DaemonDependencies>,
     data_plane: Arc<dyn DataPlaneSyncPort>,
+    wake: crate::loro_session_lifecycle::SupervisorWakeCallback,
 ) -> crate::loro_session_runner::TurnSettlementHook {
     Arc::new(move |event: LoroTurnSettlement| {
         let deps = Arc::clone(&deps);
         let data_plane = Arc::clone(&data_plane);
+        let wake = Arc::clone(&wake);
         let settle_fut = async move {
             let now_ms = deps.clock.now_epoch_ms().as_i64();
             let mut output_text: Option<String> = None;
@@ -600,6 +604,10 @@ pub(crate) fn build_turn_settlement_hook(
                     now_ms,
                 ) {
                     Ok(notices) => {
+                        // The runner can signal idle before this asynchronous commit finishes.
+                        if !notices.is_empty() {
+                            wake(&event.workspace_id);
+                        }
                         for n in notices {
                             notify_wait_operation(&n.requester_session_id, &n.operation_id);
                         }

@@ -713,6 +713,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
 
     let handle = bridge
         .start(RemoteSyncContext {
+            preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
             machine_id: "m_roost_1".to_string(),
@@ -942,6 +943,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     let meta_before_reconnect = *meta_sse_count_rx.borrow();
     let handle2 = bridge
         .start(RemoteSyncContext {
+            preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
             machine_id: "m_roost_1".to_string(),
@@ -2121,6 +2123,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
     let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let handle = bridge
         .start(RemoteSyncContext {
+            preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
             machine_id: "m_cap".to_string(),

@@ -334,6 +334,14 @@ pub trait InboxStorePort: Send + Sync {
     fn expire_overdue_operations(&self, _now_ms: i64) -> PortResult<usize> {
         Ok(0)
     }
+    /// Oldest unclaimed automatic receipt per idle requester, including after restart.
+    fn pending_operation_receipts(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _owner_machine_id: &str,
+    ) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
+        Ok(Vec::new())
+    }
     fn list_active_operations(&self) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
         Ok(Vec::new())
     }

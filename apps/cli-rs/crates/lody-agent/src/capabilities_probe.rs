@@ -482,15 +482,10 @@ pub(crate) fn probe_acp_capabilities(
             });
         }
         Err(AcpFailure::AgentRpc {
-            code,
+            code: -32000,
             message,
-            ref data,
             ..
-        }) if code == -32000
-            || (config.cli_type == "builtin"
-                && config.agent_type == "pi"
-                && crate::quirks::kimi_pi::missing_pi_credentials(code, data.as_ref())) =>
-        {
+        }) => {
             rpc.shutdown();
             return Ok(AcpCapabilityRefreshOutcome {
                 config_id: config.id.clone(),

@@ -388,6 +388,21 @@ impl ApplicationService for DaemonRuntime {
         resolve_session_exists_in_workspace(self, workspace_id, session_id)
     }
 
+    fn has_web_preview(&self) -> bool {
+        lody_agent::node_runtime::EMBEDDED
+            || std::env::current_exe()
+                .is_ok_and(|p| p.with_file_name("lody-preview-worker.mjs").is_file())
+    }
+    fn web_preview(
+        &self,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        self.request_preview(caller, ws, method, params)
+    }
+
     fn revoke_preview_candidate(
         &self,
         _caller: &VerifiedPrincipal,

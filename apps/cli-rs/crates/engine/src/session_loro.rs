@@ -66,6 +66,29 @@ pub(crate) fn loro_to_json(val: &LoroValue) -> Value {
     }
 }
 
+pub(crate) fn session_preview(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    state: Option<&Value>,
+) -> PortResult<Value> {
+    let lock = hub.session_doc_lock(ws, sid);
+    let _guard = lock.lock();
+    let (room, doc) = load_session_doc(hub, ws, sid)?;
+    let map = doc.get_map("preview");
+    if let Some(value) = state {
+        let before = doc.oplog_vv();
+        for k in ["candidate", "connection"] {
+            if let Some(v) = value.get(k) {
+                map.insert(k, json_to_loro_value(v))
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            }
+        }
+        commit_session_doc_delta(hub, ws, &room, &doc, &before)?;
+    }
+    Ok(loro_to_json(&map.get_deep_value()))
+}
+
 fn load_session_doc(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

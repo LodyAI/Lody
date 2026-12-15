@@ -612,6 +612,41 @@ pub(crate) async fn dispatch_machine_rpc_op(
     params: &Value,
 ) -> Option<PortResult<MachineRpcOpOutcome>> {
     match method {
+        "session/preview-status"
+        | "session/preview-revoke"
+        | "session/preview-create"
+        | "session/preview-endpoint-acquire"
+        | "session/preview-endpoint-release"
+            if st.service.has_web_preview() =>
+        {
+            Some(
+                async {
+                    reject_wildcard_workspace(&workspace_id)?;
+                    let sid = parse_nonempty_str(params, "sessionId")?;
+                    assert_owner_session_matches(owner_session_id, &sid)?;
+                    if params["requestedByUserId"]
+                        .as_str()
+                        .is_some_and(|u| u != st.local_user_id)
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "preview owner mismatch",
+                        ));
+                    }
+                    let service = st.service.clone();
+                    let caller = caller.clone();
+                    let method = method.to_owned();
+                    let args = params.clone();
+                    tokio::task::spawn_blocking(move || {
+                        service.web_preview(&caller, &workspace_id, &method, args)
+                    })
+                    .await
+                    .map_err(|_| PortError::new(PortErrorKind::Internal, "preview join failed"))?
+                    .map(MachineRpcOpOutcome::Ok)
+                }
+                .await,
+            )
+        }
         "session/preview-status" => Some(
             handle_rpc_preview_status(st, caller, workspace_id, owner_session_id, params).await,
         ),

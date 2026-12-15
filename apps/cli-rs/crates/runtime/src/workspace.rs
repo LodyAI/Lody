@@ -544,6 +544,10 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
+                rt_clone
+                    .deliver_operation_receipts(&ws_clone)
+                    .await
+                    .log_warn_if_err("inbox.deliver_operation_receipts");
                 let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
                     .await
                     .ok()

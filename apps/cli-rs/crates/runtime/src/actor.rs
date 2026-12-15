@@ -2005,6 +2005,9 @@ impl SessionActor {
                     resume_session_id: None,
                 };
                 let spec_for_launch = spec.clone();
+                let data_plane = self.data_plane.clone();
+                let workspace = self.opts.workspace_id.clone();
+                let custom = self.opts.custom_acp.is_some();
                 let active_generation = Arc::new(AtomicU64::new(generation.0));
                 let prompt_in_flight = Arc::new(AtomicBool::new(false));
                 let exited = Arc::new(AtomicBool::new(false));
@@ -2023,12 +2026,27 @@ impl SessionActor {
                     let permit = sem.acquire_owned().await;
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
-                        deps.acp.launch_session(&spec_for_launch, sink)
+                        let launch = if custom {
+                            spec_for_launch
+                        } else {
+                            resolve_local_agent(
+                                &deps,
+                                data_plane.as_deref(),
+                                &workspace,
+                                spec_for_launch,
+                            )?
+                        };
+                        let port = deps.acp.launch_session(&launch, sink)?;
+                        Ok((port, launch))
                     })
                     .await
                     .unwrap_or_else(|e| {
                         Err(PortError::new(PortErrorKind::Internal, e.to_string()))
                     });
+                    let (result, spec) = match result {
+                        Ok((port, launch)) => (Ok(port), launch),
+                        Err(err) => (Err(err), spec),
+                    };
                     tx.send(ActorEvent::PrepareCompleted {
                         generation,
                         adapter_id,
@@ -2443,4 +2461,57 @@ impl Drop for SessionActor {
             );
         }
     }
+}
+
+fn resolve_local_agent(
+    deps: &DaemonDependencies,
+    data_plane: Option<&dyn DataPlaneSyncPort>,
+    workspace: &WorkspaceId,
+    spec: AcpSpawnSpec,
+) -> PortResult<AcpSpawnSpec> {
+    let (agent, id) = if let Some(binding) = spec.adapter_id.strip_prefix("builtin:") {
+        binding.split_once(':').unwrap_or((binding, ""))
+    } else if deps.artifacts.is_builtin(&spec.adapter_id) {
+        (spec.adapter_id.as_str(), "")
+    } else {
+        return Ok(spec);
+    };
+    let cfg = if id.is_empty() {
+        crate::parse_agent_config_record(
+            &spec.adapter_id,
+            &serde_json::json!({"cliType":"builtin", "agentType":agent}),
+        )
+    } else {
+        let raw = data_plane
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Agent configuration store unavailable",
+                )
+            })?
+            .read_agent_config(workspace, &deps.machine_id.0, id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    "Saved agent configuration not found on this machine",
+                )
+            })?;
+        crate::parse_agent_config_record(id, &raw)
+    };
+    if cfg.cli_type != "builtin"
+        || (!agent.is_empty() && cfg.agent_type != agent)
+        || !deps.artifacts.is_builtin(&cfg.agent_type)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Built-in agent does not match the saved configuration",
+        ));
+    }
+    let mut launch = deps
+        .artifacts
+        .resolve_acp_launch_spec(&cfg, &spec.cwd, spec.mcp_mounts)?;
+    let mut env = (deps.agent_env_builder)(&launch.command);
+    env.extend(launch.env);
+    launch.env = env;
+    Ok(launch)
 }

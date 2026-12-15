@@ -293,6 +293,20 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
                     dsh_node_resolver: req.dsh_node_resolver,
                     on_progress: req.on_progress,
                 };
+                let bundled;
+                if crate::node_runtime::EMBEDDED
+                    && req.bundled_dist_dir.is_none()
+                    && builtin::find_builtin_spec(&req.config.agent_type)
+                        .is_some_and(|s| s.adapter_file.is_some())
+                {
+                    bundled = crate::node_runtime::bundle(req.install_root).map_err(|e| {
+                        AcpFailure::LaunchConfig {
+                            agent_type: req.config.agent_type.clone(),
+                            detail: e.message,
+                        }
+                    })?;
+                    req_with_gw.bundled_dist_dir = Some(&bundled);
+                }
                 let gw = effective_magpie_gateway(req);
                 req_with_gw.magpie_gateway_url = gw.as_deref();
                 let resolved =
@@ -337,7 +351,27 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
             }
         };
 
-    let env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
+    let mut launch_env = launch_env;
+    let node = if crate::node_runtime::EMBEDDED
+        && req.config.cli_type == "builtin"
+        && (command == Path::new("node") || command == Path::new("npx"))
+    {
+        let exe = crate::node_runtime::ensure(req.install_root, req.source, req.proxy_url)
+            .map_err(|e| AcpFailure::LaunchConfig {
+                agent_type: req.config.agent_type.clone(),
+                detail: e.message,
+            })?;
+        if req.config.agent_type == "deepseek" && command == Path::new("npx") {
+            launch_env.insert(
+                deepseek::DSH_NODE_EXECUTABLE_ENV.to_owned(),
+                exe.to_string_lossy().into_owned(),
+            );
+        }
+        Some(exe)
+    } else {
+        None
+    };
+    let mut env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
         cli_type: &req.config.cli_type,
         agent_type: &req.config.agent_type,
         command: &command,
@@ -351,6 +385,38 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
         dsh_node_resolver: req.dsh_node_resolver,
     })?;
 
+    let mut args = args;
+    let command = if let Some(exe) = node {
+        if command == Path::new("npx") {
+            args.insert(
+                0,
+                crate::node_runtime::npx_script(&exe)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if let Some(bin) = exe.parent() {
+            let key = env
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("PATH"))
+                .cloned()
+                .unwrap_or_else(|| "PATH".to_owned());
+            let value = env.entry(key).or_default();
+            #[cfg(unix)]
+            if value.is_empty() {
+                *value = "/usr/bin:/bin".into();
+            }
+            *value = format!(
+                "{}{}{}",
+                bin.display(),
+                env_pipeline::path_delimiter(),
+                value
+            );
+        }
+        exe
+    } else {
+        command
+    };
     Ok(ResolvedLaunch {
         command,
         args,
@@ -479,6 +545,7 @@ mod tests {
         fs::write(&stub_bin, "#!/bin/sh\n").unwrap();
         seed_bundled_adapters(&dist_dir);
         seed_managed_pi_runtime(&data_dir);
+        crate::node_runtime::seed_cached_node(&data_dir);
 
         let installer = crate::ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
             .with_launch_paths(base_test_env(&home, &data_dir));
@@ -516,6 +583,31 @@ mod tests {
 
             let resolved = resolve(&req)
                 .unwrap_or_else(|e| panic!("builtin '{}' failed: {e}", spec.agent_type));
+            if crate::node_runtime::EMBEDDED
+                && matches!(
+                    spec.kind.as_str(),
+                    "managed-adapter-node"
+                        | "managed-with-adapter"
+                        | "bundled-adapter-node"
+                        | "sorbet-connector"
+                        | "deepseek-harness"
+                )
+            {
+                let expected = crate::node_runtime::ensure(&data_dir, &source, None).unwrap();
+                assert_eq!(resolved.command, expected);
+                assert_eq!(
+                    std::env::split_paths(&resolved.env["PATH"])
+                        .next()
+                        .as_deref(),
+                    expected.parent()
+                );
+                if spec.agent_type == "deepseek" {
+                    assert_eq!(
+                        Path::new(&resolved.args[0]),
+                        crate::node_runtime::npx_script(&expected)
+                    );
+                }
+            }
             match spec.agent_type.as_str() {
                 "claude" => {
                     assert_eq!(
@@ -572,7 +664,11 @@ mod tests {
                             .env
                             .get("LODY_DSH_NODE_EXECUTABLE")
                             .map(String::as_str),
-                        Some("/usr/local/bin/node")
+                        Some(if crate::node_runtime::EMBEDDED {
+                            resolved.command.to_str().unwrap()
+                        } else {
+                            "/usr/local/bin/node"
+                        })
                     );
                     assert!(
                         resolved
@@ -633,6 +729,7 @@ mod tests {
         fs::write(&stub_bin, "#!/bin/sh\n").unwrap();
         seed_bundled_adapters(&dist_dir);
         seed_managed_pi_runtime(&data_dir);
+        crate::node_runtime::seed_cached_node(&data_dir);
 
         let base_env = base_test_env(&home, &data_dir);
         let in_flight = InFlightRegistry::default();
@@ -1000,7 +1097,13 @@ mod tests {
         let in_flight = InFlightRegistry::default();
         let source = ManagedArtifactSource::Disabled;
         let noop_progress = |_p: AcpBinaryProgress| {};
-        let cfg = make_config("builtin", "claude", None, BTreeMap::new());
+        crate::node_runtime::seed_cached_node(&data_dir);
+        let cfg = make_config(
+            "builtin",
+            "claude",
+            builtin_test_overrides("claude", &temp.path().join("stub")),
+            BTreeMap::new(),
+        );
         let mut req = LaunchRequest::new(
             &in_flight,
             &source,

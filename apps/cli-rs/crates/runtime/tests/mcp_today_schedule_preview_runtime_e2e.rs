@@ -644,4 +644,98 @@ async fn propose_schedule_with_options_persists_destination_and_target_losslessl
         .unwrap();
     assert_eq!(persisted1_after["destination"], dest_new);
     assert_eq!(persisted1_after["target"], target_full);
+
+    let history = hub
+        .read_loro_session_history_entries(&ws, &invoking_session.0)
+        .unwrap();
+    assert_eq!(history.len(), 3, "replay should not add a card");
+    let card = history
+        .iter()
+        .find(|entry| entry["id"] == "schedule-proposal-req_new_1")
+        .unwrap();
+    assert_eq!(card["role"], "system");
+    assert_eq!(card["items"][0]["name"], "schedule_proposal");
+    let meta = &card["items"][0]["meta"];
+    assert_eq!(meta["proposalId"], "req_new_1");
+    assert_eq!(meta["prompt"], "Summarize open PRs");
+    assert_eq!(meta["destination"], dest_new);
+    assert_eq!(meta["target"]["project"], target_full["project"]);
+    assert!(meta["target"].get("projectId").is_none());
+    let interval = history
+        .iter()
+        .find(|entry| entry["id"] == "schedule-proposal-req_own_2")
+        .unwrap();
+    assert_eq!(
+        interval["items"][0]["meta"]["rule"],
+        json!({"kind":"minutes", "every":30})
+    );
+    let invalid = runtime
+        .propose_schedule_with_options(
+            &caller,
+            &ws,
+            &invoking_session,
+            "invalid".into(),
+            "Invalid".into(),
+            "No-op".into(),
+            json!({"kind":"minutes", "every":0}),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(invalid.kind, PortErrorKind::InvalidInput);
+    assert_eq!(
+        hub.read_loro_session_history_entries(&ws, &invoking_session.0)
+            .unwrap(),
+        history
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_proposal_replay_returns_the_confirmation_from_roost() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, ws, caller) = build_fixture(dir.path(), None, None);
+    let sid = SessionId("sched-roost".into());
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&["e", "session-sched-roost"], &json!(true))],
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([
+            ("userId".into(), json!("alice")),
+            ("machineId".into(), json!("machine-p2d2")),
+            ("historyBackend".into(), json!("roost")),
+        ]),
+    )
+    .unwrap();
+    let propose = || {
+        runtime
+            .propose_schedule_with_options(
+                &caller,
+                &ws,
+                &sid,
+                "rr1".into(),
+                "Review".into(),
+                "Summarize".into(),
+                json!({"kind":"manual"}),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(propose().status, "pending_confirmation");
+    let mut entries = hub.roost_read_raw_entries(&ws, &sid.0).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "schedule-proposal-rr1");
+    entries[0]["items"][0]["meta"]["outcome"] = json!("created");
+    entries[0]["items"][0]["meta"]["scheduleId"] = json!("created-schedule");
+    hub.roost_upsert_raw_entry(&ws, &sid.0, &entries[0])
+        .unwrap();
+    let replay = propose();
+    assert_eq!(replay.status, "created");
+    assert_eq!(replay.schedule_id.as_deref(), Some("created-schedule"));
+    assert_eq!(hub.roost_read_raw_entries(&ws, &sid.0).unwrap(), entries);
 }

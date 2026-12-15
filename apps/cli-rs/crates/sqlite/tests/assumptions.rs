@@ -2720,6 +2720,30 @@ fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempote
         .unwrap();
     assert_eq!(inbox_count, 1);
 
+    // A missed notification survives restart but must not wake another machine or
+    // reappear after the requester has consumed the result.
+    drop(store);
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    assert!(
+        store
+            .pending_operation_receipts(&ws, "other")
+            .unwrap()
+            .is_empty()
+    );
+    let pending = store
+        .pending_operation_receipts(&ws, "mach_cancel_op")
+        .unwrap();
+    assert_eq!(pending, vec![cancelled.clone()]);
+    store
+        .acknowledge_operation_receipt(&req_sid.0, &cancelled.operation_id, 3_001)
+        .unwrap();
+    assert!(
+        store
+            .pending_operation_receipts(&ws, "mach_cancel_op")
+            .unwrap()
+            .is_empty()
+    );
+
     // Standalone operation cancels cleanly without creating an inbox_results receipt.
     store
         .accept_or_match_operation(&AcceptOperationRequest {

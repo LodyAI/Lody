@@ -34,6 +34,12 @@ fn wait_notifiers() -> &'static WaitNotifierMap {
     WAIT_OP_NOTIFIERS.get_or_init(|| parking_lot::Mutex::new(BTreeMap::new()))
 }
 
+pub(super) fn has_waiter(requester: &str, operation: &str) -> bool {
+    wait_notifiers()
+        .lock()
+        .contains_key(&(requester.to_owned(), operation.to_owned()))
+}
+
 fn register_wait_notifier(
     requester_session_id: &str,
     operation_id: &str,

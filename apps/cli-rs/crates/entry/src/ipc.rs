@@ -647,6 +647,19 @@ async fn handle_session_control(
                 .unwrap_or("custom")
                 .to_string();
             let custom_acp = parse_custom_acp(acp_cfg);
+            // Carry only the binding through the durable inbox, never the private environment.
+            let adapter_id = if adapter_id == "builtin" && custom_acp.is_none() {
+                let field = |key: &str| {
+                    acp_cfg
+                        .and_then(|cfg| cfg.get(key))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                };
+                format!("builtin:{}:{}", field("agentType"), field("agentConfigId"))
+            } else {
+                adapter_id
+            };
             let local_project_id = payload
                 .get("project")
                 .and_then(|p| p.get("localProjectId"))
@@ -980,6 +993,32 @@ async fn handle_session_control(
                 &payload,
             )
             .await
+        }
+        "session/preview-candidate-report"
+        | "session/preview-status"
+        | "session/preview-revoke"
+        | "session/preview-create"
+        | "session/preview-endpoint-acquire"
+        | "session/preview-endpoint-release"
+            if st.service.has_web_preview() =>
+        {
+            let mut args = payload.clone();
+            args["sessionId"] = serde_json::json!(session_id.0);
+            match tokio::task::spawn_blocking(move || {
+                service.web_preview(&caller, &workspace_id, &req_type, args)
+            })
+            .await
+            {
+                Ok(Ok(value)) => session_control_ok(&headers, &[value]),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
+                Err(_) => session_control_port_err(
+                    &headers,
+                    &lody_app::PortError::new(
+                        lody_app::PortErrorKind::Internal,
+                        "preview worker failed",
+                    ),
+                ),
+            }
         }
         "session/preview-candidate-report" => {
             crate::preview_ipc::handle_preview_candidate_report(
@@ -2313,7 +2352,33 @@ async fn serve_local_daemon_inner(
                 let host = lody_env::HostEnv::from_process()
                     .map(|env| env.agent_spawn_env(Path::new("npx"), None))
                     .unwrap_or_default();
+                let preview_service = Arc::downgrade(&service);
+                let preview_owner = boot.user_id.clone();
                 let ctx = RemoteSyncContext {
+                    preview_control: if service.has_web_preview() {
+                        Some(Arc::new(move |ws, method, params| {
+                            if params["requestedByUserId"] != preview_owner
+                                || params["stopProcess"] == true
+                            {
+                                return Err(PortError::new(
+                                    PortErrorKind::Forbidden,
+                                    "preview owner mismatch or unsupported action",
+                                ));
+                            }
+                            let caller = VerifiedPrincipal::ConnectedMember {
+                                profile_id: lody_app::ProfileId("cloud".into()),
+                                user_id: UserId(preview_owner.clone()),
+                            };
+                            preview_service
+                                .upgrade()
+                                .ok_or_else(|| {
+                                    PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                                })?
+                                .web_preview(&caller, ws, method, params)
+                        }))
+                    } else {
+                        None
+                    },
                     data_dir: data_dir.to_path_buf(),
                     provider_check: Some(Arc::new(move |ws, method, params, emit| {
                         provider_service.cloud_provider_check(

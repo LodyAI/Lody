@@ -1133,10 +1133,24 @@ pub(crate) async fn process_ts_active_run(
             }
         }
 
-        let prepared_val = payload_p2
+        let mut prepared_val = payload_p2
             .get("prepared")
             .cloned()
             .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing prepared payload"))?;
+        // Older prepared records omit the schedule title. Restore it before the first
+        // turn so the title agent never gets launched with a copy of the scheduled prompt.
+        if let Some(meta) = prepared_val.get_mut("meta").and_then(Value::as_object_mut) {
+            meta.entry("scheduleId")
+                .or_insert_with(|| json!(initial_c.record.schedule_id));
+            if meta
+                .get("title")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                meta.insert("title".into(), json!(initial_c.record.title));
+                meta.insert("titleSource".into(), json!("user"));
+            }
+        }
         materialize_prepared_session(&dp_c, &ws, &prepared_val)?;
 
         if run_c.state != ScheduleRunState::SessionPrepared {

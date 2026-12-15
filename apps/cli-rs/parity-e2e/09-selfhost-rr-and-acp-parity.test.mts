@@ -242,6 +242,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       extraEnv: {
         LODY_AUTH_URL: fakeCloud.baseUrl,
         LODY_AUTH_SITE_URL: fakeCloud.baseUrl,
+        LODY_RUNTIME_BASE_URL: fakeCloud.baseUrl,
         LODY_SERVER_URL: fakeCloud.baseUrl,
         LODY_LORO_STREAMS_WS_ENABLED: 'false',
       },
@@ -390,8 +391,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     if (target === 'rust') {
       const host = daemon;
       const date = '2026-12-15';
-      const callToday = async (action: string, args: Record<string, unknown>) => {
-        const name = action === 'read' ? 'lody_today' : 'lody_today_edit';
+      const callMcp = async (name: string, args: Record<string, unknown>) => {
         const response = await host.requestUds(
           host.runInfo.controlSocketPath,
           'POST',
@@ -402,7 +402,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
             method: 'tools/call',
             params: {
               name,
-              arguments: { action, arguments: action === 'edit' ? args : { date, ...args } },
+              arguments: args,
             },
           },
           {
@@ -417,9 +417,149 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
         );
         assert.equal(response.status, 200);
         const result = JSON.parse(response.json.result.content[0].text);
+        assert.ok(!response.json.result.isError, result.code);
+        return result;
+      };
+      if (
+        fs.existsSync(path.join(path.dirname(resolveRustBinary('lody')), 'lody-preview-worker.mjs'))
+      ) {
+        await waitUntil(
+          () =>
+            (remoteMetaFlock.get(['m', machineRoomId, 'protocolCapabilities']) as any)
+              ?.previewControl === 2,
+          'worker advertises previewControl v2 via rr',
+          10000
+        );
+        const http = await import('node:http');
+        const server = http.createServer((_req, res) => {
+          res.setHeader('content-type', 'text/html');
+          res.end('<html><body>rr-preview-ready</body></html>');
+        });
+        await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+        try {
+          const port = (server.address() as import('node:net').AddressInfo).port;
+          const target = { protocol: 'http', host: '127.0.0.1', port };
+          const rpc = async (method: string, args: Record<string, unknown>) => {
+            const res = await host.controlPost('/machine-rpc', {
+              method,
+              machineId,
+              workspaceId: wsId,
+              params: { sessionId: sid, requestedByUserId: userId, ...args },
+            });
+            assert.equal(res.status, 200, method);
+            assert.equal(res.json.result?.success, true, res.json.result?.error ?? method);
+            return res.json.result;
+          };
+          const report = await callMcp('lody_report_preview_candidate', target);
+          assert.equal(report.ok, true);
+          await waitUntil(
+            () =>
+              (remoteSessDoc.toJSON() as any).preview?.candidate?.target?.port === port &&
+              (remoteMetaFlock.get(['m', roomId, 'previewCandidate']) as any)?.status ===
+                'available',
+            'preview candidate and summary via rr',
+            15000
+          );
+          const { endpoint } = await rpc('session/preview-endpoint-acquire', { target });
+          const url = new URL(endpoint.viewerUrl);
+          const body = await new Promise<string>((resolve, reject) => {
+            http
+              .get(
+                {
+                  host: '127.0.0.1',
+                  port: url.port,
+                  path: url.pathname + url.search,
+                  headers: { host: url.host },
+                },
+                (res) => {
+                  let content = '';
+                  res.on('data', (chunk) => {
+                    content += chunk;
+                  });
+                  res.on('end', () => resolve(content));
+                }
+              )
+              .on('error', reject);
+          });
+          assert.ok(body.includes('rr-preview-ready'));
+          await rpc('session/preview-endpoint-release', { endpointId: endpoint.endpointId });
+          await rpc('session/preview-status', {});
+          const stream = (key: string) =>
+            new URL('/ds/lody/' + encodeURIComponent(wsId + ':rpc:' + key), remoteMetaUrl).href;
+          const headers = {
+            'content-type': 'application/json',
+            authorization: 'Bearer ' + (await remoteAuth()),
+          };
+          const reply = stream('res:preview');
+          const created = await fetch(reply, { method: 'PUT', headers });
+          assert.ok(created.ok || created.status === 409);
+          const id = crypto.randomUUID();
+          const command = {
+            id,
+            jsonrpc: '2.0',
+            rpcVersion: '1',
+            machineId,
+            workspaceId: wsId,
+            method: 'session/preview-create',
+            params: { sessionId: sid, requestedByUserId: userId, target },
+            expiresAt: Date.now() + 60000,
+            replyTo: wsId + ':rpc:res:preview',
+          };
+          const post = await fetch(stream('req:' + machineId), {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(command),
+          });
+          assert.ok(post.ok, 'workspace preview request');
+          const response = await waitUntil(
+            async () => {
+              const res = await fetch(reply + '?offset=-1', { headers });
+              if (!res.ok) return null;
+              const text = await res.text();
+              return text ? JSON.parse(text).find((r: any) => r.id === id) : null;
+            },
+            'preview response via workspace RPC',
+            10000
+          );
+          assert.equal(response.result?.error, 'user_confirmation_required');
+          await rpc('session/preview-revoke', {});
+        } finally {
+          server.close();
+        }
+      }
+      const callToday = async (action: string, args: Record<string, unknown>) => {
+        const result = await callMcp(action === 'read' ? 'lody_today' : 'lody_today_edit', {
+          action,
+          arguments: action === 'edit' ? args : { date, ...args },
+        });
         assert.equal(result.ok, true, result.error);
         return result;
       };
+      const proposal = {
+        requestId: 'rr-schedule',
+        title: 'Daily summary',
+        prompt: 'Summarize updates',
+        rule: { kind: 'daily', hour: 9, minute: 30 },
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await callMcp('lody_schedule', { action: 'propose', arguments: proposal });
+        assert.equal(result.ok, true);
+      }
+      const card = await waitUntil(
+        () =>
+          (remoteSessDoc.toJSON() as any).history?.find(
+            (entry: any) => entry.id === 'schedule-proposal-rr-schedule'
+          ) ?? null,
+        'schedule confirmation card via rr',
+        10000
+      );
+      assert.equal(card.role, 'system');
+      assert.equal(card.items[0].name, 'schedule_proposal');
+      assert.equal(card.items[0].meta.proposalId, proposal.requestId);
+      assert.equal(card.items[0].meta.prompt, proposal.prompt);
+      assert.deepEqual(card.items[0].meta.rule, proposal.rule);
+      assert.equal(card.items[0].meta.outcome, undefined);
+
       const docId = `today-${encodeURIComponent(userId)}-${date}`;
       const streamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${date}`)}`;
       assert.equal((await callToday('read', {})).exists, false);
@@ -467,6 +607,80 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       } finally {
         await peer.close();
       }
+
+      const automation = (command: Record<string, unknown>) =>
+        callMcp('lody_automation', { command });
+      await automation({
+        type: 'run',
+        command: '/bin/echo',
+        args: ['rr-run-marker'],
+        reason: 'rr fixture',
+      });
+      await automation({
+        type: 'register',
+        key: 'rr-register',
+        intervalMs: 1000,
+        program:
+          'async ({ctx}) => { await ctx.exec("/bin/echo", ["ready"]); return {resumeText: "[SCRIPTED:EDIT:rr-register.txt:resumed]"} }',
+      });
+      const turns = await waitUntil(
+        () => {
+          const history: any[] = (remoteSessDoc.toJSON() as any).history ?? [];
+          const users = history.filter((h) => h.role === 'user' && h.inputConfig?._lodyAutomation);
+          if (users.length < 2) return null;
+          return users.every((u) =>
+            history.some((h) => h.role === 'assistant' && h.userTurnId === u.id && h.finished)
+          )
+            ? users
+            : null;
+        },
+        'run and register resume on the same session and sync assistant replies',
+        20_000
+      );
+      assert.equal(turns.length, 2);
+      assert.ok(turns.every((t) => t.inputConfig.agentConfigId === 'cfg-rr-scripted'));
+      assert.ok(turns.some((t) => t.inputConfig.prompt.includes('rr-run-marker')));
+      assert.equal(fs.readFileSync(path.join(repoDir, 'rr-register.txt'), 'utf8'), 'resumed');
+      await waitUntil(
+        async () => {
+          const { items } = await automation({ type: 'activities' });
+          return turns.every((t) =>
+            items.some(
+              (i: any) => i.sessionId === sid && i.turnId === t.id && i.state === 'settled'
+            )
+          );
+        },
+        'automation receipts settle for the synchronized turns',
+        20_000,
+        250
+      );
+
+      const delegated = await callMcp('lody_session_create', {
+        operationId: 'rr-child-operation',
+        prompt: 'rr-child-marker',
+        agentConfigId: 'cfg-rr-scripted',
+        machineId,
+        workContext: { kind: 'chat' },
+      });
+      assert.equal(delegated.id, 'rr-child-operation');
+      const receipts = await waitUntil(
+        () => {
+          const history: any[] = (remoteSessDoc.toJSON() as any).history ?? [];
+          const replies = history.filter(
+            (h) => h.role === 'user' && h.inputConfig?.prompt?.includes('rr-child-operation')
+          );
+          return history.some(
+            (h) => h.role === 'assistant' && h.userTurnId === replies[0]?.id && h.finished
+          )
+            ? replies
+            : null;
+        },
+        'delegated child result wakes parent and syncs the response',
+        20_000
+      );
+      assert.equal(receipts.length, 1);
+      assert.match(receipts[0].inputConfig.prompt, /status=succeeded/);
+      assert.match(receipts[0].inputConfig.prompt, /Echo: rr-child-marker/);
     }
 
     const turn1Text = (turn1Done.items ?? [])

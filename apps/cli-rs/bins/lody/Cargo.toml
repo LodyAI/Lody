@@ -17,6 +17,7 @@ path = "src/lib.rs"
 [features]
 default = []
 connected = ["dep:lody-backend", "dep:serde_json"]
+embedded-js = ["lody-agent/embedded-js"]
 dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody"]
 
 [dependencies]

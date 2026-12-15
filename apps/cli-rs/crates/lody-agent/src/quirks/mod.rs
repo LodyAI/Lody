@@ -558,3 +558,62 @@ mod tests {
         }
     }
 }
+
+/// Some adapters report missing configuration as an internal JSON-RPC failure.
+pub(crate) fn normalize_open_error(
+    adapter: &str,
+    failure: lody_ports::AcpFailure,
+) -> lody_ports::AcpFailure {
+    use lody_ports::AcpFailure;
+    if adapter == "builtin:pi"
+        && let AcpFailure::AgentRpc {
+            method, code, data, ..
+        } = &failure
+        && matches!(
+            method.as_str(),
+            "session/new" | "session/options" | "session/load" | "session/resume"
+        )
+        && kimi_pi::missing_pi_credentials(*code, data.as_ref())
+    {
+        return AcpFailure::AuthRequired {
+            method_hint: None,
+            detail: kimi_pi::PI_MODEL_SETUP.to_owned(),
+        };
+    }
+    failure
+}
+
+#[cfg(test)]
+mod pi_setup_tests {
+    use super::*;
+    use lody_ports::AcpFailure;
+
+    #[test]
+    fn pi_missing_model_is_actionable_without_forwarding_agent_details() {
+        let err = |method, details: &str| {
+            AcpFailure::from_rpc_error(
+                method,
+                -32603,
+                "Internal error",
+                Some(json!({"details":details})),
+            )
+        };
+        let details = "Pi has no configured model. Run pi /login or add provider API keys. private diagnostic";
+        for method in ["session/new", "session/options"] {
+            assert!(
+                matches!(normalize_open_error("builtin:pi", err(method, details)),
+                AcpFailure::AuthRequired { detail, .. } if detail == kimi_pi::PI_MODEL_SETUP)
+            );
+        }
+        for (agent, method, detail) in [
+            ("custom:pi", "session/new", details),
+            ("builtin:pi", "session/prompt", details),
+            ("builtin:pi", "session/new", "Initialization failed"),
+        ] {
+            assert!(matches!(
+                normalize_open_error(agent, err(method, detail)),
+                AcpFailure::AgentRpc { .. }
+            ));
+        }
+    }
+}

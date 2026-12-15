@@ -297,7 +297,7 @@ fn sanitize_segment(segment: &str) -> String {
         .collect()
 }
 
-fn sha256_file_hex_and_size(path: &Path) -> PortResult<(String, u64)> {
+pub(crate) fn sha256_file_hex_and_size(path: &Path) -> PortResult<(String, u64)> {
     let mut file =
         File::open(path).map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     let mut hasher = Sha256::new();
@@ -621,6 +621,11 @@ fn find_reusable_installation(
 
 fn check_host_node_compat(min_node: Option<&str>) -> Option<(String, String)> {
     let required = min_node?;
+    if crate::node_runtime::EMBEDDED
+        && node_version_at_least(crate::node_runtime::VERSION, required)
+    {
+        return None;
+    }
     let current = detect_host_node_version().unwrap_or_else(|| "0.0.0".to_string());
     if node_version_at_least(&current, required) {
         None
@@ -1354,6 +1359,19 @@ fn install_acp_binary_deduped_with_host(
         }
     };
 
+    if crate::node_runtime::EMBEDDED
+        && archive.is_node_package
+        && let Err(err) = crate::node_runtime::ensure(install_root, source, proxy_url)
+    {
+        return AcpBinaryInstallOutcome {
+            agent_type: agent_type.to_owned(),
+            success: false,
+            command: None,
+            install_path: None,
+            version: None,
+            error: Some(err.message),
+        };
+    }
     if let Some((current, required)) = check_host_node_compat(archive.min_node_version.as_deref()) {
         on_progress(AcpBinaryProgress {
             agent_type: agent_type.to_string(),

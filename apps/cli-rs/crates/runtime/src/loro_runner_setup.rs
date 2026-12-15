@@ -26,9 +26,21 @@ impl DaemonRuntime {
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
+        let workspaces_for_wake = Arc::clone(&self.workspaces);
+        let wake: crate::loro_session_lifecycle::SupervisorWakeCallback = Arc::new(move |ws| {
+            if let Some(wake) = workspaces_for_wake
+                .read()
+                .get(ws)
+                .and_then(|m| m.supervisor_wake().cloned())
+            {
+                wake.notify_one();
+            }
+        });
+        runner.set_supervisor_wake_callback(Arc::clone(&wake));
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,
+            wake,
         );
         // Never capture `self` (`DaemonRuntime`) inside the settlement hook: `roost_history`
         // holds a strong `LoroSessionRunner` notifier, so capturing `DaemonRuntime` (which
@@ -38,16 +50,6 @@ impl DaemonRuntime {
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
             crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
             mcp_settlement_hook(settlement);
-        }));
-        let workspaces_for_wake = Arc::clone(&self.workspaces);
-        runner.set_supervisor_wake_callback(Arc::new(move |ws| {
-            if let Some(wake) = workspaces_for_wake
-                .read()
-                .get(ws)
-                .and_then(|m| m.supervisor_wake().cloned())
-            {
-                wake.notify_one();
-            }
         }));
         // Use a weak ref to break the `LoroSessionRunner -> RoostHistoryService -> LoroSessionRunner`
         // cycle so dropping `DaemonRuntime` releases `LoroEngineHub` (`loro/files.lock`) and `FileStorageLease`.

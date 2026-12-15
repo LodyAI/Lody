@@ -2481,12 +2481,25 @@ async fn dispatch_actionable_receipts(
                 let receipt_disp = receipt.clone();
                 let owner_uid_disp = owner_uid.clone();
                 let turn_id_opt =
-                    tokio::task::spawn_blocking(move || -> PortResult<Option<TurnId>> {
+                    tokio::task::spawn_blocking(move || -> PortResult<Option<(TurnId, bool)>> {
                         let prompt_text = resolve_automation_invocation_prompt(&receipt_disp);
                         let turn_id = receipt_disp
                             .turn_id
                             .clone()
                             .unwrap_or_else(|| TurnId(format!("auto_{}", receipt_disp.id)));
+                        if !adopt_unbatched_orphan
+                            && rt_disp.queue_loro_continuation(
+                                &scope_disp.workspace_id,
+                                &target_sid_disp,
+                                &turn_id,
+                                &owner_uid_disp,
+                                &prompt_text,
+                                0,
+                                Some(&receipt_disp),
+                            )?
+                        {
+                            return Ok(Some((turn_id, true)));
+                        }
                         let mut admitted = match rt_disp.prepare_host_admitted_turn(
                             &scope_disp.workspace_id,
                             &target_sid_disp,
@@ -2567,25 +2580,27 @@ async fn dispatch_actionable_receipts(
                             ))?;
                         }
 
-                        Ok(Some(turn_id))
+                        Ok(Some((turn_id, false)))
                     })
                     .await
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-                let Some(turn_id) = turn_id_opt else {
+                let Some((turn_id, queued_loro)) = turn_id_opt else {
                     continue;
                 };
 
-                let handle = runtime.ensure_session_actor(
-                    &scope.workspace_id,
-                    &target_sid,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
-                )?;
-                handle.wake_inbox().await?;
+                if !queued_loro {
+                    let handle = runtime.ensure_session_actor(
+                        &scope.workspace_id,
+                        &target_sid,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                    )?;
+                    handle.wake_inbox().await?;
+                }
 
                 let deps_queued = Arc::clone(&runtime.deps);
                 let scope_queued = scope.clone();
@@ -2610,6 +2625,166 @@ async fn dispatch_actionable_receipts(
         }
     }
     Ok(())
+}
+
+impl DaemonRuntime {
+    pub(crate) fn dispatch_loro_continuation(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        user_id: &lody_app::UserId,
+        prompt: &str,
+        chain_depth: u32,
+    ) -> PortResult<bool> {
+        self.queue_loro_continuation(
+            workspace_id,
+            session_id,
+            turn_id,
+            user_id,
+            prompt,
+            chain_depth,
+            None,
+        )
+    }
+
+    // Queue on the same document as a session_chat turn so that the Loro runner
+    // owns promotion, ACP resume, project selection, and history publication.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_loro_continuation(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        user_id: &lody_app::UserId,
+        prompt: &str,
+        chain_depth: u32,
+        receipt: Option<&AutomationReceiptRecord>,
+    ) -> PortResult<bool> {
+        use lody_ports::{DataPlaneRoom, LoroSessionDocMutation};
+        let Some(runner) = self.loro_runner.as_ref() else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.resolve_workspace_mode(workspace_id)?,
+            WorkspaceSecurityMode::Plaintext
+        ) {
+            return Ok(false);
+        }
+        let dp = &runner.data_plane;
+        let sid = &session_id.0;
+        let Some(meta) = dp.read_session_meta_entry(workspace_id, sid)? else {
+            return Ok(false);
+        };
+        if meta.machine_id != self.deps.machine_id.0 || meta.is_archived || meta.is_deleted {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "Continuation target unavailable",
+            ));
+        }
+        let is_roost = meta.history_backend.as_deref() == Some("roost");
+        let operation_id = receipt
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| format!("queue:{}", turn_id.0));
+        let probe = self.deps.engine.probe_session_doc_automation_turn(
+            workspace_id,
+            session_id,
+            &operation_id,
+            turn_id,
+        )?;
+        let submitted = probe.is_some_and(|p| {
+            p.in_message_queue
+                || p.in_doc_history
+                || p.handled_by_meta
+                || p.processing_matches
+                || p.ledger_present
+        });
+        if !submitted {
+            let previous = meta
+                .latest_user_msg_id
+                .as_deref()
+                .map(|id| {
+                    if is_roost {
+                        return Ok(dp
+                            .roost_read_raw_entries(workspace_id, sid)?
+                            .into_iter()
+                            .rev()
+                            .find(|row| row.get("id").and_then(Value::as_str) == Some(id)));
+                    }
+                    dp.read_loro_session_history_entry(workspace_id, sid, id)
+                })
+                .transpose()?
+                .flatten();
+            let mut config = json!({
+                "prompt": prompt,
+                "agentConfigId": meta.agent_config_id,
+                "cliType": meta.cli_type,
+                "agentType": meta.agent_type,
+                "chainDepth": chain_depth,
+            });
+            for prior in [
+                previous.as_ref().and_then(|v| v.get("inputConfig")),
+                receipt.and_then(resolve_automation_prepared_config),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for key in ["modeId", "modelId", "configOptionValues", "mcpServerIds"] {
+                    if let Some(value) = prior.get(key) {
+                        config[key] = value.clone();
+                    }
+                }
+            }
+            if let Some(r) = receipt {
+                let event_identity = json!([r.event["source"], r.event["id"]]).to_string();
+                config["_lodyAutomation"] = json!({
+                    "invocationId": r.id,
+                    "ruleId": r.rule["id"],
+                    "ruleRevision": r.rule["revision"],
+                    "eventRef": crate::mcp_session_orchestration::sha256_hex(&event_identity),
+                    "authorizationUserId": user_id.0
+                });
+            }
+            let now = self.deps.clock.now_epoch_ms().as_i64();
+            dp.mutate_loro_session_doc(
+                workspace_id,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "task": prompt,
+                        "userTurnId": turn_id.0,
+                        "operationId": operation_id,
+                        "userId": user_id.0,
+                        "author": {"v": 1, "kind": "system"},
+                        "acpSessionConfig": config,
+                        "paused": false,
+                        "createdAt": now
+                    }),
+                },
+            )?;
+            dp.update_loro_session_meta_fields(
+                workspace_id,
+                sid,
+                &BTreeMap::from([
+                    ("lastMessageAt".into(), json!(now)),
+                    ("lastActivityAt".into(), json!(now)),
+                    ("messageQueueUpdatedAt".into(), json!(now)),
+                ]),
+            )?;
+        }
+        if let Some(sink) = self.push_sink_slot.read().clone() {
+            sink.notify_room_updated(
+                &workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{sid}"),
+                },
+            );
+            sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+        runner.schedule_session_drain(workspace_id.clone(), sid.clone());
+        Ok(true)
+    }
 }
 
 async fn inspect_target_session_gate(

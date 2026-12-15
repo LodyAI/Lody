@@ -25,6 +25,9 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     if !matches!(
         req["method"].as_str()?,
         METHOD
+            | "session/preview-create"
+            | "session/preview-status"
+            | "session/preview-revoke"
             | "machine/status"
             | "machine/acp-binary-status"
             | "machine/acp-binary-install"
@@ -94,6 +97,15 @@ enum AgentPollOutcome {
 
 impl CloudCoordinator {
     pub(super) fn published_agent_capabilities(&self) -> &'static [&'static str] {
+        if self.ctx.preview_control.is_some() && self.ctx.provider_check.is_some() {
+            return &[
+                "machineAgentConfig",
+                "machineDiskStatus",
+                "rpcSecretV2",
+                "providerSetup",
+                "previewControl",
+            ];
+        }
         published_agent_capabilities_for_setup(self.ctx.provider_check.is_some())
     }
 
@@ -498,6 +510,31 @@ impl CloudCoordinator {
                         wake.notify_one();
                     }
                     result
+                }
+                "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
+                    if let Some(handler) = self.ctx.preview_control.clone()
+                        && let Ok(permit) = probes.clone().try_acquire_owned()
+                    {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let method = method.to_owned();
+                        let args = req["params"].clone();
+                        let target = reply.to_owned();
+                        let workspace = WorkspaceId(ws.clone());
+                        link.spawn(async move{
+                       let _slot=permit;
+                       if scope.auth.is_revoked()||scope.cancel.is_cancelled(){return}
+                       match tokio::task::spawn_blocking(move||handler(&workspace,&method,args)).await {
+                         Ok(Ok(result))=>response["result"]=result,
+                         _=>response["error"]=json!({"code":"request_failed","message":"Preview request failed."}),
+                       }
+                       owner.send_provider_result(&scope,&target,&response).await;
+                    });
+                        continue;
+                    }
+                    response["error"] =
+                        json!({"code":"request_failed","message":"Preview unavailable or busy."});
+                    None
                 }
                 "machine/status" => {
                     let mut status =

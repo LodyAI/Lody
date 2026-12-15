@@ -444,15 +444,31 @@ pub(crate) fn resolve_builtin_raw(
                     })?;
             let adapter_entry =
                 find_js_adapter_entry(adapter_file, req.bundled_dist_dir, req.base_env)?;
-            let mut args = vec![adapter_entry.to_string_lossy().into_owned()];
+            let mut args = Vec::new();
+            #[cfg(feature = "embedded-js")]
+            if spec.agent_type == "minimax"
+                && !["MINIMAX_CODE_PATH", "MCODE_PATH"]
+                    .iter()
+                    .any(|k| req.config.env.contains_key(*k) || req.base_env.contains_key(*k))
+            {
+                let package = include_str!("../../../../target/node-assets/minimax-package.txt");
+                args.extend([
+                    "--prefer-offline".to_owned(),
+                    "-y".to_owned(),
+                    format!("--package={package}"),
+                    "node".to_owned(),
+                ]);
+            }
+            let is_npx = !args.is_empty();
+            args.push(adapter_entry.to_string_lossy().into_owned());
             args.extend(spec.default_args.iter().cloned());
             args.extend(req.extra_args.iter().cloned());
             ResolvedBuiltinRaw {
-                command: PathBuf::from("node"),
+                command: PathBuf::from(if is_npx { "npx" } else { "node" }),
                 args,
                 env,
                 source_version: format!("builtin-{}:bundled", spec.agent_type),
-                is_npx: false,
+                is_npx,
             }
         }
         "deepseek-harness" => {
@@ -483,14 +499,11 @@ pub(crate) fn resolve_builtin_raw(
             }
         }
         "sorbet-connector" => {
-            let entry = find_sorbet_stdio_entry(req.bundled_dist_dir, req.base_env)?;
+            let entry = find_sorbet_stdio_entry(req.bundled_dist_dir, req.base_env);
             env.insert(
                 "SORBET_DATA_DIR".to_string(),
                 data_dir.join("sorbet").to_string_lossy().into_owned(),
             );
-            let mut args = vec![entry.to_string_lossy().into_owned()];
-            args.extend(spec.default_args.iter().cloned());
-            args.extend(req.extra_args.iter().cloned());
             let pkg_name = spec
                 .package_name
                 .as_deref()
@@ -507,12 +520,28 @@ pub(crate) fn resolve_builtin_raw(
                     agent_type: spec.agent_type.clone(),
                     detail: "missing packageVersion in builtin launch spec".to_string(),
                 })?;
+            let (command, mut args, is_npx) = match entry {
+                Ok(path) => ("node", vec![path.to_string_lossy().into_owned()], false),
+                Err(_) if crate::node_runtime::EMBEDDED => (
+                    "npx",
+                    vec![
+                        "--prefer-offline".into(),
+                        "-y".into(),
+                        format!("--package={pkg_name}@{pkg_ver}"),
+                        "sorbet-acp".into(),
+                    ],
+                    true,
+                ),
+                Err(e) => return Err(e),
+            };
+            args.extend(spec.default_args.iter().cloned());
+            args.extend(req.extra_args.iter().cloned());
             ResolvedBuiltinRaw {
-                command: PathBuf::from("node"),
+                command: PathBuf::from(command),
                 args,
                 env,
                 source_version: format!("builtin-sorbet:{pkg_name}@{pkg_ver}+auth-discovery:1"),
-                is_npx: false,
+                is_npx,
             }
         }
         "local-cli" => {
@@ -632,11 +661,17 @@ pub(crate) fn resolve_builtin_auth_launch(
                 let mut args = Vec::with_capacity(1 + login_args.len());
                 args.push(script_cmd);
                 args.extend(login_args.iter().cloned());
-                Ok(Some(ResolvedBuiltinAuthLaunch {
-                    command: PathBuf::from("node"),
-                    args,
-                    env,
-                }))
+                let command = if crate::node_runtime::EMBEDDED {
+                    crate::node_runtime::ensure(install_root, source, proxy_url).map_err(|e| {
+                        AcpFailure::LaunchConfig {
+                            agent_type: config.agent_type.clone(),
+                            detail: e.message,
+                        }
+                    })?
+                } else {
+                    PathBuf::from("node")
+                };
+                Ok(Some(ResolvedBuiltinAuthLaunch { command, args, env }))
             }
         }
     } else {

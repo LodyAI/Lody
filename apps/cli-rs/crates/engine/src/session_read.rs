@@ -298,6 +298,13 @@ pub(crate) fn probe_session_doc_automation_turn(
 
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
+    // Roost stores user status outside the session doc, which still owns
+    // the queue and may not be present yet after a restart.
+    let is_roost = flock_meta.get("historyBackend").and_then(Value::as_str) == Some("roost");
+    if is_roost {
+        let entries = crate::session_loro::roost_read_raw_entries(hub, workspace_id, session_id)?;
+        probe_automation_history(Some(&Value::Array(entries)), turn_id, &mut probe);
+    }
     let room = RoomKey::doc(format!("session-{session_id}"));
     let res = match hub.engine().execute(ClientRequest::LoroExportRaw {
         namespace: workspace_id.0.clone(),
@@ -367,10 +374,32 @@ pub(crate) fn probe_session_doc_automation_turn(
         },
     }
 
-    let history_val = doc
-        .get_by_str_path("history")
-        .map(|value| loro_value_to_json(&value.get_deep_value()));
-    match history_val.as_ref() {
+    if !is_roost {
+        let history = doc
+            .get_by_str_path("history")
+            .map(|v| loro_value_to_json(&v.get_deep_value()));
+        probe_automation_history(history.as_ref(), turn_id, &mut probe);
+    }
+
+    if doc
+        .get_by_str_path("cancelRequest")
+        .map(|value| loro_value_to_json(&value.get_deep_value()))
+        .as_ref()
+        .and_then(|v| non_empty_trimmed_value_str(v.get("turnId")))
+        == Some(turn_id)
+    {
+        probe.canceled_in_doc = true;
+    }
+
+    Ok(Some(probe))
+}
+
+fn probe_automation_history(
+    history_val: Option<&Value>,
+    turn_id: &str,
+    probe: &mut SessionDocAutomationTurnProbe,
+) {
+    match history_val {
         None | Some(Value::Null) => {}
         Some(Value::Array(entries)) => {
             // Canonical user turn status in TS is the last entry matching `turn_id` (`copies.at(-1)`).
@@ -400,18 +429,6 @@ pub(crate) fn probe_session_doc_automation_turn(
             probe.in_doc_history = true;
         }
     }
-
-    if doc
-        .get_by_str_path("cancelRequest")
-        .map(|value| loro_value_to_json(&value.get_deep_value()))
-        .as_ref()
-        .and_then(|v| non_empty_trimmed_value_str(v.get("turnId")))
-        == Some(turn_id)
-    {
-        probe.canceled_in_doc = true;
-    }
-
-    Ok(Some(probe))
 }
 
 #[cfg(test)]
@@ -646,6 +663,36 @@ mod tests {
             handled.doc_turn_outcome,
             Some(TurnTerminalOutcome::Finished)
         );
+    }
+
+    #[test]
+    fn automation_reads_roost_outcome_without_a_session_doc() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-probe".into()));
+        let ws = WorkspaceId("ws-probe".into());
+        let sid = "sess-probe";
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-sess-probe"], &json!(true)),
+                (
+                    &["m", "session-sess-probe", "historyBackend"],
+                    &json!("roost"),
+                ),
+            ],
+        )
+        .unwrap();
+        hub.roost_append_raw_entry(
+            &ws,
+            sid,
+            &json!({"role":"user","id":"auto_1","status":"handled","items":[]}),
+        )
+        .unwrap();
+        let probe = probe_session_doc_automation_turn(&hub, &ws, sid, "1", "auto_1")
+            .unwrap()
+            .unwrap();
+        assert!(probe.in_doc_history);
+        assert_eq!(probe.doc_turn_outcome, Some(TurnTerminalOutcome::Finished));
     }
 
     #[test]

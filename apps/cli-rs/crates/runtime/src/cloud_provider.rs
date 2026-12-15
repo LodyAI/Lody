@@ -252,6 +252,11 @@ impl DaemonRuntime {
                             );
                             result["modes"] = json!(out.modes);
                             result["models"] = json!(out.models);
+                        } else if out.auth_required
+                            && out.error.as_deref()
+                                == Some(lody_agent::quirks::kimi_pi::PI_MODEL_SETUP)
+                        {
+                            result["error"] = json!(lody_agent::quirks::kimi_pi::PI_MODEL_SETUP);
                         } else if !out.auth_required {
                             result["error"] = json!(format!(
                                 "{} verification failed. Check the provider settings.",

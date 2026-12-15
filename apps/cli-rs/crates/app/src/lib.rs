@@ -1542,6 +1542,19 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+    fn has_web_preview(&self) -> bool {
+        false
+    }
+    fn web_preview(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _ws: &WorkspaceId,
+        method: &str,
+        _params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        Err(PortError::capability_unavailable(method))
+    }
+
     fn revoke_preview_candidate(
         &self,
         _caller: &VerifiedPrincipal,

@@ -57,6 +57,7 @@ mod text;
 mod title_generator;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
+mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 
@@ -97,9 +98,8 @@ use lody_ports::{
     DataPlaneSyncPort, DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort,
     IdGeneratorPort, InboxCategory, InboxStorePort, MachineIdentityPort, MachineMonitorSampler,
     McpServerMount, PrPollerStorePort, PreviewCandidateRecord, ProjectStorePort, PtyPort,
-    ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort, StorageLeasePort,
-    TerminalOpenSpec, WorktreePort, validate_schedule_identifier, validate_schedule_prompt,
-    validate_schedule_rule, validate_schedule_title,
+    ScheduleLedgerPort, ScheduleRepoPort, StorageLeasePort, TerminalOpenSpec, WorktreePort,
+    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_title,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
@@ -192,6 +192,7 @@ pub struct DaemonRuntime {
     root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
+    preview_worker: Arc<web_preview::Supervisor>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     settling_timeout: Duration,
@@ -289,6 +290,7 @@ impl DaemonRuntime {
             root_cancel,
             workspaces,
             archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
+            preview_worker: Arc::default(),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -1356,25 +1358,19 @@ impl DaemonRuntime {
                 prompt_text,
                 rule,
             } => {
-                let author = self
-                    .authorize_schedule_caller(caller, &workspace_id, Some(&invoking_session_id))
-                    .await?;
-                let valid_req = validate_schedule_identifier("requestId", &request_id)?;
-                let valid_title = validate_schedule_title(&title)?;
-                validate_schedule_prompt(&prompt_text)?;
-                validate_schedule_rule(&rule)?;
                 let out = self
-                    .deps
-                    .schedule_repo
-                    .propose_schedule(&ScheduleProposalInput {
-                        workspace_id,
-                        invoking_session_id,
-                        author,
-                        request_id: valid_req,
-                        title: valid_title,
+                    .handle_propose_schedule_with_options(
+                        caller,
+                        &workspace_id,
+                        &invoking_session_id,
+                        request_id,
+                        title,
                         prompt_text,
                         rule,
-                    })?;
+                        None,
+                        None,
+                    )
+                    .await?;
                 Ok(AppResponse::ScheduleProposed(out))
             }
             AppCommand::ProposeScheduleEdit {
@@ -1397,7 +1393,7 @@ impl DaemonRuntime {
                     validate_schedule_prompt(p)?;
                 }
                 if let Some(r) = &patch.rule {
-                    validate_schedule_rule(r)?;
+                    schedule_commands::validate_proposal_rule(r)?;
                 }
                 if normalized_title.is_none() && patch.prompt_text.is_none() && patch.rule.is_none()
                 {
@@ -1411,7 +1407,7 @@ impl DaemonRuntime {
                     prompt_text: patch.prompt_text,
                     rule: patch.rule,
                 };
-                let out = self.deps.schedule_repo.propose_schedule_edit(
+                let mut out = self.deps.schedule_repo.propose_schedule_edit(
                     &workspace_id,
                     &invoking_session_id,
                     &author,
@@ -1419,6 +1415,7 @@ impl DaemonRuntime {
                     &valid_req,
                     &normalized_patch,
                 )?;
+                self.publish_schedule_proposal(&workspace_id, &invoking_session_id, &mut out)?;
                 Ok(AppResponse::ScheduleProposed(out))
             }
             AppCommand::PauseSchedule {
@@ -1873,6 +1870,36 @@ impl DaemonRuntime {
                 if candidate.reported_at_ms <= 0 {
                     candidate.reported_at_ms = self.deps.clock.now_epoch_ms().as_i64();
                 }
+                if lody_app::ApplicationService::has_web_preview(self) {
+                    let mut target = serde_json::json!({
+                        "protocol":candidate.protocol, "host":candidate.host, "port":candidate.port
+                    });
+                    if let Some(path) = &candidate.path {
+                        target["path"] = serde_json::json!(path);
+                    }
+                    let mut source = serde_json::json!({
+                        "toolName":"lody_report_preview_candidate",
+                        "devServerType":candidate.dev_server_type, "command":candidate.command,
+                        "cwd":candidate.cwd, "pid":candidate.pid
+                    });
+                    if let Some(fields) = source.as_object_mut() {
+                        fields.retain(|_, v| !v.is_null());
+                    }
+                    let result = self.request_preview(
+                        caller,
+                        &workspace_id,
+                        "session/preview-candidate-report",
+                        serde_json::json!({
+                            "sessionId":candidate.session_id.0, "target":target, "source":source
+                        }),
+                    )?;
+                    if result["success"] != true {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            result["message"].as_str().unwrap_or("preview probe failed"),
+                        ));
+                    }
+                }
                 self.preview_candidates.write().insert(
                     (workspace_id, candidate.session_id.clone()),
                     candidate.clone(),
@@ -2237,6 +2264,7 @@ impl DaemonRuntime {
     }
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
+        self.preview_worker.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;

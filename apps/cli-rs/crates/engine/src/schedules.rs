@@ -1360,6 +1360,19 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             base_revision: Some(existing.content_revision),
             status: "pending_confirmation".to_string(),
         };
+        // The clients compare the last content activity ID, not the numeric revision.
+        let doc = self.doc_read_with_tx(workspace_id, &schedule_doc_room(&schedule_id))?;
+        let base_activity_id = doc
+            .as_ref()
+            .and_then(|(_, value)| value["timeline"].as_array())
+            .and_then(|events| {
+                events
+                    .iter()
+                    .rev()
+                    .find(|e| matches!(e["kind"].as_str(), Some("created" | "edited")))
+            })
+            .and_then(|event| event["id"].as_str())
+            .unwrap_or_default();
         let card = json!({
             "kind": "schedule_edit_proposal",
             "proposalId": proposal_id,
@@ -1369,6 +1382,8 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             "scheduleId": schedule_id,
             "requestId": request_id,
             "baseRevision": existing.content_revision,
+            "baseActivityId": base_activity_id,
+            "title": existing.title,
             "patch": patch,
             "status": "pending_confirmation",
         });

@@ -5,6 +5,7 @@ mod capabilities_probe;
 pub mod extensions;
 pub mod launch;
 mod managed_runtime;
+pub mod node_runtime;
 pub mod protocol;
 pub mod protocol_fsm;
 pub mod quirks;
@@ -92,6 +93,16 @@ impl ManagedArtifactInstaller {
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
             auth_coordinator: authentication::AcpAuthCoordinator::default(),
         }
+    }
+
+    fn with_runtime_paths(&self, config: &AgentConfigRecord) -> AgentConfigRecord {
+        let mut cfg = config.clone();
+        if node_runtime::EMBEDDED && cfg.cli_type == "builtin" {
+            for (key, value) in &self.launch_paths {
+                cfg.env.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        cfg
     }
 
     /// Resolution prepares directories and locates executables before the
@@ -322,7 +333,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             &self.source,
             &self.install_root,
             self.proxy_url.as_deref(),
-            config,
+            &self.with_runtime_paths(config),
             read_model_options,
             on_progress,
         )
@@ -335,13 +346,14 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         request: &AcpAuthenticateRequest,
         on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<AcpAuthenticateOutcome> {
+        let prepared = config.map(|c| self.with_runtime_paths(c));
         self.auth_coordinator.handle(
             &self.in_flight,
             &self.version_cache,
             &self.source,
             &self.install_root,
             self.proxy_url.as_deref(),
-            config,
+            prepared.as_ref(),
             request,
             on_progress,
         )

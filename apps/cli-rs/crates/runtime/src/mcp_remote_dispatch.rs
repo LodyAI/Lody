@@ -2428,6 +2428,7 @@ impl DaemonRuntime {
                 false
             };
             if settled_any {
+                self.wake_workspace_supervisor(workspace_id);
                 crate::mcp_session_orchestration::notify_wait_operation(
                     &op.requester_session_id,
                     &op.operation_id,

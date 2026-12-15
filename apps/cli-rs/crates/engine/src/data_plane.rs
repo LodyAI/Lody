@@ -1454,6 +1454,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }))
     }
 
+    fn session_preview(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        state: Option<&Value>,
+    ) -> PortResult<Value> {
+        crate::session_loro::session_preview(self, ws, sid, state)
+    }
+
     fn mutate_loro_session_doc(
         &self,
         workspace_id: &WorkspaceId,

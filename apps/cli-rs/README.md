@@ -10,7 +10,7 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/ports` (`lody-ports`) — Pure port traits and shared domain identifiers (`MachineIdentityPort`, `EnginePort`, `ScheduleRepoPort`, `HistoryPort`, `InboxStorePort`, `ScheduleLedgerPort`, `AutomationStorePort`, `AutomationSandboxPort`, `PrPollerStorePort`, `AcpLauncherPort`, `WorktreePort`, `BackendPort`, `McpServerTransport`, `VerifiedPrincipal` including `AgentSession`).
 - `crates/kernel` (`lody-kernel`) — Pure deterministic session, turn, bounded 30s late-stream presence lease, native `sessionActivity`, unified-inbox, 5-field POSIX/IANA-TZ Schedule slot planner (DST nonexistent-wall-time skip, misfire, overlap, retry, single-deferred-run capacity gate), Automation wait/continuation receipt transitions, and PR-poller token-bucket/lane-fairness state machines; zero I/O, zero clock, zero async runtime.
 - `crates/app` (`lody-app`) — Single application command/query interface and caller authorization (`enforce_command_policy` / `enforce_query_policy`) shared across CLI, MCP, local IPC, and remote RPC.
-- `crates/runtime` (`lody-runtime`) — Actor supervision, per-workspace event-driven Schedule & Automation deadline supervisors, host-owned managed background runs (`orphan_started_runs` interrupted recovery without duplicate spawn), resource leases, invoking-session owner verification, worktree `base_branch` preservation, per-turn workspace MCP selection alongside the built-in Lody mount, `portable-pty` session terminal manager, GitHub PR/actions HTTP poller client, and execution of `lody-kernel` actions against `lody-ports`.
+- `crates/runtime` (`lody-runtime`) — Actor supervision, per-workspace event-driven Schedule & Automation deadline supervisors, automatic delivery of unconsumed delegated results to idle plaintext Loro sessions (including recovery on mount), host-owned managed background runs (`orphan_started_runs` interrupted recovery without duplicate spawn), resource leases, invoking-session owner verification, worktree `base_branch` preservation, per-turn workspace MCP selection alongside the built-in Lody mount, `portable-pty` session terminal manager, GitHub PR/actions HTTP poller client, and execution of `lody-kernel` actions against `lody-ports`.
 - `crates/entry` (`lody-entry`) — Pure protocol projections over `lody-app`: CLI commands (including `lody machine restore-id`), stateless `lody mcp-stdio` bridge over `/mcp-control`, local IPC (`probe`, `control` with `/project-control`, `worktree/*`, `/mcp-control`, and `/automation-control` routes, and `terminal.sock` NDJSON PTY server), in-process Streamable HTTP MCP server (`/mcp` projecting `VerifiedPrincipal::AgentSession` for `lody_schedule`, `lody_automation`, and `lody_catalog`), and remote RPC.
 - `crates/sqlite` (`lody-sqlite`) — Cross-process `FileStorageLease` (`fd-lock` + yield handoff), 5-tier `LocalMachineIdentityStore` (`credentials.json` v3, `machine-id`, host-fingerprint anchor, deterministic HMAC-SHA256, and offline `restore-id` backups), and single-owner Node-schema-compatible SQLite stores (`operations.sqlite3`, `schedules.sqlite` execution ledger `schedule_cursors` + `schedule_runs`, `pr-poller-state.sqlite3` with corrupt-DB self-healing, `automations/<sha256([machineId, workspaceId])>.sqlite` v4).
 - `crates/sandbox` (`lody-sandbox`) — Isolated QuickJS (`rquickjs`) CodeMode condition evaluator (`16 MiB` memory limit, `512 KiB` stack limit, interrupt deadline, `<= 32` host calls, `128 KiB` tool I/O bound, frozen `ctx.read` / unauthenticated `GET`/`HEAD` `ctx.fetch` / workdir-contained no-shell `ctx.exec`).
@@ -20,6 +20,35 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/backend` (`lody-backend`) — Connected and self-hosted implementations (`BackendProfile` auto-discovery, OIDC/CA, negotiated upload, artifact registry, SCM/tunnel, E2EE ledger/custody, Iroh).
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
+
+## Single-file CLI and Web preview
+
+After installing the workspace dependencies and initializing the ACP submodules,
+run `pnpm --dir apps/cli run build:rust` from the repository root. Ship only
+`apps/cli-rs/target/release/lody` (`lody.exe` on Windows). The build prepares
+adapters, then compresses and embeds the JavaScript payloads. For a local-only
+build run `pnpm --dir apps/cli run build:rust-assets` first and build the Rust
+binary with `--features embedded-js` alone. Cargo-only developer builds can omit
+this feature and retain the external adapter layout.
+
+On first use, Preview and Node-based built-ins share one verified Node distribution
+under `$LODY_DATA_DIR/runtimes/node/<archive-sha256>`. No system Node, TypeScript or
+npm is required. The host needs tar and initial download access. The public channel
+falls back to the pinned upstream Node distribution. A configured mirror must serve
+`/api/runtimes/node/<version>/<archive>`. Cached runtimes are reusable across daemon
+upgrades. Embedded JS unpacks into a separate content-addressed directory.
+DeepSeek, MiniMax and Sorbet may also need npm registry access on first launch.
+Sorbet on Linux also needs a working OS sandbox with bubblewrap, socat and
+ripgrep. Provider sign-in and model configuration are still separate.
+
+The preview worker starts on demand and exits when idle. No Node daemon or Node
+MCP server is required.
+
+Rust handles session access, local IPC, ordinary workspace RPC and Loro updates.
+The worker uses the CLI PreviewService for loopback probes, the authenticated
+local proxy and Quick Tunnels. Remote process termination and encrypted workspace
+preview control are outside this integration. Without the worker bundle, the
+standalone binary retains the legacy local candidate interface.
 
 ## GitHub session worktrees
 

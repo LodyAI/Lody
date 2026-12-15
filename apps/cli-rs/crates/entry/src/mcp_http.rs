@@ -1016,6 +1016,22 @@ async fn execute_tool_call(
             .await
         }
         "lody_schedule" => {
+            let proposal_result = |out: lody_app::ScheduleProposalOutcome, edit: bool| {
+                let pending = matches!(out.status.as_str(), "pending" | "pending_confirmation");
+                let mut value = json!({
+                    "ok": true, "requestId": out.request_id, "pending": pending, "proposal": out,
+                });
+                if !edit {
+                    value["enabled"] = json!(false);
+                }
+                if let Some(id) = out.schedule_id {
+                    value["scheduleId"] = json!(id);
+                }
+                if !pending {
+                    value["outcome"] = json!(out.status);
+                }
+                mcp_tool_result(&value, false)
+            };
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let sub = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if action == "propose" {
@@ -1087,7 +1103,7 @@ async fn execute_tool_call(
                 })
                 .await
                 {
-                    Ok(Ok(out)) => mcp_tool_result(&json!({ "ok": true, "proposal": out }), false),
+                    Ok(Ok(out)) => proposal_result(out, false),
                     Ok(Err(err)) => mcp_tool_result(
                         &json!({
                             "ok": false,
@@ -1159,9 +1175,7 @@ async fn execute_tool_call(
                 }
             };
             match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
-                Ok(Ok(AppResponse::ScheduleProposed(out))) => {
-                    mcp_tool_result(&json!({ "ok": true, "proposal": out }), false)
-                }
+                Ok(Ok(AppResponse::ScheduleProposed(out))) => proposal_result(out, true),
                 Ok(Ok(AppResponse::SchedulePaused {
                     schedule_id,
                     changed,

@@ -3282,6 +3282,13 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
     )
     .await;
     assert_eq!(finished.state, ScheduleRunState::Finished);
+    let meta = hub
+        .read_session_meta_fields_map(&env.ws, &ids.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["title"], "TS Interval Check");
+    assert_eq!(meta["titleSource"], "user");
+    assert_eq!(meta["scheduleId"], "sched-cloud-1");
     assert_eq!(acp.launches().len(), 1);
 
     // Re-tick on same slot must not send a second time.

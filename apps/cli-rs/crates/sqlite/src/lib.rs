@@ -1975,6 +1975,14 @@ impl InboxStorePort for SqliteStore {
         operations::expire_overdue_operations(&mut conn, now_ms)
     }
 
+    fn pending_operation_receipts(
+        &self,
+        workspace_id: &WorkspaceId,
+        owner_machine_id: &str,
+    ) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
+        operations::pending_operation_receipts(&self.conn.lock(), &workspace_id.0, owner_machine_id)
+    }
+
     fn list_active_operations(&self) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
         let conn = self.conn.lock();
         operations::list_active_operations(&conn)

@@ -1574,6 +1574,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(())
     }
 
+    fn session_preview(
+        &self,
+        _ws: &WorkspaceId,
+        _sid: &str,
+        _state: Option<&Value>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("session preview"))
+    }
+
     fn mutate_loro_session_doc(
         &self,
         _workspace_id: &WorkspaceId,
@@ -1971,7 +1980,10 @@ pub type ProviderCheck = Arc<
         + Sync,
 >;
 
+pub type PreviewControl = Arc<dyn Fn(&WorkspaceId, &str, Value) -> PortResult<Value> + Send + Sync>;
+
 pub struct RemoteSyncContext {
+    pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
     pub data_dir: std::path::PathBuf,
     pub machine_id: String,

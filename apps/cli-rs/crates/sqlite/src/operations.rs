@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS operations (
   finished_at TEXT,
   PRIMARY KEY (requester_session_id, operation_id)
 );
+CREATE INDEX IF NOT EXISTS inbox_pending_by_session
+  ON inbox_results (workspace_id, session_id, sequence)
+  WHERE claim IS NULL AND consumed = 0 AND automatic_eligible = 1;
 CREATE INDEX IF NOT EXISTS operations_active_owner
   ON operations (workspace_id, owner_machine_id, state, deadline_at);
 CREATE TABLE IF NOT EXISTS operation_retired_ids (
@@ -741,6 +744,47 @@ pub(crate) fn expire_overdue_operations(conn: &mut Connection, now_ms: i64) -> P
     }
     tx.commit().map_err(map_sql_err)?;
     Ok(expired_count)
+}
+
+pub(crate) fn pending_operation_receipts(
+    conn: &Connection,
+    workspace_id: &str,
+    owner_machine_id: &str,
+) -> PortResult<Vec<StoredOperationRecord>> {
+    // Join to a real terminal operation to exclude synthetic input rows. Return one per
+    // session so a busy or paused requester cannot delay receipts for other requesters.
+    let sql = format!(
+        "SELECT {SELECT_OP_COLS} FROM operations
+         JOIN (
+             SELECT r.session_id AS requester, r.operation_id AS receipt,
+                    ROW_NUMBER() OVER (PARTITION BY r.session_id ORDER BY r.sequence) AS position
+             FROM inbox_results r
+             JOIN operations o ON o.requester_session_id = r.session_id
+               AND o.operation_id = r.operation_id AND o.workspace_id = r.workspace_id
+               AND o.requester_user_id = r.user_id AND o.owner_machine_id = ?2 AND o.state = 'finished'
+             LEFT JOIN inbox_sessions s ON s.workspace_id = r.workspace_id
+               AND s.session_id = r.session_id AND s.user_id = r.user_id
+             WHERE r.workspace_id = ?1 AND r.claim IS NULL AND r.consumed = 0
+               AND r.automatic_eligible = 1 AND COALESCE(s.paused, 0) = 0
+               AND COALESCE(s.blocked, 0) = 0 AND s.active_execution IS NULL
+               AND NOT EXISTS (SELECT 1 FROM inbox_inputs i
+                   WHERE i.workspace_id = r.workspace_id AND i.session_id = r.session_id
+                   AND i.finished = 0 AND i.canceled = 0)
+         ) ON requester_session_id = requester AND operation_id = receipt AND position = 1"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+    let mut rows = stmt
+        .query(params![workspace_id, owner_machine_id])
+        .map_err(map_sql_err)?;
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        match row_to_stored_operation(row) {
+            Ok(op) => pending.push(op),
+            // Leave incompatible legacy rows untouched without blocking other sessions.
+            Err(_) => lody_telemetry::tracing::warn!("inbox: unreadable operation receipt"),
+        }
+    }
+    Ok(pending)
 }
 
 pub(crate) fn list_active_operations(conn: &Connection) -> PortResult<Vec<StoredOperationRecord>> {

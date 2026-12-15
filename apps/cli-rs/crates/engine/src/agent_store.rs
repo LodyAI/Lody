@@ -608,7 +608,7 @@ impl LoroEngineHub {
         {
             let orig = caps.clone();
             for cap_key in published_capabilities {
-                caps[*cap_key] = json!(1)
+                caps[*cap_key] = json!(if *cap_key == "previewControl" { 2 } else { 1 })
             }
             if orig != caps {
                 self.flock_put(ws, &meta, &key, &caps)?;
