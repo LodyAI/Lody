@@ -216,6 +216,7 @@ fn today_read_edit_list_search_roundtrip_persists_in_loro() {
         .unwrap();
     assert_eq!(added["date"], "2026-12-15");
     assert_eq!(added["userId"], "alice");
+    assert_eq!(added["sync"], "offline");
     let root_id = added["createdIds"][0].as_str().unwrap().to_string();
     let root_link = added["createdLinks"][0].as_str().unwrap().to_string();
     assert!(root_link.contains("lody://today/alice/2026-12-15?workspace=ws-p2d2&focus="));

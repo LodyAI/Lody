@@ -103,7 +103,7 @@ export async function startFakeCloudServer(opts: {
     url: string;
     authorization: string | undefined;
     tokenGeneration: number;
-  }) => 'allow' | 'unauthorized';
+  }) => 'allow' | 'unauthorized' | 'unavailable';
 }): Promise<FakeCloudServer> {
   const streams = new Map<string, StreamEntry>();
   const longPollWaiters = new Map<string, Set<() => void>>();
@@ -302,6 +302,13 @@ export async function startFakeCloudServer(opts: {
               typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
             tokenGeneration,
           });
+          if (authDecision === 'unavailable') {
+            requests.push({ method, url: reqPathWithQuery, status: 503 });
+            await readBody(req);
+            res.writeHead(503);
+            res.end();
+            return;
+          }
           if (authDecision === 'unauthorized') {
             requests.push({ method, url: reqPathWithQuery, status: 401 });
             await readBody(req).catch(() => {});

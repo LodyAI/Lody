@@ -385,7 +385,7 @@ fn build_coordinator(
         known_cloud_workspaces: Mutex::new(
             initial_workspaces
                 .iter()
-                .map(|s| (*s).to_string())
+                .map(|s| ((*s).to_string(), "owner".into()))
                 .collect(),
         ),
         active_session_presence: Mutex::new(BTreeMap::new()),
@@ -718,8 +718,13 @@ async fn credential_reload_rejects_mismatched_account_server_or_workspace_and_pr
         .await;
     assert!(!reconciled);
     assert_eq!(*coord.cloud_user_id.lock(), "user_a");
-    assert!(coord.known_cloud_workspaces.lock().contains("ws_alpha"));
-    assert!(!coord.known_cloud_workspaces.lock().contains("ws_hijack"));
+    assert!(coord.known_cloud_workspaces.lock().contains_key("ws_alpha"));
+    assert!(
+        !coord
+            .known_cloud_workspaces
+            .lock()
+            .contains_key("ws_hijack")
+    );
 
     root_cancel.cancel();
     server.abort();
@@ -779,4 +784,31 @@ async fn roost_refresher_reloads_bound_credentials_and_drops_without_arc_cycle()
     assert_eq!(err.kind, PortErrorKind::Unavailable);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn today_writes_follow_catalog_roles_and_route_encoded_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let (coord, cancel, _) =
+        build_coordinator("http://localhost", dir.path(), "test", "alice", &["ws"]);
+    assert!(coord.authorize_today_write("ws").is_ok());
+    assert!(coord.authorize_today_write("other").is_err());
+    assert_eq!(
+        coord
+            .doc_push_url("http://localhost", "ws", "today-local%3Aa-b-2026-12-15")
+            .as_deref(),
+        Some("http://localhost/ds/lody/ws%3Atd%3Alocal%253Aa-b%3A2026-12-15")
+    );
+    assert_eq!(
+        coord.doc_push_url("http://localhost", "ws", "today-a:b-2026-12-15"),
+        None
+    );
+    let mut catalog = coord.ctx.bootstrap.clone();
+    catalog.workspaces[0].role = " Viewer ".into();
+    assert!(coord.reconcile_cloud_catalog(catalog).await);
+    assert_eq!(
+        coord.authorize_today_write("ws").unwrap_err().kind,
+        PortErrorKind::Forbidden
+    );
+    cancel.cancel();
 }

@@ -241,7 +241,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             .bootstrap
             .workspaces
             .iter()
-            .map(|workspace| workspace.workspace_id.clone())
+            .map(|workspace| (workspace.workspace_id.clone(), workspace.role.clone()))
             .collect();
         let roost = Arc::new(crate::roost_transport::RoostTransportCoordinator::new(
             Arc::clone(&ctx.sync_port),

@@ -156,7 +156,7 @@ struct CloudCoordinator {
     pending_offline_rooms: Mutex<BTreeMap<String, Vec<DataPlaneRoom>>>,
     retained_observers: Mutex<BTreeMap<String, BTreeSet<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
-    known_cloud_workspaces: Mutex<BTreeSet<String>>,
+    known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
     link_ready_tx: tokio::sync::watch::Sender<u64>,
@@ -427,22 +427,28 @@ impl CloudCoordinator {
                 self.auth_revoked.store(false, Ordering::SeqCst);
             }
         }
-        let mut desired: BTreeSet<String> = bootstrap
+        let mut desired: BTreeMap<String, String> = bootstrap
             .workspaces
             .into_iter()
-            .map(|workspace| workspace.workspace_id)
+            .map(|workspace| (workspace.workspace_id, workspace.role))
             .collect();
-        desired.extend(self.e2ee_unlocked_workspace_ids());
+        for id in self.e2ee_unlocked_workspace_ids() {
+            desired.entry(id).or_default();
+        }
         let removed: Vec<String> = {
             let mut known = self.known_cloud_workspaces.lock();
-            let removed = known.difference(&desired).cloned().collect();
+            let removed = known
+                .keys()
+                .filter(|k| !desired.contains_key(*k))
+                .cloned()
+                .collect();
             *known = desired.clone();
             removed
         };
         for workspace_id in removed {
             self.remove_workspace(&workspace_id);
         }
-        for workspace_id in desired {
+        for workspace_id in desired.into_keys() {
             let existing = self.workspace_link_for(&workspace_id);
             if existing
                 .as_ref()
@@ -680,6 +686,9 @@ impl CloudCoordinator {
         entry: &RoomSyncEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<()> {
+        if matches!(room, DataPlaneRoom::Doc {doc_id} if doc_id.starts_with("today-")) {
+            self.authorize_today_write(workspace_id)?;
+        }
         if entry.read_only.load(Ordering::SeqCst) {
             entry.dirty.store(false, Ordering::SeqCst);
             return Ok(());
@@ -945,20 +954,8 @@ impl CloudCoordinator {
                 };
                 match room {
                     DataPlaneRoom::Doc { doc_id } => {
-                        let url = if let Some(sid) = doc_id.strip_prefix("session-") {
-                            self.session_doc_url_for_workspace(
-                                &snap.gateway_base_url,
-                                workspace_id,
-                                sid,
-                            )
-                        } else {
-                            let sched_id = doc_id.strip_prefix("schedule-")?;
-                            self.schedule_doc_url_for_workspace(
-                                &snap.gateway_base_url,
-                                workspace_id,
-                                sched_id,
-                            )
-                        };
+                        let url =
+                            self.doc_push_url(&snap.gateway_base_url, workspace_id, doc_id)?;
                         self.register_room_entry(workspace_id, room.clone(), url, false, false)
                     }
                     DataPlaneRoom::FlockDoc { flock_doc_id }

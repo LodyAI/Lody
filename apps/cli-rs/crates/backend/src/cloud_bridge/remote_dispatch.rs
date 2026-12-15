@@ -177,6 +177,58 @@ impl CloudCoordinator {
         })
     }
 
+    pub(super) fn authorize_today_write(&self, ws: &str) -> PortResult<()> {
+        let roles = self.known_cloud_workspaces.lock();
+        if !roles.get(ws).is_some_and(|role| {
+            !matches!(
+                role.trim().to_ascii_lowercase().as_str(),
+                "" | "guest" | "viewer" | "read_only" | "readonly"
+            )
+        }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Workspace does not allow Today edits",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn doc_push_url(&self, base: &str, ws: &str, doc_id: &str) -> Option<String> {
+        if let Some(sid) = doc_id.strip_prefix("session-") {
+            Some(self.session_doc_url_for_workspace(base, ws, sid))
+        } else if let Some(id) = doc_id.strip_prefix("schedule-") {
+            Some(self.schedule_doc_url_for_workspace(base, ws, id))
+        } else {
+            self.today_doc_url(base, ws, doc_id).ok()
+        }
+    }
+
+    fn today_doc_url(&self, base: &str, ws: &str, doc_id: &str) -> PortResult<String> {
+        let (member, date) = doc_id
+            .strip_prefix("today-")
+            .and_then(|key| key.split_at_checked(key.len().checked_sub(10)?))
+            .and_then(|(prefix, date)| Some((prefix.strip_suffix('-')?, date)))
+            .filter(|(member, date)| {
+                !member.is_empty()
+                    && !member.contains(':')
+                    && date.bytes().enumerate().all(|(i, b)| {
+                        if matches!(i, 4 | 7) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+            })
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "invalid Today document id")
+            })?;
+        crate::loro_streams::durable_stream_url_in_bucket(
+            base,
+            self.workspace_bucket_id(ws),
+            &format!("{ws}:td:{member}:{date}"),
+        )
+    }
+
     pub(super) async fn refresh_workspace_meta(
         self: &Arc<Self>,
         workspace_id: &str,
@@ -384,6 +436,63 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
     fn machine_presence(&self, workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
         self.coordinator
             .read_machine_presence(workspace_id, machine_id)
+    }
+
+    fn authorize_today_write(&self, ws: &str) -> PortResult<()> {
+        self.coordinator.authorize_today_write(ws)
+    }
+
+    fn refresh_today_doc(&self, ws: &str, doc_id: &str) -> PortResult<()> {
+        let coord = &self.coordinator;
+        self.rt.block_on(async {
+            let link = coord.wait_for_workspace_link(ws).await?;
+            let url = coord.today_doc_url(&link.auth.current()?.gateway_base_url, ws, doc_id)?;
+            let room = DataPlaneRoom::Doc {
+                doc_id: doc_id.to_owned(),
+            };
+            let entry = coord.register_room_entry(ws, room.clone(), url, false, false);
+            coord
+                .bootstrap_room_from_remote(ws, &room, &entry, &link)
+                .await?;
+            coord.ctx.local_push_sink.notify_room_updated(ws, room);
+            Ok(())
+        })
+    }
+
+    fn flush_today_doc(&self, ws: &str, doc_id: &str) -> PortResult<()> {
+        let coord = &self.coordinator;
+        self.rt.block_on(async {
+            tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async {
+                let link = coord.wait_for_workspace_link(ws).await?;
+                let url =
+                    coord.today_doc_url(&link.auth.current()?.gateway_base_url, ws, doc_id)?;
+                let doc = DataPlaneRoom::Doc {
+                    doc_id: doc_id.to_owned(),
+                };
+                coord.register_room_entry(ws, doc.clone(), url, false, false);
+                for room in [doc, DataPlaneRoom::Meta] {
+                    let entry = coord.get_room_entry(ws, &room).ok_or_else(|| {
+                        PortError::new(PortErrorKind::Unavailable, "Today sync room unavailable")
+                    })?;
+                    let _guard = entry.lock.lock().await;
+                    if link.cancel.is_cancelled()
+                        || link.auth.is_revoked()
+                        || entry.read_only.load(Ordering::SeqCst)
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "Today sync unavailable",
+                        ));
+                    }
+                    coord
+                        .push_room_delta_locked(ws, &room, &entry, &link)
+                        .await?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| PortError::retryable("Today sync timed out", None))?
+        })
     }
 
     fn refresh_workspace_meta(&self, workspace_id: &str) -> PortResult<()> {

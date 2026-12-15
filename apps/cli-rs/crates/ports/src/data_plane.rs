@@ -2007,6 +2007,18 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
         Ok(())
     }
 
+    fn authorize_today_write(&self, _workspace_id: &str) -> PortResult<()> {
+        Err(PortError::capability_unavailable("todaySync"))
+    }
+
+    fn refresh_today_doc(&self, _workspace_id: &str, _doc_id: &str) -> PortResult<()> {
+        Err(PortError::capability_unavailable("todaySync"))
+    }
+
+    fn flush_today_doc(&self, _workspace_id: &str, _doc_id: &str) -> PortResult<()> {
+        Err(PortError::capability_unavailable("todaySync"))
+    }
+
     /// Bootstraps and subscribes to a remote machine's read-only `{ws}:mf:{machine_id}` flock.
     fn ensure_remote_machine_flock_synced(
         &self,

@@ -39,21 +39,57 @@ fn notify_room(runtime: &DaemonRuntime, workspace_id: &WorkspaceId, room: DataPl
     }
 }
 
-fn resolve_caller_user_id(runtime: &DaemonRuntime, caller: &VerifiedPrincipal) -> String {
-    let raw = match caller {
-        VerifiedPrincipal::LocalHost { account_id, .. }
-        | VerifiedPrincipal::AgentSession { account_id, .. } => {
-            account_id.as_ref().map(|u| u.0.trim()).unwrap_or("")
+fn prepare_today(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+) -> PortResult<String> {
+    let mut uid = caller.effective_user_id().map(|id| id.0.clone());
+    if let VerifiedPrincipal::AgentSession {
+        workspace_id,
+        session_id,
+        machine_id,
+        ..
+    } = caller
+    {
+        if workspace_id != ws || machine_id != &runtime.deps.machine_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Today session scope mismatch",
+            ));
         }
-        VerifiedPrincipal::ConnectedMember { user_id, .. } => user_id.0.trim(),
-        VerifiedPrincipal::EncryptedMember {
-            execution_user_id, ..
-        } => execution_user_id.0.trim(),
-    };
-    if !raw.is_empty() {
-        return raw.to_string();
+        if let Some(ctx) = crate::invocation_context::resolve_active_invocation_context(
+            runtime, caller, ws, session_id,
+        )? && ctx.requester_user_id != "local-host"
+        {
+            uid = Some(ctx.requester_user_id);
+        } else {
+            let (requester, _) = runtime.block_on_sync(
+                "Today caller unavailable",
+                runtime.authorize_mcp_caller(caller, ws),
+            )?;
+            uid = Some(requester.0);
+        }
     }
-    runtime.deps.machine_id.0.clone()
+    let uid = uid.unwrap_or_else(|| "local-host".into());
+    if uid.trim().is_empty()
+        || (runtime.is_connected_composition()
+            && (uid == "local-host" || uid == runtime.deps.machine_id.0))
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Today requires a user identity",
+        ));
+    }
+    if let Some(remote) = runtime.remote_sync_handle_cloned() {
+        remote.refresh_workspace_meta(&ws.0)?;
+    } else if runtime.is_connected_composition() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Today cloud sync unavailable",
+        ));
+    }
+    Ok(uid)
 }
 
 fn today_naive_date(runtime: &DaemonRuntime) -> NaiveDate {
@@ -335,6 +371,7 @@ fn resolve_date_range(
 }
 
 fn open_today_doc(
+    runtime: &DaemonRuntime,
     dp: &Arc<dyn DataPlaneSyncPort>,
     workspace_id: &WorkspaceId,
     doc_id: &str,
@@ -346,8 +383,13 @@ fn open_today_doc(
     let room = DataPlaneRoom::Doc {
         doc_id: doc_id.to_string(),
     };
+    if !registered(dp, workspace_id, doc_id)? {
+        return Ok((doc, false));
+    }
+    if let Some(remote) = runtime.remote_sync_handle_cloned() {
+        remote.refresh_today_doc(&workspace_id.0, doc_id)?;
+    }
     let sync_res = dp.export_room_delta(workspace_id, &room, None)?;
-    let mut existed = false;
     if let Some(DataPlaneDelta::DocUpdate { data_base64 }) = sync_res.payload
         && !data_base64.is_empty()
     {
@@ -360,10 +402,18 @@ fn open_today_doc(
         })?;
         if !bytes.is_empty() {
             doc.import(&bytes).map_err(map_loro_err)?;
-            existed = true;
         }
     }
-    Ok((doc, existed))
+    Ok((doc, true))
+}
+
+fn registered(dp: &Arc<dyn DataPlaneSyncPort>, ws: &WorkspaceId, id: &str) -> PortResult<bool> {
+    Ok(
+        dp.flock_get_value(ws, &DataPlaneRoom::Meta, &["e", id])? == Some(Value::Bool(true))
+            && dp
+                .flock_get_value(ws, &DataPlaneRoom::Meta, &["m", id, "deletedAt"])?
+                .is_none_or(|v| v.is_null()),
+    )
 }
 
 fn persist_today_doc(
@@ -372,6 +422,7 @@ fn persist_today_doc(
     workspace_id: &WorkspaceId,
     doc_id: &str,
     doc: &LoroDoc,
+    sync: &mut &'static str,
 ) -> PortResult<()> {
     doc.commit();
     let bytes = doc.export(ExportMode::Snapshot).map_err(|err| {
@@ -387,11 +438,25 @@ fn persist_today_doc(
             data_base64: BASE64.encode(&bytes),
         },
     )?;
-    dp.flock_put_batch(
-        workspace_id,
-        &DataPlaneRoom::Meta,
-        &[(&["e", doc_id], &Value::Bool(true))],
-    )?;
+    if !registered(dp, workspace_id, doc_id)? {
+        let (uid, date) = parse_today_doc_id(doc_id).ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "Invalid Today document id")
+        })?;
+        dp.flock_put_batch(
+            workspace_id,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", doc_id], &Value::Bool(true)),
+                (&["m", doc_id, "userId"], &json!(uid)),
+                (&["m", doc_id, "date"], &json!(date)),
+            ],
+        )?;
+    }
+    if let Some(remote) = runtime.remote_sync_handle_cloned()
+        && remote.flush_today_doc(&workspace_id.0, doc_id).is_err()
+    {
+        *sync = "pending";
+    }
     notify_room(runtime, workspace_id, room);
     notify_room(runtime, workspace_id, DataPlaneRoom::Meta);
     Ok(())
@@ -612,6 +677,9 @@ fn scan_registered_pages(
         let Some((uid, date)) = parse_today_doc_id(doc_id) else {
             continue;
         };
+        if !registered(dp, workspace_id, doc_id)? {
+            continue;
+        }
         if let Some(member) = target_member
             && uid != member
         {
@@ -642,7 +710,7 @@ pub(crate) fn handle_today_read(
     args: Value,
 ) -> PortResult<Value> {
     let dp = require_dp(runtime)?;
-    let caller_uid = resolve_caller_user_id(runtime, caller);
+    let caller_uid = prepare_today(runtime, caller, workspace_id)?;
     let obj = args.as_object();
     let time_zone = obj
         .and_then(|m| m.get("timeZone"))
@@ -682,7 +750,7 @@ pub(crate) fn handle_today_read(
 
             let doc_id = today_doc_id(&user_id, &date);
             let link = build_today_page_link(&workspace_id.0, &user_id, &date);
-            let (doc, exists) = open_today_doc(&dp, workspace_id, &doc_id)?;
+            let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
             let tree = doc.get_tree(TODAY_OUTLINE_TREE);
             if let Some(under) = under_tid
                 && !tree.contains(under)
@@ -757,7 +825,7 @@ pub(crate) fn handle_today_read(
             let mut entries = Vec::new();
             for (date, uid, doc_id) in pages {
                 if non_empty {
-                    let (doc, exists) = open_today_doc(&dp, workspace_id, &doc_id)?;
+                    let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
                     if !exists {
                         continue;
                     }
@@ -826,7 +894,7 @@ pub(crate) fn handle_today_read(
 
             for (date, uid, doc_id) in pages {
                 scanned_pages += 1;
-                let (doc, exists) = open_today_doc(&dp, workspace_id, &doc_id)?;
+                let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
                 if !exists {
                     continue;
                 }
@@ -1002,7 +1070,13 @@ pub(crate) fn handle_today_edit(
     args: Value,
 ) -> PortResult<Value> {
     let dp = require_dp(runtime)?;
-    let caller_uid = resolve_caller_user_id(runtime, caller);
+    let caller_uid = prepare_today(runtime, caller, workspace_id)?;
+    let mut sync = if let Some(remote) = runtime.remote_sync_handle_cloned() {
+        remote.authorize_today_write(&workspace_id.0)?;
+        "synced"
+    } else {
+        "offline"
+    };
     let obj = args.as_object().ok_or_else(|| {
         PortError::new(
             PortErrorKind::InvalidInput,
@@ -1057,7 +1131,7 @@ pub(crate) fn handle_today_edit(
             };
 
             let doc_id = today_doc_id(&user_id, &date);
-            let (doc, _) = open_today_doc(&dp, workspace_id, &doc_id)?;
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
             let tree = doc.get_tree(TODAY_OUTLINE_TREE);
             let (base_parent, mut base_idx) =
                 insert_position(&tree, under_tid, top, before_tid, after_tid)?;
@@ -1118,7 +1192,7 @@ pub(crate) fn handle_today_edit(
                 created_ids.push(id_str);
             }
 
-            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc)?;
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
             Ok(json!({
                 "workspaceId": workspace_id.0,
                 "userId": user_id,
@@ -1127,7 +1201,7 @@ pub(crate) fn handle_today_edit(
                 "docId": doc_id,
                 "createdIds": created_ids,
                 "createdLinks": created_links,
-                "sync": "synced",
+                "sync": sync,
             }))
         }
         "edit" => {
@@ -1148,7 +1222,7 @@ pub(crate) fn handle_today_edit(
             let target = parse_target_ref(raw_ref, &workspace_id.0, &default_user, &default_date)?;
             let tid = parse_tree_id(&target.node_id)?;
             let doc_id = today_doc_id(&target.user_id, &target.date);
-            let (doc, _) = open_today_doc(&dp, workspace_id, &doc_id)?;
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
             let tree = doc.get_tree(TODAY_OUTLINE_TREE);
             if !tree.contains(tid) {
                 return Err(PortError::new(
@@ -1184,7 +1258,7 @@ pub(crate) fn handle_today_edit(
                 ));
             }
             write_node_text(&meta, new_text)?;
-            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc)?;
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
 
             let updated_flat = flatten_tree(&tree, None)
                 .into_iter()
@@ -1194,7 +1268,7 @@ pub(crate) fn handle_today_edit(
                 })?;
             Ok(json!({
                 "node": node_to_json(&workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat),
-                "sync": "synced",
+                "sync": sync,
             }))
         }
         "todo" => {
@@ -1222,7 +1296,7 @@ pub(crate) fn handle_today_edit(
             let mut updated_map: HashMap<(String, String, TreeID), Value> = HashMap::new();
             for ((uid, date), tids) in by_page {
                 let doc_id = today_doc_id(&uid, &date);
-                let (doc, _) = open_today_doc(&dp, workspace_id, &doc_id)?;
+                let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
                 let tree = doc.get_tree(TODAY_OUTLINE_TREE);
                 for &tid in &tids {
                     if !tree.contains(tid) {
@@ -1252,7 +1326,7 @@ pub(crate) fn handle_today_edit(
                     };
                     write_node_todo(&meta, next)?;
                 }
-                persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc)?;
+                persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
                 let flat = flatten_tree(&tree, None);
                 for tid in tids {
                     if let Some(node) = flat.iter().find(|n| n.id == tid) {
@@ -1270,7 +1344,7 @@ pub(crate) fn handle_today_edit(
                 .collect();
             Ok(json!({
                 "updated": updated,
-                "sync": "synced",
+                "sync": sync,
             }))
         }
         "move" => {
@@ -1304,7 +1378,7 @@ pub(crate) fn handle_today_edit(
                 }
             }
             let doc_id = today_doc_id(&page_user, &page_date);
-            let (doc, _) = open_today_doc(&dp, workspace_id, &doc_id)?;
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
             let tree = doc.get_tree(TODAY_OUTLINE_TREE);
 
             let mut tids = Vec::with_capacity(targets.len());
@@ -1418,10 +1492,10 @@ pub(crate) fn handle_today_edit(
                 ));
             }
 
-            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc)?;
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
             Ok(json!({
                 "movedLinks": moved_links,
-                "sync": "synced",
+                "sync": sync,
             }))
         }
         "rm" => {
@@ -1452,7 +1526,7 @@ pub(crate) fn handle_today_edit(
 
             for ((uid, date), entries) in by_page {
                 let doc_id = today_doc_id(&uid, &date);
-                let (doc, _) = open_today_doc(&dp, workspace_id, &doc_id)?;
+                let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
                 let tree = doc.get_tree(TODAY_OUTLINE_TREE);
 
                 // Validate non-recursive deletes before mutating.
@@ -1488,14 +1562,14 @@ pub(crate) fn handle_today_edit(
                     ));
                 }
                 if mutated {
-                    persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc)?;
+                    persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
                 }
             }
 
             Ok(json!({
                 "removedLinks": removed_links,
                 "alreadyMissing": already_missing,
-                "sync": "synced",
+                "sync": sync,
             }))
         }
         other => Err(PortError::new(

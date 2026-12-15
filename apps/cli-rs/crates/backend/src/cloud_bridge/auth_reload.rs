@@ -97,7 +97,7 @@ impl CloudCoordinator {
         let _reload_guard = self.session.reload_lock.lock();
         let active_cfg = self.session.current_config();
         let active_user_id = self.cloud_user_id.lock().clone();
-        let bound_workspaces = self.known_cloud_workspaces.lock().clone();
+        let bound_workspaces = self.known_cloud_workspaces.lock().keys().cloned().collect();
         let expectation = active_cfg.binding_expectation(
             self.session.fixed_profile.as_ref(),
             Some(&active_user_id),

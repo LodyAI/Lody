@@ -93,6 +93,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
   const userId = 'u-rr-owner';
   const machineId = crypto.randomUUID();
   const cliToken = 'rr-cli-tok-1';
+  let blockTodayWrites = false;
   let armOne401 = false;
   let rejected401Count = 0;
 
@@ -143,7 +144,13 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
               }
             : undefined,
       },
-      onAuthorizeDsRequest: ({ authorization }) => {
+      onAuthorizeDsRequest: ({ authorization, method, url }) => {
+        if (
+          blockTodayWrites &&
+          method === 'POST' &&
+          url.includes(encodeURIComponent(`${wsId}:td:`))
+        )
+          return 'unavailable';
         if (armOne401 && authorization === 'Bearer parity-cloud-streams-token') {
           armOne401 = false;
           rejected401Count += 1;
@@ -379,6 +386,88 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       'turn 1 completes after permission approval via rr',
       20_000
     );
+
+    if (target === 'rust') {
+      const host = daemon;
+      const date = '2026-12-15';
+      const callToday = async (action: string, args: Record<string, unknown>) => {
+        const name = action === 'read' ? 'lody_today' : 'lody_today_edit';
+        const response = await host.requestUds(
+          host.runInfo.controlSocketPath,
+          'POST',
+          '/mcp-control',
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name,
+              arguments: { action, arguments: action === 'edit' ? args : { date, ...args } },
+            },
+          },
+          {
+            'x-lody-local-token': host.runInfo.token,
+            'x-lody-local-control': '1',
+            'x-lody-mcp-session-id': sid,
+            'x-lody-mcp-workspace-id': wsId,
+            'x-lody-mcp-machine-id': machineId,
+            'x-lody-mcp-workdir-b64': Buffer.from(host.tmpRoot).toString('base64url'),
+          },
+          { timeoutMs: 15000 }
+        );
+        assert.equal(response.status, 200);
+        const result = JSON.parse(response.json.result.content[0].text);
+        assert.equal(result.ok, true, result.error);
+        return result;
+      };
+      const docId = `today-${encodeURIComponent(userId)}-${date}`;
+      const streamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${date}`)}`;
+      assert.equal((await callToday('read', {})).exists, false);
+      const added = await callToday('add', { text: 'from Rust' });
+      assert.equal(added.docId, docId);
+      assert.equal(added.sync, 'synced');
+      await waitUntil(
+        () => remoteMetaFlock.get(['m', docId, 'date']) === date,
+        'Today meta via rr',
+        10000
+      );
+      assert.equal(remoteMetaFlock.get(['m', docId, 'userId']), userId);
+      assert.equal(remoteMetaFlock.get(['e', docId]), true);
+      const page = new LoroDoc();
+      const peer = new LoroStreamsCrdt({
+        streamUrl,
+        adapter: createLoroDocAdapter(page),
+        auth: remoteAuth,
+      });
+      try {
+        await peer.join();
+        const text = page.getTree('outline').roots()[0].data.get('text') as any;
+        assert.equal(text.toString(), 'from Rust');
+        text.insert(9, ' + TS');
+        page.commit();
+        await peer.syncBarrier?.();
+        const read = await callToday('read', {});
+        assert.equal(read.nodes[0].text, 'from Rust + TS');
+        const ref = added.createdLinks[0];
+        blockTodayWrites = true;
+        const pending = await callToday('edit', {
+          ref,
+          text: 'pending edit',
+          expectText: 'from Rust + TS',
+        });
+        assert.equal(pending.sync, 'pending');
+        blockTodayWrites = false;
+        const retry = await callToday('edit', {
+          ref,
+          text: 'recovered',
+          expectText: 'pending edit',
+        });
+        assert.equal(retry.sync, 'synced');
+        await waitUntil(() => text.toString() === 'recovered', 'Today edit after outage', 10000);
+      } finally {
+        await peer.close();
+      }
+    }
 
     const turn1Text = (turn1Done.items ?? [])
       .filter((i: any) => i.type === 'text')
