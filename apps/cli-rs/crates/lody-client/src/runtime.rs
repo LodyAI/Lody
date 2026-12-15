@@ -797,6 +797,10 @@ impl LodyClientRuntime {
         }
 
         let remote_configured = remote_profile.is_some();
+        self.e2ee_engine.set_content_remote_ready(
+            workspace_id,
+            remote_configured && matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
+        );
         let cat_coord =
             self.catalog_sync
                 .attach_workspace(workspace_id, ns.clone(), remote_configured);
@@ -841,6 +845,8 @@ impl LodyClientRuntime {
             self.doc_bridge.set_active_workspace(None);
         }
         drop(state);
+        self.e2ee_engine
+            .set_content_remote_ready(workspace_id, false);
         self.session_sync.detach_workspace(workspace_id);
         self.catalog_sync.detach_workspace(workspace_id);
         drop(self.projections.write().remove(workspace_id));
@@ -944,6 +950,7 @@ impl LodyClientPort for LodyClientRuntime {
             state.active_workspace = config.initial_workspace_id.clone();
             state.start_config = Some(config.clone());
         }
+        self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();
@@ -1018,6 +1025,7 @@ impl LodyClientPort for LodyClientRuntime {
             }
             prev
         };
+        self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();

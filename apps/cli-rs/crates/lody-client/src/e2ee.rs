@@ -89,6 +89,10 @@ pub trait E2eeCloudRpcPort: Send + Sync {
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
 pub trait ClientE2eeEngine: Send + Sync {
+    /// A persisted remote URL alone does not imply a live authenticated attachment.
+    fn set_content_remote_ready(&self, _workspace: &WorkspaceId, _ready: bool) {}
+    fn clear_content_remotes(&self) {}
+
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(
         &self,

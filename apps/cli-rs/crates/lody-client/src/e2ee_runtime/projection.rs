@@ -90,39 +90,37 @@ async fn load_device_notes(
     workspace_id: &WorkspaceId,
     mode: &WorkspaceSecurityMode,
 ) -> BTreeMap<String, DecryptedDeviceNote> {
-    let policy = match mode {
-        WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-        WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-            EncryptionPolicy::Plaintext
-        }
-    };
-    let remote_id = engine
-        .control_backend
-        .profile()
-        .streams_sync_url()
-        .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string());
+    if !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+        return BTreeMap::new();
+    }
+    // Unlock and ledger verification precede registration of the new process's
+    // grant. Never pull device notes with a stale persisted remote at startup.
+    let online = engine.content_remotes.read().contains(workspace_id);
     let ns = engine.repo_client.namespace(
         &workspace_id.0,
         NamespaceConfig {
-            encryption: policy,
-            writer: None,
-            remote_id,
+            encryption: EncryptionPolicy::Encrypted,
+            writer: Some(super::DEFAULT_WRITER_ID.to_owned()),
+            remote_id: online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
             ..NamespaceConfig::default()
         },
     );
     let flock = ns.flock(device_notes_flock_id(workspace_id));
-    let rows = match flock
-        .scan(FlockScanQuery::default(), ReadMode::PullOnce)
-        .await
-    {
+    let read_mode = if online {
+        ReadMode::PullOnce
+    } else {
+        ReadMode::LocalOnly
+    };
+    let rows = match flock.scan(FlockScanQuery::default(), read_mode).await {
         Ok(rows) => rows,
-        Err(_) => match flock
+        Err(_) if online => match flock
             .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
             .await
         {
             Ok(rows) => rows,
             Err(_) => return BTreeMap::new(),
         },
+        Err(_) => return BTreeMap::new(),
     };
 
     let mut notes: BTreeMap<String, DecryptedDeviceNote> = BTreeMap::new();
@@ -978,7 +976,7 @@ impl LoroE2eeRuntimeEngine {
                         EncryptionPolicy::Plaintext
                     }
                 },
-                writer: None,
+                writer: Some(super::DEFAULT_WRITER_ID.to_owned()),
                 remote_id,
                 ..NamespaceConfig::default()
             },
