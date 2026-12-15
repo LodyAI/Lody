@@ -945,6 +945,33 @@ impl DaemonRuntime {
             && !already_has_user_entry
             && let Some(runner) = local_runner_opt
         {
+            if let Ok(lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash }) =
+                self.resolve_workspace_mode(&req.workspace_id)
+                && (!self
+                    .e2ee_gateway
+                    .has_verified_workspace_trust(&req.workspace_id, &genesis_hash)
+                    || self
+                        .local_e2ee_control()
+                        .is_some_and(|ctrl| !ctrl.is_workspace_encrypted(&req.workspace_id.0)))
+            {
+                return Ok(err_resp(
+                    "SESSION_PERMISSION_DENIED",
+                    "E2EE workspace trust is unverified or locked for steer",
+                    false,
+                ));
+            }
+            if let Ok(lody_ports::WorkspaceSecurityMode::Plaintext) =
+                self.resolve_workspace_mode(&req.workspace_id)
+                && self
+                    .local_e2ee_control()
+                    .is_some_and(|ctrl| ctrl.is_workspace_encrypted(&req.workspace_id.0))
+            {
+                return Ok(err_resp(
+                    "UNSUPPORTED",
+                    "Local steer rejected due to E2EE workspace security mode conflict",
+                    false,
+                ));
+            }
             let _roost_steer_guard = if is_roost {
                 let lock = runner.steer_lock_for(&req.workspace_id, &target_sid);
                 Some(lock.lock_owned().await)
