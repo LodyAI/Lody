@@ -1329,7 +1329,7 @@ impl LoroE2eeRuntimeEngine {
                     claim_secret: Some(*claim_secret_bytes),
                 }
                 .encode_payload()?;
-                let cli_command = format!("lody machine pair --offer {encoded}");
+                let cli_command = format!("lody machine pair --e2ee-offer {encoded}");
 
                 self.pending_machine_offers.lock().await.insert(
                     pairing_session_id.clone(),

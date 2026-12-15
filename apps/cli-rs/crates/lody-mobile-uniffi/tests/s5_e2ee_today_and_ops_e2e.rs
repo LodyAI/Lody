@@ -1236,7 +1236,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     let cli_cmd = offer_created["cliCommand"].as_str().expect("cliCommand");
     assert_eq!(
         cli_cmd,
-        format!("lody machine pair --offer {raw_offer_token}"),
+        format!("lody machine pair --e2ee-offer {raw_offer_token}"),
         "cliCommand must embed exact offer token"
     );
     let claim_secret_hex = offer_created["claimSecret"].as_str().expect("claimSecret");
