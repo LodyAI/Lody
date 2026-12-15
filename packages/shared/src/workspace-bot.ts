@@ -1,5 +1,13 @@
 import type { AgentConfigId, BotId, MachineId, McpServerId, SessionId } from './ids';
+import type { SessionMeta } from './schema';
+import {
+  BOT_PENDING_DECISION_TITLE_MAX_CHARS,
+  isBotBackgroundContextSession,
+  isBotSession,
+  readSessionBotId,
+} from './bot-session';
 
+export { BOT_PENDING_DECISION_TITLE_MAX_CHARS };
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
 export const DEFAULT_BOT_TONE =
@@ -7,7 +15,6 @@ export const DEFAULT_BOT_TONE =
 export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
-export const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 export const BOT_PROMPT_MAX_CHARS = 16_000;
 export const BOT_LIST_MAX_ITEMS = 64;
 
@@ -216,6 +223,124 @@ export const listSpecialistWorkspaceBots = (
         bot.isArchived !== true && bot.kind === 'specialist' && bot.ownerUserId === currentUserId
     )
     .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
+};
+
+/**
+ * Lists active workspace-shared specialist Bots created by OTHER members
+ * (`visibility === 'workspace'`, `ownerUserId !== currentUserId`), ordered by creation time then name.
+ */
+export const listSharedSpecialistWorkspaceBots = (
+  bots: readonly WorkspaceBot[],
+  currentUserId: string | null | undefined
+): WorkspaceBot[] => {
+  if (!currentUserId) return [];
+  return bots
+    .filter(
+      (bot) =>
+        bot.isArchived !== true &&
+        bot.kind === 'specialist' &&
+        bot.visibility === 'workspace' &&
+        bot.ownerUserId !== currentUserId
+    )
+    .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
+};
+
+export type BotSessionAccessDenialReason = 'bot_archived' | 'bot_private' | 'bot_owner_only';
+
+export type BotSessionAccessVerdict =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly reason: BotSessionAccessDenialReason };
+
+/**
+ * Authoritative visibility & ownership check for running a turn inside a Bot session.
+ *
+ * - Owners can always run turns in their non-archived Bots.
+ * - Teammates may only run turns inside their OWN dedicated per-member chat session
+ *   for another member's active `specialist` Bot whose `visibility === 'workspace'`.
+ * - If the owner switches the Bot back to `private` or archives it, subsequent turns
+ *   immediately evaluate to `{ allowed: false }`.
+ */
+export const canAccessBotSessionForUser = (
+  bot: Pick<
+    WorkspaceBot,
+    'id' | 'kind' | 'ownerUserId' | 'visibility' | 'activeSessionId' | 'isArchived'
+  > | null,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
+  requesterUserId: string | null | undefined
+): BotSessionAccessVerdict => {
+  if (!meta || !isBotSession(meta)) return { allowed: true };
+  if (!bot) {
+    if (meta.userId && requesterUserId && meta.userId !== requesterUserId) {
+      return { allowed: false, reason: 'bot_private' };
+    }
+    return { allowed: true };
+  }
+  if (bot.isArchived === true) {
+    return { allowed: false, reason: 'bot_archived' };
+  }
+  if (requesterUserId && bot.ownerUserId === requesterUserId) {
+    return { allowed: true };
+  }
+  if (bot.visibility !== 'workspace') {
+    return { allowed: false, reason: 'bot_private' };
+  }
+  if (bot.kind !== 'specialist') {
+    return { allowed: false, reason: 'bot_owner_only' };
+  }
+  if (meta.id === bot.activeSessionId) {
+    return { allowed: false, reason: 'bot_owner_only' };
+  }
+  if (isBotBackgroundContextSession(meta)) {
+    return { allowed: false, reason: 'bot_owner_only' };
+  }
+  if (!requesterUserId || !meta.userId || meta.userId !== requesterUserId) {
+    return { allowed: false, reason: 'bot_owner_only' };
+  }
+  return { allowed: true };
+};
+
+const sessionActivityTimestamp = (
+  session: Pick<SessionMeta, 'lastMessageAt' | 'createdAt'>
+): number => {
+  if (typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)) {
+    return session.lastMessageAt;
+  }
+  const created = session.createdAt ? Date.parse(session.createdAt) : 0;
+  return Number.isFinite(created) ? created : 0;
+};
+
+/**
+ * Resolves the active chat session for `userId` talking to `bot`:
+ * - For the Bot's owner: returns `bot.activeSessionId` if present and active.
+ * - For another workspace member: returns their newest active dedicated member chat
+ *   session bound to `bot.id` (never the owner's `activeSessionId` or background trigger contexts).
+ */
+export const findBotMemberChatSession = <T extends SessionMeta>(
+  sessions: readonly T[],
+  bot: Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'activeSessionId'>,
+  userId: string | null | undefined
+): T | null => {
+  if (!userId) return null;
+  if (bot.ownerUserId === userId) {
+    return (
+      sessions.find((session) => !session.isArchived && session.id === bot.activeSessionId) ?? null
+    );
+  }
+  let best: T | null = null;
+  let bestTs = -1;
+  for (const session of sessions) {
+    if (session.isArchived) continue;
+    if (session.id === bot.activeSessionId) continue;
+    if (session.userId !== userId) continue;
+    if (readSessionBotId(session) !== bot.id) continue;
+    if (isBotBackgroundContextSession(session)) continue;
+    const ts = sessionActivityTimestamp(session);
+    if (!best || ts > bestTs) {
+      best = session;
+      bestTs = ts;
+    }
+  }
+  return best;
 };
 
 /** Finds the active Bot currently backed by `sessionId` (if any). */

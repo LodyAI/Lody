@@ -7,8 +7,7 @@ import type {
   SessionBotMarker,
   SessionMeta,
 } from './schema';
-import { BOT_PENDING_DECISION_TITLE_MAX_CHARS } from './workspace-bot';
-
+export const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 export const SESSION_BOT_MARKER: SessionBotMarker = { version: 1 };
 
 const normalizePendingDecisionTitle = (raw: unknown): string | undefined => {

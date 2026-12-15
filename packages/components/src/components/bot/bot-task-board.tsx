@@ -5,9 +5,11 @@ import { themeColors } from '../../style/theme-colors.stylex';
 import { Button } from '@lody/ui/button';
 import { toast } from '@/lib/toast';
 import {
+  canManageWorkspaceBot,
   DEFAULT_BOT_NAME,
   getServerNow,
   LODY_PRESENCE_TTL_MS,
+  readSessionBotId,
   type SessionId,
   type SessionPullRequestView,
   type SessionStatus,
@@ -493,15 +495,17 @@ export function useCompleteStandaloneWorkItem(
 ): (workItemId: string) => void {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { t } = useTranslation();
+  const { currentUserId } = useMySessionScope();
   const bot = useWorkspaceBotById(coordinatorSessionId);
-  const botWorkItems = useWorkspaceBotWorkItems(bot?.id);
+  const isOwner = Boolean(bot && canManageWorkspaceBot(bot, currentUserId));
+  const botWorkItems = useWorkspaceBotWorkItems(isOwner ? bot?.id : null);
   const { upsert: upsertBotWorkItem } = useWorkspaceBotWorkItemActions();
   return useCallback(
     (workItemId) => {
       if (!runtime || !coordinatorSessionId) return;
       const doneAt = getServerNow();
-      const flockItem = bot ? botWorkItems[workItemId] : undefined;
-      if (bot && flockItem) {
+      const flockItem = isOwner && bot ? botWorkItems[workItemId] : undefined;
+      if (isOwner && bot && flockItem) {
         void upsertBotWorkItem(bot.id, {
           ...flockItem,
           stage: 'done',
@@ -526,7 +530,7 @@ export function useCompleteStandaloneWorkItem(
           toast.error(t('bot.board.acceptFailed', 'Could not accept the task'));
         });
     },
-    [bot, botWorkItems, coordinatorSessionId, runtime, t, upsertBotWorkItem]
+    [bot, botWorkItems, coordinatorSessionId, isOwner, runtime, t, upsertBotWorkItem]
   );
 }
 
@@ -567,8 +571,20 @@ function useBotTaskBoardDataInternal(
     () => coordinatorSessionId ?? primaryBot?.activeSessionId ?? null,
     [coordinatorSessionId, primaryBot?.activeSessionId]
   );
-  const owningBot = useWorkspaceBotById(resolvedCoordinatorSessionId);
-  const flockWorkItems = useWorkspaceBotWorkItems(owningBot?.id);
+  const resolvedCoordinatorMeta = useMemo(
+    () =>
+      resolvedCoordinatorSessionId
+        ? (allActiveSessions.find((s) => s.id === resolvedCoordinatorSessionId) ??
+          allSessionsIncludingArchived.find((s) => s.id === resolvedCoordinatorSessionId) ??
+          null)
+        : null,
+    [allActiveSessions, allSessionsIncludingArchived, resolvedCoordinatorSessionId]
+  );
+  const owningBot = useWorkspaceBotById(
+    readSessionBotId(resolvedCoordinatorMeta) ?? resolvedCoordinatorSessionId
+  );
+  const isOwnerOfBot = Boolean(owningBot && canManageWorkspaceBot(owningBot, currentUserId));
+  const flockWorkItems = useWorkspaceBotWorkItems(isOwnerOfBot ? owningBot?.id : null);
 
   const { doc: coordinatorDoc } = useSessionDoc(
     (resolvedCoordinatorSessionId as SessionId | null) ?? EMPTY_SESSION_ID,
@@ -630,7 +646,7 @@ function useBotTaskBoardDataInternal(
         sessions: boardSessions,
         childSessionsByParent,
         coordinatorSessionId: resolvedCoordinatorSessionId,
-        botId: owningBot?.id ?? null,
+        botId: isOwnerOfBot ? (owningBot?.id ?? null) : null,
         currentUserId,
         liveSessionStatuses: liveStatuses,
         sendStates,
@@ -647,6 +663,7 @@ function useBotTaskBoardDataInternal(
       currentUserId,
       effectiveWorkItems,
       includeArchived,
+      isOwnerOfBot,
       liveStatuses,
       localProjectNamesByKey,
       machineNamesById,

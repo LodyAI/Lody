@@ -2715,6 +2715,24 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       expect(triggerToolNames).not.toContain('lody_bot_set_status');
       expect(triggerToolNames).not.toContain('lody_bot_react');
       expect(triggerToolNames).not.toContain('lody_bot_trigger');
+
+      // Shared-Bot teammate chat exposes interactive chat tools but omits owner-only trigger management.
+      const memberServer = buildLodyMcpServer({ botTools: 'member' });
+      const memberClient = new Client({ name: 'member-mcp-test', version: '1' });
+      const [memberClientTransport, memberServerTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await memberServer.connect(memberServerTransport);
+        await memberClient.connect(memberClientTransport);
+        const memberToolNames = (await memberClient.listTools()).tools.map((tool) => tool.name);
+        expect(memberToolNames).toContain('lody_bot_send_message');
+        expect(memberToolNames).toContain('lody_bot_set_status');
+        expect(memberToolNames).toContain('lody_bot_react');
+        expect(memberToolNames).toContain('lody_bot_work_item');
+        expect(memberToolNames).not.toContain('lody_bot_trigger');
+      } finally {
+        await memberClient.close();
+        await memberServer.close();
+      }
     } finally {
       await ordinaryClient.close();
       await coordinatorClient.close();
@@ -4684,5 +4702,18 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       triageSessionId,
       archivedSessionId,
     ]);
+
+    const sharedOnlyRes = await callBots({ scope: 'shared' });
+    expect(sharedOnlyRes.isError).not.toBe(true);
+    const sharedOnlyParsed = JSON.parse(sharedOnlyRes.content[0]?.text ?? '{}');
+    expect(sharedOnlyParsed.items).toHaveLength(1);
+    expect(sharedOnlyParsed.items[0]).toMatchObject({
+      botId: 'bot:spec:other:1',
+      name: 'Teammate Bot',
+      ownerUserId: 'other-member',
+      isOwner: false,
+    });
+    // Must never leak another user's private activeSessionId.
+    expect(sharedOnlyParsed.items[0].sessionId).toBeUndefined();
   });
 });

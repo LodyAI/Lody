@@ -404,6 +404,7 @@ export function BotSidebarAvatar({
 export function BotSessionTopBar({
   botName,
   avatarUrl,
+  ownerLabel,
   machineName,
   onIdentityClick,
   identityTitle,
@@ -417,6 +418,7 @@ export function BotSessionTopBar({
 }: {
   botName: string;
   avatarUrl?: string | null;
+  ownerLabel?: string | null;
   machineName?: string | null;
   onIdentityClick?: () => void;
   identityTitle?: string;
@@ -480,6 +482,15 @@ export function BotSessionTopBar({
         ) : (
           <div {...stylex.props(topBarStyles.identity)}>{identityContent}</div>
         )}
+        {ownerLabel ? (
+          <span
+            {...stylex.props(topBarStyles.machinePill)}
+            title={ownerLabel}
+            data-bot-topbar-owner=""
+          >
+            <span {...stylex.props(topBarStyles.machineLabel)}>{ownerLabel}</span>
+          </span>
+        ) : null}
         {machineName ? (
           <span {...stylex.props(topBarStyles.machinePill)} title={machineName}>
             <Laptop size={11} aria-hidden="true" />

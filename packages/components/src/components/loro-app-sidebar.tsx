@@ -3901,6 +3901,7 @@ export function LoroAppSidebar({
     primaryBotBadgeCount: botBadgeCount,
     specialistBots,
     specialistBotItems,
+    sharedBotItems,
   } = useWorkspaceBots({
     enabled: botModeEnabled,
     allActiveSessions,
@@ -5061,6 +5062,7 @@ export function LoroAppSidebar({
           botModeEnabled ? (
             <SidebarSpecialistBotsSection
               items={specialistBotItems}
+              sharedItems={sharedBotItems}
               selectedSessionId={selectedBotId}
               onSelectBot={(botId) => {
                 if (!workspaceSlug) return;

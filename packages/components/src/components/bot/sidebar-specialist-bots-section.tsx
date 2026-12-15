@@ -13,21 +13,27 @@ const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 34%)`;
 
 const STORAGE_KEY = 'lody-sidebar-specialist-bots-collapsed';
+const SHARED_STORAGE_KEY = 'lody-sidebar-shared-bots-collapsed';
 
-function readInitialCollapsed(): boolean {
+function readInitialCollapsed(key: string): boolean {
   try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY) === '1';
+    return typeof localStorage !== 'undefined' && localStorage.getItem(key) === '1';
   } catch {
     return false;
   }
 }
 
 const styles = stylex.create({
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    marginBottom: space[2],
+  },
   section: {
     display: 'flex',
     flexDirection: 'column',
     gap: 2,
-    marginBottom: space[2],
   },
   headerRow: {
     display: 'flex',
@@ -94,7 +100,7 @@ const styles = stylex.create({
     minWidth: 0,
     height: 30,
     paddingLeft: 8,
-    paddingRight: 6,
+    paddingRight: 8,
     borderWidth: 0,
     backgroundColor: 'transparent',
     color: colors.label,
@@ -109,6 +115,15 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontWeight: 500,
+  },
+  ownerMeta: {
+    maxWidth: 72,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: 11,
+    color: colors.tertiaryLabel,
+    flexShrink: 1,
   },
   publicGlyph: {
     color: colors.tertiaryLabel,
@@ -178,26 +193,33 @@ export interface SidebarSpecialistBotItem {
   readonly description?: string;
   readonly avatarUrl?: string | null;
   readonly isPublic?: boolean;
+  readonly canManage?: boolean;
+  readonly ownerLabel?: string;
   readonly badgeCount?: number;
 }
 
 export interface SidebarSpecialistBotsSectionProps {
   readonly items: readonly SidebarSpecialistBotItem[];
+  readonly sharedItems?: readonly SidebarSpecialistBotItem[];
   readonly selectedSessionId?: string | null;
-  readonly onSelectBot: (sessionId: string) => void;
+  readonly onSelectBot: (botId: string) => void;
   readonly onCreateBot: () => void;
-  readonly onEditBot: (sessionId: string) => void;
+  readonly onEditBot: (botId: string) => void;
 }
 
 export function SidebarSpecialistBotsSection({
   items,
+  sharedItems = [],
   selectedSessionId,
   onSelectBot,
   onCreateBot,
   onEditBot,
 }: SidebarSpecialistBotsSectionProps) {
   const { t } = useTranslation();
-  const [collapsed, setCollapsed] = useState<boolean>(readInitialCollapsed);
+  const [collapsed, setCollapsed] = useState<boolean>(() => readInitialCollapsed(STORAGE_KEY));
+  const [sharedCollapsed, setSharedCollapsed] = useState<boolean>(() =>
+    readInitialCollapsed(SHARED_STORAGE_KEY)
+  );
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -209,107 +231,196 @@ export function SidebarSpecialistBotsSection({
     });
   };
 
+  const toggleSharedCollapsed = () => {
+    setSharedCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SHARED_STORAGE_KEY, next ? '1' : '0');
+      } catch {}
+      return next;
+    });
+  };
+
   const totalUnread = items.reduce(
+    (sum, item) => sum + (item.badgeCount && item.badgeCount > 0 ? item.badgeCount : 0),
+    0
+  );
+  const sharedTotalUnread = sharedItems.reduce(
     (sum, item) => sum + (item.badgeCount && item.badgeCount > 0 ? item.badgeCount : 0),
     0
   );
 
   return (
-    <div {...stylex.props(styles.section)} data-sidebar-specialist-bots="">
-      <div {...stylex.props(styles.headerRow)}>
-        <button
-          type="button"
-          onClick={toggleCollapsed}
-          aria-expanded={!collapsed}
-          data-sidebar-specialist-bots-toggle=""
-          {...stylex.props(styles.collapseBtn)}
-        >
-          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-          <span>{t('bot.specialist.sidebarGroupTitle', 'Bots')}</span>
-          {items.length > 0 ? (
-            <span {...stylex.props(styles.countLabel)}>{items.length}</span>
-          ) : null}
-        </button>
-
-        <div {...stylex.props(styles.headerActions)}>
-          {collapsed && totalUnread > 0 ? (
-            <span data-sidebar-specialist-bots-collapsed-badge="" {...stylex.props(styles.badge)}>
-              {totalUnread > 99 ? '99+' : totalUnread}
-            </span>
-          ) : null}
+    <div {...stylex.props(styles.root)}>
+      <div {...stylex.props(styles.section)} data-sidebar-specialist-bots="">
+        <div {...stylex.props(styles.headerRow)}>
           <button
             type="button"
-            onClick={onCreateBot}
-            title={t('bot.specialist.createTitle', 'New Specialist Bot')}
-            aria-label={t('bot.specialist.createTitle', 'New Specialist Bot')}
-            data-sidebar-create-specialist-bot=""
-            {...stylex.props(styles.addIconBtn)}
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            data-sidebar-specialist-bots-toggle=""
+            {...stylex.props(styles.collapseBtn)}
           >
-            <Plus size={13} />
+            {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+            <span>
+              {sharedItems.length > 0
+                ? t('bot.specialist.myBotsTitle', 'My Bots')
+                : t('bot.specialist.sidebarGroupTitle', 'Bots')}
+            </span>
+            {items.length > 0 ? (
+              <span {...stylex.props(styles.countLabel)}>{items.length}</span>
+            ) : null}
           </button>
+
+          <div {...stylex.props(styles.headerActions)}>
+            {collapsed && totalUnread > 0 ? (
+              <span data-sidebar-specialist-bots-collapsed-badge="" {...stylex.props(styles.badge)}>
+                {totalUnread > 99 ? '99+' : totalUnread}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={onCreateBot}
+              title={t('bot.specialist.createTitle', 'New Specialist Bot')}
+              aria-label={t('bot.specialist.createTitle', 'New Specialist Bot')}
+              data-sidebar-create-specialist-bot=""
+              {...stylex.props(styles.addIconBtn)}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
         </div>
+
+        {!collapsed ? (
+          items.length === 0 ? (
+            <button
+              type="button"
+              onClick={onCreateBot}
+              data-sidebar-specialist-bots-empty=""
+              {...stylex.props(styles.emptyBtn)}
+            >
+              <Plus size={13} />
+              <span>{t('bot.specialist.emptyCreateCta', 'New Specialist Bot')}</span>
+            </button>
+          ) : (
+            <div {...stylex.props(styles.list)}>
+              {items.map((item) => {
+                const active = selectedSessionId === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    data-sidebar-specialist-bot-row={item.id}
+                    {...stylex.props(styles.rowWrap, active && styles.rowWrapActive)}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectBot(item.id)}
+                      title={item.description || item.name}
+                      {...stylex.props(styles.rowMainBtn)}
+                    >
+                      <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} />
+                      <span {...stylex.props(styles.rowName)}>{item.name}</span>
+                      {item.isPublic ? (
+                        <Globe
+                          size={11}
+                          {...stylex.props(styles.publicGlyph)}
+                          aria-label={t('bot.specialist.publicBadge', 'Published')}
+                        />
+                      ) : null}
+                      {item.badgeCount && item.badgeCount > 0 ? (
+                        <span
+                          data-sidebar-specialist-bot-badge={item.id}
+                          {...stylex.props(styles.badge)}
+                        >
+                          {item.badgeCount > 99 ? '99+' : item.badgeCount}
+                        </span>
+                      ) : null}
+                    </button>
+                    {item.canManage !== false ? (
+                      <button
+                        type="button"
+                        onClick={() => onEditBot(item.id)}
+                        title={t('bot.specialist.editTitle', 'Specialist Bot Settings')}
+                        aria-label={t('bot.specialist.editTitle', 'Specialist Bot Settings')}
+                        data-sidebar-edit-specialist-bot={item.id}
+                        {...stylex.props(styles.editBtn)}
+                      >
+                        <Settings2 size={12} />
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : null}
       </div>
 
-      {!collapsed ? (
-        items.length === 0 ? (
-          <button
-            type="button"
-            onClick={onCreateBot}
-            data-sidebar-specialist-bots-empty=""
-            {...stylex.props(styles.emptyBtn)}
-          >
-            <Plus size={13} />
-            <span>{t('bot.specialist.emptyCreateCta', 'New Specialist Bot')}</span>
-          </button>
-        ) : (
-          <div {...stylex.props(styles.list)}>
-            {items.map((item) => {
-              const active = selectedSessionId === item.id;
-              return (
-                <div
-                  key={item.id}
-                  data-sidebar-specialist-bot-row={item.id}
-                  {...stylex.props(styles.rowWrap, active && styles.rowWrapActive)}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectBot(item.id)}
-                    title={item.description || item.name}
-                    {...stylex.props(styles.rowMainBtn)}
-                  >
-                    <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} />
-                    <span {...stylex.props(styles.rowName)}>{item.name}</span>
-                    {item.isPublic ? (
-                      <Globe
-                        size={11}
-                        {...stylex.props(styles.publicGlyph)}
-                        aria-label={t('bot.specialist.publicBadge', 'Published')}
-                      />
-                    ) : null}
-                    {item.badgeCount && item.badgeCount > 0 ? (
-                      <span
-                        data-sidebar-specialist-bot-badge={item.id}
-                        {...stylex.props(styles.badge)}
-                      >
-                        {item.badgeCount > 99 ? '99+' : item.badgeCount}
-                      </span>
-                    ) : null}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEditBot(item.id)}
-                    title={t('bot.specialist.editTitle', 'Specialist Bot Settings')}
-                    aria-label={t('bot.specialist.editTitle', 'Specialist Bot Settings')}
-                    data-sidebar-edit-specialist-bot={item.id}
-                    {...stylex.props(styles.editBtn)}
-                  >
-                    <Settings2 size={12} />
-                  </button>
-                </div>
-              );
-            })}
+      {sharedItems.length > 0 ? (
+        <div {...stylex.props(styles.section)} data-sidebar-shared-bots="">
+          <div {...stylex.props(styles.headerRow)}>
+            <button
+              type="button"
+              onClick={toggleSharedCollapsed}
+              aria-expanded={!sharedCollapsed}
+              data-sidebar-shared-bots-toggle=""
+              {...stylex.props(styles.collapseBtn)}
+            >
+              {sharedCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+              <span>{t('bot.specialist.teamBotsTitle', 'Team Bots')}</span>
+              <span {...stylex.props(styles.countLabel)}>{sharedItems.length}</span>
+            </button>
+
+            {sharedCollapsed && sharedTotalUnread > 0 ? (
+              <div {...stylex.props(styles.headerActions)}>
+                <span data-sidebar-shared-bots-collapsed-badge="" {...stylex.props(styles.badge)}>
+                  {sharedTotalUnread > 99 ? '99+' : sharedTotalUnread}
+                </span>
+              </div>
+            ) : null}
           </div>
-        )
+
+          {!sharedCollapsed ? (
+            <div {...stylex.props(styles.list)}>
+              {sharedItems.map((item) => {
+                const active = selectedSessionId === item.id;
+                const tooltip = item.ownerLabel
+                  ? item.description
+                    ? `${item.name} (${item.ownerLabel}) — ${item.description}`
+                    : `${item.name} (${item.ownerLabel})`
+                  : item.description || item.name;
+                return (
+                  <div
+                    key={item.id}
+                    data-sidebar-shared-bot-row={item.id}
+                    {...stylex.props(styles.rowWrap, active && styles.rowWrapActive)}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectBot(item.id)}
+                      title={tooltip}
+                      {...stylex.props(styles.rowMainBtn)}
+                    >
+                      <BotSidebarAvatar avatarUrl={item.avatarUrl} active={active} />
+                      <span {...stylex.props(styles.rowName)}>{item.name}</span>
+                      {item.ownerLabel ? (
+                        <span {...stylex.props(styles.ownerMeta)}>{item.ownerLabel}</span>
+                      ) : null}
+                      {item.badgeCount && item.badgeCount > 0 ? (
+                        <span
+                          data-sidebar-shared-bot-badge={item.id}
+                          {...stylex.props(styles.badge)}
+                        >
+                          {item.badgeCount > 99 ? '99+' : item.badgeCount}
+                        </span>
+                      ) : null}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

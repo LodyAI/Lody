@@ -22,6 +22,7 @@ import {
   BotActionIntentSchema,
   BotActionToneSchema,
   BotCardKindSchema,
+  canReadWorkspaceBot,
   createSessionBotMarker,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
@@ -37,6 +38,7 @@ import {
 } from '@lody/shared';
 import {
   readBotWorkItemsFromRepo,
+  readWorkspaceBotForSession,
   readWorkspaceBotsFromRepo,
   resolveSessionBotIdFromRepo,
   upsertBotWorkItemInRepo,
@@ -6903,8 +6905,14 @@ export function buildSessionToolServer(
     }
   );
 
-  const botToolsMode: 'full' | 'trigger' | null =
-    options?.botTools === 'trigger' ? 'trigger' : options?.botTools === true ? 'full' : null;
+  const botToolsMode: 'full' | 'member' | 'trigger' | null =
+    options?.botTools === 'trigger'
+      ? 'trigger'
+      : options?.botTools === 'member'
+        ? 'member'
+        : options?.botTools === true
+          ? 'full'
+          : null;
   if (botToolsMode !== null) {
     const applyBotTurnOutput = async (
       output:
@@ -7170,7 +7178,7 @@ export function buildSessionToolServer(
       }
     );
 
-    if (botToolsMode === 'full') {
+    if (botToolsMode === 'full' || botToolsMode === 'member') {
       registerSessionTool(
         BOT_SET_STATUS_TOOL_NAME,
         {
@@ -7284,7 +7292,20 @@ export function buildSessionToolServer(
             `wi-${randomUUID().slice(0, 12)}`;
 
           const workspaceId = getMcpWorkspaceId(ctx) as WorkspaceId;
-          const botId = await resolveSessionBotIdFromRepo(daemon.manager.repo, workspaceId, meta);
+          const owningBot = await readWorkspaceBotForSession(
+            daemon.manager.repo,
+            workspaceId,
+            meta
+          );
+          // Teammates chatting with a shared Specialist Bot keep their WorkItems
+          // strictly in their own session doc rather than writing into the owner's Flock.
+          const isSharedMemberSession = Boolean(
+            owningBot && meta?.userId && owningBot.ownerUserId !== meta.userId
+          );
+          const botId = isSharedMemberSession
+            ? null
+            : (owningBot?.id ??
+              (await resolveSessionBotIdFromRepo(daemon.manager.repo, workspaceId, meta)));
           const sessionDoc = botId
             ? null
             : await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
@@ -7448,6 +7469,16 @@ export function buildSessionToolServer(
             ) {
               throw new Error(
                 `${BOT_TRIGGER_TOOL_NAME} is only available in interactive Bot conversations`
+              );
+            }
+            const owningBot = await readWorkspaceBotForSession(
+              daemon.manager.repo,
+              daemon.workspaceId,
+              meta
+            );
+            if (owningBot && meta.userId && owningBot.ownerUserId !== meta.userId) {
+              throw new Error(
+                `${BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
               );
             }
             const triggerService = daemon.botTriggers;
@@ -7692,6 +7723,12 @@ export function buildSessionToolServer(
             .enum(['all', 'primary', 'specialist'])
             .optional()
             .describe('Filter by Bot kind: all (default), primary, or specialist.'),
+          scope: z
+            .enum(['mine', 'shared', 'all'])
+            .optional()
+            .describe(
+              'Ownership filter: mine (default, only the requester’s Bots), shared (teammates’ workspace-visible specialist Bots), or all (mine + shared).'
+            ),
           includeArchived: z
             .boolean()
             .optional()
@@ -7714,12 +7751,27 @@ export function buildSessionToolServer(
             );
             const queryLower = args.query?.toLowerCase();
             const kindFilter = args.kind ?? 'all';
+            const scope = args.scope ?? 'mine';
             const includeArchived = args.includeArchived ?? false;
             const limit = args.limit ?? 50;
 
             const matching = allBots
               .filter((bot) => {
-                if (bot.ownerUserId !== source.userId) return false;
+                const isOwn = bot.ownerUserId === source.userId;
+                if (scope === 'mine' && !isOwn) return false;
+                if (scope === 'shared') {
+                  if (
+                    isOwn ||
+                    bot.kind !== 'specialist' ||
+                    !canReadWorkspaceBot(bot, source.userId)
+                  ) {
+                    return false;
+                  }
+                } else if (scope === 'all' && !isOwn) {
+                  if (bot.kind !== 'specialist' || !canReadWorkspaceBot(bot, source.userId)) {
+                    return false;
+                  }
+                }
                 if (!includeArchived && bot.isArchived) return false;
                 if (kindFilter !== 'all' && bot.kind !== kindFilter) return false;
                 if (queryLower) {
@@ -7727,7 +7779,7 @@ export function buildSessionToolServer(
                     bot.name,
                     bot.description ?? '',
                     bot.id,
-                    bot.activeSessionId ?? '',
+                    isOwn ? (bot.activeSessionId ?? '') : '',
                   ]
                     .join('\n')
                     .toLowerCase();
@@ -7736,22 +7788,32 @@ export function buildSessionToolServer(
                 return true;
               })
               .sort((a, b) => {
+                const aOwn = a.ownerUserId === source.userId ? 0 : 1;
+                const bOwn = b.ownerUserId === source.userId ? 0 : 1;
+                if (aOwn !== bOwn) return aOwn - bOwn;
                 if (a.kind !== b.kind) return a.kind === 'primary' ? -1 : 1;
                 return a.createdAt - b.createdAt;
               });
 
-            const items = matching.slice(0, limit).map((bot) => ({
-              botId: bot.id,
-              botKind: bot.kind,
-              ...(bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
-              name: bot.name,
-              ...(bot.description ? { description: bot.description } : {}),
-              visibility: bot.visibility,
-              ...(bot.machineId ? { machineId: bot.machineId } : {}),
-              isCurrent: Boolean(bot.activeSessionId && bot.activeSessionId === ctx.sessionId),
-              isArchived: Boolean(bot.isArchived),
-              createdAt: new Date(bot.createdAt).toISOString(),
-            }));
+            const items = matching.slice(0, limit).map((bot) => {
+              const isOwner = bot.ownerUserId === source.userId;
+              return {
+                botId: bot.id,
+                botKind: bot.kind,
+                ownerUserId: bot.ownerUserId,
+                isOwner,
+                ...(isOwner && bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
+                name: bot.name,
+                ...(bot.description ? { description: bot.description } : {}),
+                visibility: bot.visibility,
+                ...(bot.machineId ? { machineId: bot.machineId } : {}),
+                isCurrent: Boolean(
+                  isOwner && bot.activeSessionId && bot.activeSessionId === ctx.sessionId
+                ),
+                isArchived: Boolean(bot.isArchived),
+                createdAt: new Date(bot.createdAt).toISOString(),
+              };
+            });
 
             return {
               content: [

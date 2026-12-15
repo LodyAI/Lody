@@ -2,6 +2,7 @@ import {
   findPrimaryWorkspaceBot,
   findWorkspaceBotBySessionId,
   listAccessibleWorkspaceBots,
+  listSharedSpecialistWorkspaceBots,
   listSpecialistWorkspaceBots,
   readSessionBotId,
   toBotProfile,
@@ -32,6 +33,8 @@ export type WorkspaceBotsCatalogSnapshot = {
   allBots: WorkspaceBot[];
   primaryBot: WorkspaceBot | null;
   specialistBots: WorkspaceBot[];
+  /** Active workspace-shared specialist Bots created by other team members. */
+  sharedBots: WorkspaceBot[];
   loaded: boolean;
   synced: boolean;
 };
@@ -46,6 +49,7 @@ export function useWorkspaceBotsCatalog(): WorkspaceBotsCatalogSnapshot {
       allBots,
       primaryBot: findPrimaryWorkspaceBot(allBots, currentUserId),
       specialistBots: listSpecialistWorkspaceBots(allBots, currentUserId),
+      sharedBots: listSharedSpecialistWorkspaceBots(allBots, currentUserId),
       loaded,
       synced,
     }),

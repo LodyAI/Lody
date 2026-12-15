@@ -1,7 +1,13 @@
-import type { SessionMeta, SessionStatus, WorkspaceBot } from '@lody/shared';
+import {
+  findBotMemberChatSession,
+  type SessionMeta,
+  type SessionStatus,
+  type WorkspaceBot,
+} from '@lody/shared';
 import { useEffect, useMemo, useState } from 'react';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { SessionSendState } from '@/lib/session-send-status';
 import {
   advanceBotUnreadTracker,
@@ -20,11 +26,15 @@ export interface WorkspaceBotsState {
   primaryBotBadgeCount: number;
   specialistBots: WorkspaceBot[];
   specialistBotItems: SidebarSpecialistBotItem[];
+  sharedBots: WorkspaceBot[];
+  sharedBotItems: SidebarSpecialistBotItem[];
 }
 
 /**
  * Combines first-class `WorkspaceBot` entities from Workspace Flock with their
- * active underlying `SessionMeta` rows to compute unread + Needs-You sidebar badges.
+ * active underlying `SessionMeta` rows (own `activeSessionId` for owned Bots,
+ * per-member chat session for teammates' shared Bots) to compute sidebar lists
+ * and unread + Needs-You badges.
  */
 export function useWorkspaceBots({
   enabled,
@@ -42,13 +52,30 @@ export function useWorkspaceBots({
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): WorkspaceBotsState {
   const { botWorkItemsByBotId } = useWorkspaceCatalog();
-  const { primaryBot: catalogPrimaryBot, specialistBots: catalogSpecialistBots } =
-    useWorkspaceBotsCatalog();
+  const {
+    primaryBot: catalogPrimaryBot,
+    specialistBots: catalogSpecialistBots,
+    sharedBots: catalogSharedBots,
+  } = useWorkspaceBotsCatalog();
+  const { members } = useWorkspaceMembers();
+
+  const memberNameByUserId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of members) {
+      const label = member.displayName?.trim() || member.name.trim();
+      if (label) map.set(member.userId, label);
+    }
+    return map;
+  }, [members]);
 
   const primaryBot = enabled ? catalogPrimaryBot : null;
   const specialistBots = useMemo(
     () => (enabled ? catalogSpecialistBots : []),
     [catalogSpecialistBots, enabled]
+  );
+  const sharedBots = useMemo(
+    () => (enabled ? catalogSharedBots : []),
+    [catalogSharedBots, enabled]
   );
 
   const sessionsById = useMemo(() => {
@@ -71,6 +98,22 @@ export function useWorkspaceBots({
     [sessionsById, specialistBots]
   );
 
+  const sharedMemberSessionsByBotId = useMemo(() => {
+    const map = new Map<string, SessionMeta>();
+    for (const bot of sharedBots) {
+      const memberSession = findBotMemberChatSession(allActiveSessions, bot, currentUserId);
+      if (memberSession) {
+        map.set(bot.id, memberSession);
+      }
+    }
+    return map;
+  }, [allActiveSessions, currentUserId, sharedBots]);
+
+  const sharedActiveSessions = useMemo(
+    () => Array.from(sharedMemberSessionsByBotId.values()),
+    [sharedMemberSessionsByBotId]
+  );
+
   const [primaryTracker, setPrimaryTracker] =
     useState<BotUnreadTrackerState>(EMPTY_BOT_UNREAD_TRACKER);
   useEffect(() => {
@@ -81,6 +124,11 @@ export function useWorkspaceBots({
   useEffect(() => {
     setSpecialistTrackers((prev) => advanceBotUnreadTrackers(prev, specialistActiveSessions));
   }, [specialistActiveSessions]);
+
+  const [sharedTrackers, setSharedTrackers] = useState<BotUnreadTrackerMap>({});
+  useEffect(() => {
+    setSharedTrackers((prev) => advanceBotUnreadTrackers(prev, sharedActiveSessions));
+  }, [sharedActiveSessions]);
 
   const primaryNeedsYouBadge = useMemo(
     () =>
@@ -145,6 +193,7 @@ export function useWorkspaceBots({
           description: bot.description,
           avatarUrl: bot.avatarUrl ?? null,
           isPublic: bot.visibility === 'workspace',
+          canManage: true,
           badgeCount: badgeCount > 0 ? badgeCount : undefined,
         };
       }),
@@ -161,11 +210,60 @@ export function useWorkspaceBots({
     ]
   );
 
+  const sharedBotItems = useMemo<SidebarSpecialistBotItem[]>(
+    () =>
+      sharedBots.map((bot) => {
+        const memberSession = sharedMemberSessionsByBotId.get(bot.id) ?? null;
+        const needsYou = memberSession
+          ? countBotNeedsYouTasks({
+              sessions: allActiveSessions,
+              childSessionsByParent,
+              botSessionId: memberSession.id,
+              botId: null,
+              workItems: undefined,
+              currentUserId,
+              liveSessionStatuses,
+              sendStates,
+            })
+          : 0;
+        const badgeCount = memberSession
+          ? resolveBotSidebarBadgeCount({
+              session: memberSession,
+              tracker: sharedTrackers[memberSession.id] ?? EMPTY_BOT_UNREAD_TRACKER,
+              needsYouCount: needsYou,
+            })
+          : 0;
+        return {
+          id: bot.id,
+          name: bot.name,
+          description: bot.description,
+          avatarUrl: bot.avatarUrl ?? null,
+          isPublic: true,
+          canManage: false,
+          ownerLabel: memberNameByUserId.get(bot.ownerUserId),
+          badgeCount: badgeCount > 0 ? badgeCount : undefined,
+        };
+      }),
+    [
+      allActiveSessions,
+      childSessionsByParent,
+      currentUserId,
+      liveSessionStatuses,
+      memberNameByUserId,
+      sendStates,
+      sharedBots,
+      sharedMemberSessionsByBotId,
+      sharedTrackers,
+    ]
+  );
+
   return {
     primaryBot,
     primaryBotSession,
     primaryBotBadgeCount,
     specialistBots,
     specialistBotItems,
+    sharedBots,
+    sharedBotItems,
   };
 }

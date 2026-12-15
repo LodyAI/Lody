@@ -23,19 +23,22 @@ export const MCP_HTTP_BOT_HEADER = 'x-lody-mcp-bot';
 /**
  * Controls which Bot-specific MCP tools are exposed to a session:
  * - `false` / `undefined`: ordinary session (no `lody_bot_*` tools)
- * - `true`: interactive Bot chat (all `lody_bot_*` tools)
+ * - `true`: interactive owner Bot chat (all `lody_bot_*` tools)
+ * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger`)
  * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
  */
-export type BotToolsExposure = boolean | 'trigger';
+export type BotToolsExposure = boolean | 'trigger' | 'member';
 
 export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string | undefined {
   if (botTools === 'trigger') return 'trigger';
+  if (botTools === 'member') return 'member';
   if (botTools === true) return '1';
   return undefined;
 }
 
 export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotToolsExposure {
   if (raw === 'trigger') return 'trigger';
+  if (raw === 'member') return 'member';
   if (raw === '1') return true;
   return false;
 }

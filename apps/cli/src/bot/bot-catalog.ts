@@ -1,9 +1,11 @@
 import {
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
+  canAccessBotSessionForUser,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
   findWorkspaceBotBySessionId,
   getWorkspaceFlockDocId,
+  isBotSession,
   listWorkspaceBots,
   normalizeBotWorkItemsMap,
   readSessionBotContextKind,
@@ -126,22 +128,58 @@ export async function readBotWorkItemsFromRepo(
 /**
  * Reads the effective WorkItem map for a Bot session.
  *
- * When `meta` is associated with a `botId`, authoritative Bot-level WorkItems
- * from Workspace Flock (`['botWorkItem', botId, workItemId]`) overlay any
- * session-local legacy entries so WorkItems survive Bot conversation resets.
+ * For the Bot's owner, authoritative Bot-level WorkItems from Workspace Flock
+ * (`['botWorkItem', botId, workItemId]`) overlay session-local entries so
+ * WorkItems survive Bot conversation resets. For a teammate chatting in their
+ * own per-member session of a shared Specialist Bot, returns ONLY their own
+ * session-local WorkItems so the owner's private WorkItems never leak.
  */
 export async function readMergedBotWorkItems(args: {
   repo: WorkspaceFlockRepoLike | null | undefined;
   workspaceId: WorkspaceId | null | undefined;
-  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined;
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined;
   sessionWorkItems?: unknown;
 }): Promise<Record<string, BotWorkItemDoc>> {
   const legacyMap = normalizeBotWorkItemsMap(args.sessionWorkItems);
-  const botId = await resolveSessionBotIdFromRepo(args.repo, args.workspaceId, args.meta);
+  const bot = await readWorkspaceBotForSession(args.repo, args.workspaceId, args.meta);
+  if (bot && args.meta?.userId && bot.ownerUserId !== args.meta.userId) {
+    return legacyMap;
+  }
+  const botId = bot?.id ?? readSessionBotId(args.meta);
   if (!botId) return legacyMap;
   const flockMap = await readBotWorkItemsFromRepo(args.repo, args.workspaceId, botId);
   if (Object.keys(flockMap).length === 0) return legacyMap;
   return { ...legacyMap, ...flockMap };
+}
+
+/**
+ * Authoritative CLI-side visibility and ownership gate evaluated on every Bot turn
+ * (`session/create` and `session/chat`, warm or cold). Throws `[BOT_ACCESS_REVOKED]`
+ * immediately when a shared Specialist Bot has been switched back to private or
+ * archived, or when a non-owner attempts to post into the owner's private Bot session.
+ */
+export async function assertBotSessionExecutionAccess(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
+  requesterUserId: string | null | undefined
+): Promise<void> {
+  if (!meta || !isBotSession(meta)) return;
+  const bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+  const verdict = canAccessBotSessionForUser(bot, meta, requesterUserId);
+  if (verdict.allowed) return;
+  switch (verdict.reason) {
+    case 'bot_archived':
+      throw new Error('[BOT_ACCESS_REVOKED] This Bot has been archived by its owner.');
+    case 'bot_private':
+      throw new Error(
+        '[BOT_ACCESS_REVOKED] This Bot is now private and no longer shared with the workspace.'
+      );
+    case 'bot_owner_only':
+      throw new Error(
+        '[BOT_ACCESS_REVOKED] Only the Bot owner can run turns in this Bot conversation.'
+      );
+  }
 }
 
 /** Atomically upserts one Bot-owned WorkItem in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
@@ -260,7 +298,7 @@ export async function deleteBotTriggerInRepo(
 export async function resolveBotSessionBootstrap(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined
 ): Promise<BotSessionBootstrap> {
   const botKind = readSessionBotKind(meta);
   if (botKind === 'none') {
@@ -273,9 +311,11 @@ export async function resolveBotSessionBootstrap(
   const bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
   const profile = bot ? toBotProfile(bot) : null;
   const contextKind = readSessionBotContextKind(meta);
+  const isSharedMemberChat =
+    contextKind === 'chat' && Boolean(bot && meta?.userId && bot.ownerUserId !== meta.userId);
   return {
     systemPrompt: resolveBotSystemPrompt('v1', profile, { contextKind }),
-    exposeBotTools: contextKind === 'trigger' ? 'trigger' : true,
+    exposeBotTools: contextKind === 'trigger' ? 'trigger' : isSharedMemberChat ? 'member' : true,
     defaultMcpServerIds: profile?.mcpServerIds ? [...profile.mcpServerIds] : [],
     bot,
     profile,

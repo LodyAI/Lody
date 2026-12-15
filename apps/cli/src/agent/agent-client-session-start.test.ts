@@ -65,8 +65,17 @@ import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
 import { makeMcpAuthenticationIO } from '@/mcp/authentication/io';
 import { applyAcpSessionRunConfig } from '@/session/acp-session-config-applier';
 import { BOT_SYSTEM_PROMPT, resolveBotSystemPrompt } from '@/bot/bot-system-prompt';
-import { resolveBotSessionBootstrap } from '@/bot/bot-catalog';
-import { WORKSPACE_BOT_VERSION, writeWorkspaceBotToFlock, type BotId } from '@lody/shared';
+import {
+  assertBotSessionExecutionAccess,
+  readMergedBotWorkItems,
+  resolveBotSessionBootstrap,
+} from '@/bot/bot-catalog';
+import {
+  WORKSPACE_BOT_VERSION,
+  writeWorkspaceBotToFlock,
+  writeWorkspaceBotWorkItemToFlock,
+  type BotId,
+} from '@lody/shared';
 
 function deferred<T>() {
   let resolvePromise!: (value: T) => void;
@@ -1088,6 +1097,87 @@ describe('AgentClient session startup', () => {
     expect(triggerBootstrap.systemPrompt).not.toContain('lody_bot_react');
     expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(5_000);
     expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(bootstrap.systemPrompt!.length / 3);
+
+    // Shared Specialist Bot: member chat gets 'member' tools, isolated WorkItems, and live revocation enforcement.
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, 'bot:spec:user-1:rel' as BotId, {
+      id: 'owner-private-wi',
+      title: 'Owner private release checklist',
+      stage: 'working',
+      createdAt: 10,
+      updatedAt: 10,
+    });
+    const memberSessionMeta = {
+      id: 'session-member-2-chat' as SessionId,
+      userId: 'user-2',
+      bot: {
+        version: 1 as const,
+        botId: 'bot:spec:user-1:rel' as BotId,
+        contextKey: 'member:user-2',
+      },
+    };
+    await expect(
+      assertBotSessionExecutionAccess(repo, wsId, memberSessionMeta, 'user-2')
+    ).rejects.toThrow(/BOT_ACCESS_REVOKED/);
+
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:spec:user-1:rel' as BotId,
+      ownerUserId: 'user-1',
+      kind: 'specialist',
+      visibility: 'workspace',
+      name: 'Release Bot',
+      description: 'Own release branches and publish checklists.',
+      instructions: 'Confirm tag versions before dispatching.',
+      machineId: 'machine-1' as MachineId,
+      mcpServerIds: ['mcp-release' as McpServerId],
+      skillNames: ['release-checklist'],
+      activeSessionId: 'session-coordinator' as SessionId,
+      createdAt: 1,
+      updatedAt: 2,
+      revision: 2,
+    });
+    await expect(
+      assertBotSessionExecutionAccess(repo, wsId, memberSessionMeta, 'user-2')
+    ).resolves.toBeUndefined();
+    const memberBootstrap = await resolveBotSessionBootstrap(repo, wsId, memberSessionMeta);
+    expect(memberBootstrap.exposeBotTools).toBe('member');
+    const memberWorkItems = await readMergedBotWorkItems({
+      repo,
+      workspaceId: wsId,
+      meta: memberSessionMeta,
+      sessionWorkItems: {
+        'member-own-wi': {
+          id: 'member-own-wi',
+          title: 'Bob own task',
+          createdAt: 20,
+          updatedAt: 20,
+        },
+      },
+    });
+    expect(Object.keys(memberWorkItems)).toEqual(['member-own-wi']);
+    const ownerWorkItems = await readMergedBotWorkItems({
+      repo,
+      workspaceId: wsId,
+      meta: {
+        id: 'session-coordinator' as SessionId,
+        userId: 'user-1',
+        bot: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+      },
+    });
+    expect(Object.keys(ownerWorkItems)).toContain('owner-private-wi');
+
+    await expect(
+      assertBotSessionExecutionAccess(
+        repo,
+        wsId,
+        {
+          id: 'session-coordinator' as SessionId,
+          userId: 'user-1',
+          bot: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+        },
+        'user-2'
+      )
+    ).rejects.toThrow(/BOT_ACCESS_REVOKED/);
 
     const ordinaryBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-plain' as SessionId,

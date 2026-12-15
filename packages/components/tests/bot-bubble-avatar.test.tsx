@@ -1720,4 +1720,89 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
     expect(container!.querySelector('[data-global-needs-you-toast]')).toBeNull();
     vi.useRealTimers();
   });
+
+  it('renders separate My Bots and Team Bots sections in the sidebar with owner labels and no settings gear on shared Bots', async () => {
+    localStorage.removeItem('lody-sidebar-specialist-bots-collapsed');
+    localStorage.removeItem('lody-sidebar-shared-bots-collapsed');
+    await initI18n('zh_CN');
+    const selected: string[] = [];
+    const edited: string[] = [];
+
+    await act(async () => {
+      root!.render(
+        React.createElement(SidebarSpecialistBotsSection, {
+          items: [
+            {
+              id: 'bot-own-1',
+              name: '我的发版助手',
+              isPublic: true,
+              canManage: true,
+              badgeCount: 2,
+            },
+          ],
+          sharedItems: [
+            {
+              id: 'bot-team-1',
+              name: '设计审查助手',
+              ownerLabel: 'Alice',
+              isPublic: true,
+              canManage: false,
+              badgeCount: 3,
+            },
+          ],
+          selectedSessionId: 'bot-team-1',
+          onSelectBot: (id) => selected.push(id),
+          onCreateBot: () => {},
+          onEditBot: (id) => edited.push(id),
+        })
+      );
+    });
+
+    // Both sections render with distinct labels ("我的 Bot" & "团队共享 Bot").
+    const mySection = container!.querySelector('[data-sidebar-specialist-bots]');
+    const teamSection = container!.querySelector('[data-sidebar-shared-bots]');
+    expect(mySection?.textContent).toContain('我的 Bot');
+    expect(teamSection?.textContent).toContain('团队共享 Bot');
+    expect(teamSection?.textContent).toContain('设计审查助手');
+    expect(teamSection?.textContent).toContain('Alice');
+
+    // Own Bot keeps its settings button; shared Bot has NO settings button.
+    expect(
+      container!.querySelector('[data-sidebar-edit-specialist-bot="bot-own-1"]')
+    ).not.toBeNull();
+    expect(container!.querySelector('[data-sidebar-edit-specialist-bot="bot-team-1"]')).toBeNull();
+    expect(
+      container!.querySelector('[data-sidebar-shared-bot-badge="bot-team-1"]')?.textContent
+    ).toBe('3');
+
+    // Clicking the shared Bot selects it; collapsing Team Bots shows the aggregated unread badge.
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-sidebar-shared-bot-row="bot-team-1"] button')!
+        .click();
+    });
+    expect(selected).toEqual(['bot-team-1']);
+
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-sidebar-shared-bots-toggle]')!.click();
+    });
+    expect(
+      container!.querySelector('[data-sidebar-shared-bots-collapsed-badge]')?.textContent
+    ).toBe('3');
+    expect(localStorage.getItem('lody-sidebar-shared-bots-collapsed')).toBe('1');
+  });
+
+  it('renders read-only owner pill on BotSessionTopBar for shared Bots', async () => {
+    await act(async () => {
+      root!.render(
+        React.createElement(BotSessionTopBar, {
+          botName: '设计审查助手',
+          ownerLabel: '来自 Alice',
+          machineName: 'Alice Mac',
+        })
+      );
+    });
+    expect(container!.querySelector('[data-bot-topbar-owner]')?.textContent).toBe('来自 Alice');
+    expect(container!.querySelector('[data-bot-topbar-settings]')).toBeNull();
+  });
 });

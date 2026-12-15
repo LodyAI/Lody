@@ -52,15 +52,19 @@ import {
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
   WORKSPACE_BOT_VERSION,
+  canAccessBotSessionForUser,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
   derivePrimaryBotId,
+  findBotMemberChatSession,
   findPrimaryWorkspaceBot,
   findWorkspaceBotBySessionId,
+  listSharedSpecialistWorkspaceBots,
   listSpecialistWorkspaceBots,
   toBotProfile,
   type WorkspaceBot,
 } from '../src/workspace-bot';
+import type { SessionMeta } from '../src/schema';
 import {
   buildGitHubNoreplyEmail,
   resolveConfiguredLodyGitIdentity,
@@ -619,5 +623,158 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ]);
     expect(getWorkspaceBotWorkItems(afterRemoteEvents, botB)).toEqual({});
     expect(getWorkspaceBotTriggers(afterRemoteEvents, botA)).toEqual({});
+  });
+
+  it('lists team-shared specialist Bots, resolves per-member chat sessions, and enforces live visibility revocation', () => {
+    const alicePrimary: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: derivePrimaryBotId('ws-team', 'alice'),
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Alice Primary',
+      activeSessionId: 'sess-alice-primary' as SessionId,
+      machineId: 'machine-alice' as MachineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const aliceSharedRelease: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:specialist:alice:rel' as BotId,
+      kind: 'specialist',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Release Assistant',
+      activeSessionId: 'sess-alice-rel' as SessionId,
+      machineId: 'machine-alice' as MachineId,
+      createdAt: 200,
+      updatedAt: 200,
+      revision: 1,
+    };
+    const alicePrivate: WorkspaceBot = {
+      ...aliceSharedRelease,
+      id: 'bot:specialist:alice:priv' as BotId,
+      visibility: 'private',
+      name: 'Private Notes',
+      activeSessionId: 'sess-alice-priv' as SessionId,
+    };
+    const aliceArchived: WorkspaceBot = {
+      ...aliceSharedRelease,
+      id: 'bot:specialist:alice:arch' as BotId,
+      isArchived: true,
+      name: 'Old Bot',
+      activeSessionId: 'sess-alice-arch' as SessionId,
+    };
+    const bobOwn: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:specialist:bob:qa' as BotId,
+      kind: 'specialist',
+      ownerUserId: 'bob',
+      visibility: 'workspace',
+      name: 'Bob QA',
+      activeSessionId: 'sess-bob-qa' as SessionId,
+      machineId: 'machine-bob' as MachineId,
+      createdAt: 300,
+      updatedAt: 300,
+      revision: 1,
+    };
+
+    const catalog = [alicePrimary, aliceSharedRelease, alicePrivate, aliceArchived, bobOwn];
+    expect(listSharedSpecialistWorkspaceBots(catalog, 'bob').map((b) => b.id)).toEqual([
+      aliceSharedRelease.id,
+    ]);
+    expect(listSharedSpecialistWorkspaceBots(catalog, 'alice').map((b) => b.id)).toEqual([
+      bobOwn.id,
+    ]);
+
+    const sessions: SessionMeta[] = [
+      {
+        id: 'sess-alice-rel' as SessionId,
+        machineId: 'machine-alice' as MachineId,
+        userId: 'alice',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        isArchived: false,
+        bot: { version: 1, botId: aliceSharedRelease.id },
+      } as SessionMeta,
+      {
+        id: 'sess-trigger-rel' as SessionId,
+        machineId: 'machine-alice' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T01:00:00.000Z',
+        isArchived: false,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKind: 'trigger' },
+      } as SessionMeta,
+      {
+        id: 'sess-bob-member-old' as SessionId,
+        machineId: 'machine-alice' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T01:00:00.000Z',
+        lastMessageAt: 1000,
+        isArchived: false,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+      } as SessionMeta,
+      {
+        id: 'sess-bob-member-new' as SessionId,
+        machineId: 'machine-alice' as MachineId,
+        userId: 'bob',
+        createdAt: '2026-12-10T02:00:00.000Z',
+        lastMessageAt: 2000,
+        isArchived: false,
+        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+      } as SessionMeta,
+    ];
+
+    expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'alice')?.id).toBe(
+      'sess-alice-rel'
+    );
+    expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'bob')?.id).toBe(
+      'sess-bob-member-new'
+    );
+    expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'carol')).toBeNull();
+
+    // Access checks: owner always allowed; Bob allowed only in Bob's own member chat while public.
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'alice')).toEqual({
+      allowed: true,
+    });
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[3], 'bob')).toEqual({
+      allowed: true,
+    });
+    // Bob cannot post into Alice's own activeSessionId or trigger context, nor can Carol post into Bob's session.
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'bob')).toEqual({
+      allowed: false,
+      reason: 'bot_owner_only',
+    });
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[1], 'bob')).toEqual({
+      allowed: false,
+      reason: 'bot_owner_only',
+    });
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[3], 'carol')).toEqual({
+      allowed: false,
+      reason: 'bot_owner_only',
+    });
+    // Primary Bots remain owner-only even when discoverable in workspace.
+    expect(
+      canAccessBotSessionForUser(
+        alicePrimary,
+        {
+          id: 'sess-bob-on-primary' as SessionId,
+          userId: 'bob',
+          bot: { version: 1, botId: alicePrimary.id },
+        },
+        'bob'
+      )
+    ).toEqual({ allowed: false, reason: 'bot_owner_only' });
+    // Revocation: switching back to private or archiving immediately blocks Bob's next turn.
+    expect(
+      canAccessBotSessionForUser(
+        { ...aliceSharedRelease, visibility: 'private' },
+        sessions[3],
+        'bob'
+      )
+    ).toEqual({ allowed: false, reason: 'bot_private' });
+    expect(
+      canAccessBotSessionForUser({ ...aliceSharedRelease, isArchived: true }, sessions[3], 'bob')
+    ).toEqual({ allowed: false, reason: 'bot_archived' });
   });
 });

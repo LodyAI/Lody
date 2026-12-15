@@ -1,5 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  canManageWorkspaceBot,
+  canReadWorkspaceBot,
+  findBotMemberChatSession,
   isSessionOwnedByBotWorkItems,
   readSessionPendingDecision,
   type BotId,
@@ -258,14 +261,20 @@ export function collectGlobalNeedsYouItems(options: {
     sessionsById.set(session.id, session);
   }
 
-  const botsByActiveSessionId = new Map<string, { bot: WorkspaceBot; session: SessionMeta }>();
-  const botsById = new Map<string, { bot: WorkspaceBot; session: SessionMeta }>();
+  const botsByActiveSessionId = new Map<
+    string,
+    { bot: WorkspaceBot; session: SessionMeta; isOwner: boolean }
+  >();
+  const botsById = new Map<string, { bot: WorkspaceBot; session: SessionMeta; isOwner: boolean }>();
   if (currentUserId) {
     for (const bot of bots) {
-      if (bot.isArchived || bot.ownerUserId !== currentUserId) continue;
-      const session = sessionsById.get(bot.activeSessionId);
+      if (!canReadWorkspaceBot(bot, currentUserId)) continue;
+      const isOwner = canManageWorkspaceBot(bot, currentUserId);
+      const session = isOwner
+        ? (sessionsById.get(bot.activeSessionId) ?? null)
+        : findBotMemberChatSession(sessions, bot, currentUserId);
       if (!session || session.isArchived) continue;
-      const entry = { bot, session };
+      const entry = { bot, session, isOwner };
       botsByActiveSessionId.set(session.id, entry);
       botsById.set(bot.id, entry);
     }
@@ -312,8 +321,8 @@ export function collectGlobalNeedsYouItems(options: {
             isSessionOwnedByBotWorkItems(
               session,
               candidate.session.id,
-              botWorkItemsByBotId?.[candidate.bot.id],
-              candidate.bot.id
+              candidate.isOwner ? botWorkItemsByBotId?.[candidate.bot.id] : undefined,
+              candidate.isOwner ? candidate.bot.id : null
             )
           ) {
             ownerBot = candidate;

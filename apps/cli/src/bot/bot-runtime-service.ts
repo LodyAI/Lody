@@ -225,7 +225,7 @@ export class BotRuntimeService {
   }
 
   async resolveSessionBootstrap(
-    meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
+    meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined
   ): Promise<BotSessionBootstrap> {
     return await resolveBotSessionBootstrap(
       this.deps.workspaceDocument.repo,

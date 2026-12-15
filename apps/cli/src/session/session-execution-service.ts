@@ -4,7 +4,7 @@ import {
   mergeThreadRootsScalar,
   resolveProjectFromSessionMeta,
 } from '@lody/shared';
-import { resolveBotSessionBootstrap } from '@/bot/bot-catalog';
+import { assertBotSessionExecutionAccess, resolveBotSessionBootstrap } from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -8741,6 +8741,31 @@ export class SessionExecutionService {
             });
           });
           if (authorizedIds) authorized = { ids: authorizedIds, meta: scopedMeta };
+          const botAccessMeta =
+            scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
+          const botAccessFailure = yield* self
+            .tryPromise(() =>
+              assertBotSessionExecutionAccess(
+                self.deps.workspaceDocument.repo,
+                message.workspaceId,
+                botAccessMeta,
+                userId
+              )
+            )
+            .pipe(
+              Effect.as<string | null>(null),
+              Effect.catch((error) => Effect.succeed(formatErrorMessage(error)))
+            );
+          if (botAccessFailure) {
+            self.deps.logger.warn(`[${sessionId}] ${botAccessFailure}`);
+            return yield* self.recordKnownChatFailureAndHaltEffect({
+              sessionId,
+              sessionDoc,
+              userTurnId: executionUserTurnId,
+              reason: 'machine_access_denied',
+              message: botAccessFailure,
+            });
+          }
           yield* self.tryPromise(() => self.acquireParentAdmission(ctx.runtime, sessionDoc));
           const memoryPressureResult = yield* self.tryPromise(() =>
             self.evictForTurnStart(sessionId)
@@ -9069,6 +9094,12 @@ export class SessionExecutionService {
       fromFeedbackPostId,
     };
     this.deps.logger.debug(`[${sessionId}] session/create summary`, configForLog);
+    await assertBotSessionExecutionAccess(
+      this.deps.workspaceDocument.repo,
+      workspaceId,
+      existingMeta,
+      message.userId
+    );
     const createBotBootstrap = await resolveBotSessionBootstrap(
       this.deps.workspaceDocument.repo,
       workspaceId,

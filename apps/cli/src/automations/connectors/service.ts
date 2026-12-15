@@ -694,6 +694,16 @@ export class BotTriggerService {
   ): Promise<SessionBotTriggersResponse> {
     try {
       const botId = await this.resolveBotIdForSession(botSessionId);
+      if (botId) {
+        const [sessionRecord, bot] = await Promise.all([
+          this.deps.manager.repo.getDocMeta(getSessionRoomId(botSessionId)).catch(() => undefined),
+          readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
+        ]);
+        const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
+        if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
+          throw new Error('Only the Bot owner can manage connectors');
+        }
+      }
       switch (action.kind) {
         case 'status': {
           const connectors = await this.readConnectorStatuses(botSessionId);
