@@ -33,8 +33,8 @@ pub use identity::{
 pub use lease::FileStorageLease;
 use lody_ports::{
     AdmissionVerdict, AdmittedTurnInput, CustomCommandSpec, DelegatedResultRecord, InboxCategory,
-    InboxStorePort, PortError, PortErrorKind, PortResult, SessionId, SubmissionStage, TurnId,
-    UserId, WorkspaceId,
+    InboxStorePort, OperationItemStatus, PortError, PortErrorKind, PortResult, SessionId,
+    SubmissionStage, TurnId, UnreadCompletedItemSummary, UserId, WorkspaceId, format_iso_millis,
 };
 use parking_lot::Mutex;
 pub use pr_poller::SqlitePrPollerStore;
@@ -777,6 +777,82 @@ fn decode_delegated_completion_json(comp_json: &str) -> (String, bool, String) {
         .unwrap_or("")
         .to_string();
     (child_sid, succeeded, summary_preview)
+}
+
+fn decode_unread_completion_items(
+    operation_id: &str,
+    completed_at: Option<&str>,
+    comp_json: &str,
+) -> (bool, Vec<UnreadCompletedItemSummary>) {
+    let val: serde_json::Value =
+        serde_json::from_str(comp_json).unwrap_or_else(|_| serde_json::json!({}));
+    let ctype = val.get("type").and_then(serde_json::Value::as_str);
+    let items_val = match ctype {
+        Some("result") => val.get("value").and_then(|v| v.get("items")),
+        Some("cancelled") => val.get("partial").and_then(|v| v.get("items")),
+        _ => None,
+    };
+    if let Some(items) = items_val.and_then(serde_json::Value::as_array) {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(target_sid) = item
+                .get("target")
+                .and_then(|t| t.get("sessionId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let status_raw = item
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("failed");
+            let status = OperationItemStatus::from_wire_str(status_raw)
+                .unwrap_or(OperationItemStatus::Failed);
+            let assistant_turn_id = if status == OperationItemStatus::Succeeded {
+                item.get("assistantTurnId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            out.push(UnreadCompletedItemSummary {
+                operation_id: operation_id.to_string(),
+                target_session_id: target_sid.to_string(),
+                status,
+                assistant_turn_id,
+                completed_at: completed_at.map(ToOwned::to_owned),
+            });
+        }
+        return (ctype == Some("result") && !items.is_empty(), out);
+    }
+
+    if let Some(child_sid) = val
+        .get("childSessionId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let status = if val.get("succeeded").and_then(serde_json::Value::as_bool) == Some(true) {
+            OperationItemStatus::Succeeded
+        } else {
+            OperationItemStatus::Failed
+        };
+        return (
+            false,
+            vec![UnreadCompletedItemSummary {
+                operation_id: operation_id.to_string(),
+                target_session_id: child_sid.to_string(),
+                status,
+                assistant_turn_id: None,
+                completed_at: completed_at.map(ToOwned::to_owned),
+            }],
+        );
+    }
+    (false, Vec::new())
 }
 
 fn admit_batch_for_input_tx(
@@ -1628,6 +1704,7 @@ impl InboxStorePort for SqliteStore {
                     "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
                      FROM inbox_results
                      WHERE workspace_id = ?1 AND session_id = ?2
+                       AND consumed = 0 AND claim IS NULL
                        AND operation_id NOT LIKE '__lody_turn:%'
                      ORDER BY rowid DESC LIMIT ?3",
                 )
@@ -1655,6 +1732,7 @@ impl InboxStorePort for SqliteStore {
                     "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
                      FROM inbox_results
                      WHERE workspace_id = ?1
+                       AND consumed = 0 AND claim IS NULL
                        AND operation_id NOT LIKE '__lody_turn:%'
                      ORDER BY rowid DESC LIMIT ?2",
                 )
@@ -1953,6 +2031,237 @@ impl InboxStorePort for SqliteStore {
             operation_id,
             now_ms,
         )
+    }
+
+    fn list_unread_completed_items(
+        &self,
+        workspace_id: &WorkspaceId,
+        requester_session_id: &SessionId,
+        user_id: &UserId,
+        limit: usize,
+    ) -> PortResult<Vec<UnreadCompletedItemSummary>> {
+        let conn = self.conn.lock();
+        let bounded = limit.clamp(1, 200) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation_id, completed_at, completion_json
+                 FROM inbox_results
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
+                   AND consumed = 0 AND claim IS NULL
+                   AND operation_id NOT LIKE '__lody_turn:%'
+                 ORDER BY sequence ASC LIMIT ?4",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    &workspace_id.0,
+                    &requester_session_id.0,
+                    &user_id.0,
+                    bounded
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (op_id, completed_at, comp_json) = row.map_err(map_sql_err)?;
+            let (_, mut items) = decode_unread_completion_items(
+                &op_id,
+                completed_at.as_deref().filter(|s| !s.trim().is_empty()),
+                &comp_json,
+            );
+            out.append(&mut items);
+        }
+        Ok(out)
+    }
+
+    fn acknowledge_read_assistant_turns(
+        &self,
+        workspace_id: &WorkspaceId,
+        requester_session_id: &SessionId,
+        user_id: &UserId,
+        target_session_id: &str,
+        assistant_turn_ids: &[String],
+        now_ms: i64,
+    ) -> PortResult<Vec<String>> {
+        if assistant_turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_sid = target_session_id.trim();
+        if target_sid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now_iso = format_iso_millis(now_ms);
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let unread_rows: Vec<(i64, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT sequence, operation_id, completion_json
+                     FROM inbox_results
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
+                       AND consumed = 0 AND claim IS NULL
+                       AND operation_id NOT LIKE '__lody_turn:%'
+                     ORDER BY sequence ASC LIMIT 100",
+                )
+                .map_err(map_sql_err)?;
+            let mapped = stmt
+                .query_map(
+                    params![&workspace_id.0, &requester_session_id.0, &user_id.0],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .map_err(map_sql_err)?;
+            let mut collected = Vec::new();
+            for item in mapped {
+                collected.push(item.map_err(map_sql_err)?);
+            }
+            collected
+        };
+        if unread_rows.is_empty() {
+            tx.execute(
+                "DELETE FROM inbox_read_turns WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+                params![&workspace_id.0, &requester_session_id.0, &user_id.0],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(Vec::new());
+        }
+
+        let mut decoded_rows = Vec::with_capacity(unread_rows.len());
+        let mut relevant_targets = std::collections::HashSet::new();
+        for (seq, op_id, comp_json) in unread_rows {
+            let (is_result_non_empty, items) =
+                decode_unread_completion_items(&op_id, None, &comp_json);
+            if is_result_non_empty {
+                for item in &items {
+                    if item.status == OperationItemStatus::Succeeded
+                        && let Some(aid) = item.assistant_turn_id.as_deref()
+                    {
+                        relevant_targets.insert((item.target_session_id.clone(), aid.to_string()));
+                    }
+                }
+            }
+            decoded_rows.push((seq, op_id, is_result_non_empty, items));
+        }
+
+        let incoming: std::collections::BTreeSet<String> = assistant_turn_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| {
+                !id.is_empty() && relevant_targets.contains(&(target_sid.to_string(), id.clone()))
+            })
+            .collect();
+        if incoming.is_empty() {
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(Vec::new());
+        }
+
+        for turn_id in &incoming {
+            tx.execute(
+                "INSERT OR IGNORE INTO inbox_read_turns(workspace_id, session_id, user_id, target_session_id, assistant_turn_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &workspace_id.0,
+                    &requester_session_id.0,
+                    &user_id.0,
+                    target_sid,
+                    turn_id,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        let read_keys: std::collections::HashSet<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT target_session_id, assistant_turn_id
+                     FROM inbox_read_turns
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+                )
+                .map_err(map_sql_err)?;
+            let mapped = stmt
+                .query_map(
+                    params![&workspace_id.0, &requester_session_id.0, &user_id.0],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .map_err(map_sql_err)?;
+            let mut collected = std::collections::HashSet::new();
+            for item in mapped {
+                collected.insert(item.map_err(map_sql_err)?);
+            }
+            collected
+        };
+
+        let mut acknowledged = Vec::new();
+        let mut remaining_keys = std::collections::HashSet::new();
+        for (seq, op_id, is_result_non_empty, items) in decoded_rows {
+            if is_result_non_empty
+                && items.iter().all(|item| {
+                    item.status == OperationItemStatus::Succeeded
+                        && item.assistant_turn_id.as_deref().is_some_and(|aid| {
+                            read_keys.contains(&(item.target_session_id.clone(), aid.to_string()))
+                        })
+                })
+            {
+                let updated = tx
+                    .execute(
+                        "UPDATE inbox_results
+                         SET consumed = 1, consumed_at = COALESCE(consumed_at, ?1)
+                         WHERE sequence = ?2 AND consumed = 0 AND claim IS NULL",
+                        params![&now_iso, seq],
+                    )
+                    .map_err(map_sql_err)?;
+                if updated > 0 {
+                    acknowledged.push(op_id);
+                    continue;
+                }
+            }
+            for item in items {
+                if item.status == OperationItemStatus::Succeeded
+                    && let Some(aid) = item.assistant_turn_id
+                {
+                    remaining_keys.insert((item.target_session_id, aid));
+                }
+            }
+        }
+
+        if !acknowledged.is_empty() {
+            for (t_sid, a_tid) in &read_keys {
+                if remaining_keys.contains(&(t_sid.clone(), a_tid.clone())) {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM inbox_read_turns
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
+                       AND target_session_id = ?4 AND assistant_turn_id = ?5",
+                    params![
+                        &workspace_id.0,
+                        &requester_session_id.0,
+                        &user_id.0,
+                        t_sid,
+                        a_tid,
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(acknowledged)
     }
 
     fn cancel_operation_for_requester(

@@ -1993,6 +1993,14 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(false)
     }
 
+    fn read_loro_session_mq_entries(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
     /// Conditionally applies a terminal status repair to a late user turn when current Meta
     /// ownership/fences and the stored row still match `request` at write time.
     fn repair_user_turn_status_if_matches(

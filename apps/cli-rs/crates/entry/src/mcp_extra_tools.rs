@@ -5,9 +5,10 @@ use crate::mcp_http::McpRequestContext;
 use crate::mcp_session_orchestration::render_orchestration_response;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, McpChatRequest, McpErrorEnvelope,
-    McpOrchestrationOutcome, McpSessionManageAction, McpSessionManageRequest, SessionId,
-    VerifiedPrincipal, parse_lody_agent_role_call, parse_lody_mcp_configure_call,
-    parse_lody_session_create_options_call, parse_lody_session_manage_call,
+    McpOrchestrationOutcome, McpSessionManageAction, McpSessionManageRequest,
+    McpSessionReadOutcome, VerifiedPrincipal, parse_lody_agent_role_call,
+    parse_lody_mcp_configure_call, parse_lody_session_create_options_call,
+    parse_lody_session_manage_call,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -122,14 +123,27 @@ pub(crate) async fn handle_session_queue(
     }
     let replacement = match args["action"].as_str() {
         Some("list") => {
-            let query = AppQuery::ListSessionQueue {
+            let query = AppQuery::McpListSessionQueue {
                 workspace_id: ctx.workspace_id.clone(),
-                session_id: SessionId(session_id.into()),
+                invoking_session_id: ctx.session_id.clone(),
+                session_id: session_id.into(),
             };
             return match tokio::task::spawn_blocking(move || service.query(&caller, query)).await {
-                Ok(Ok(AppResponse::SessionQueueListed { items, .. })) => {
-                    mcp_envelope_result(&json!({"ok":true,"items":items}), false)
+                Ok(Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+                    mut payload,
+                }))) => {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("ok".to_string(), json!(true));
+                    }
+                    mcp_envelope_result(&payload, false)
                 }
+                Ok(Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }))) => {
+                    mcp_envelope_result(&json!(McpErrorEnvelope::from_error(error)), true)
+                }
+                Ok(Ok(AppResponse::SessionQueueListed { items, .. })) => mcp_envelope_result(
+                    &json!({"ok":true,"sessionId":session_id,"items":items}),
+                    false,
+                ),
                 Ok(Err(e)) => port_error_to_mcp_result(&e),
                 _ => mcp_structured_error_result("INTERNAL_ERROR", "unable to read queue", false),
             };

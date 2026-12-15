@@ -670,6 +670,11 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         session_id: SessionId,
     },
+    McpListSessionQueue {
+        workspace_id: WorkspaceId,
+        invoking_session_id: SessionId,
+        session_id: String,
+    },
     ListPreviewCandidates {
         workspace_id: WorkspaceId,
     },
@@ -713,6 +718,7 @@ impl AppQuery {
             | Self::AutomationShow { workspace_id, .. }
             | Self::AutomationActivities { workspace_id, .. }
             | Self::ListSessionQueue { workspace_id, .. }
+            | Self::McpListSessionQueue { workspace_id, .. }
             | Self::ListPreviewCandidates { workspace_id } => Some(workspace_id),
             Self::DaemonStatus
             | Self::MachineIdentity

@@ -216,6 +216,38 @@ pub(crate) fn has_ready_mq_entry(
     Ok(false)
 }
 
+pub(crate) fn read_mq_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<Value>> {
+    let (_room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let mq = doc.get_movable_list("mq");
+    let mut out = Vec::with_capacity(mq.len());
+    for idx in 0..mq.len() {
+        let mut val = match mq.get(idx) {
+            Some(ValueOrContainer::Container(c)) => match c.into_map() {
+                Ok(m) => {
+                    let mut v = loro_to_json(&m.get_deep_value());
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("_queueCid".to_string(), json!(m.id().to_string()));
+                    }
+                    v
+                }
+                Err(_) => continue,
+            },
+            Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
+            None => continue,
+        };
+        if val.is_object() {
+            out.push(val);
+        } else if let Some(s) = val.take().as_str() {
+            out.push(json!({ "task": s }));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn commit_mq_enqueue_only(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

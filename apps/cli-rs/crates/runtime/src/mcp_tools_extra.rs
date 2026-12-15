@@ -986,6 +986,29 @@ impl DaemonRuntime {
                 false,
             ));
         }
+        // Cross-machine E2EE/connected RPC callers pass the requester session from the
+        // remote peer machine as `invoking_session_id`, so do not require it to live on
+        // `self.deps.machine_id` or hold an active turn on this machine.
+        if let McpSessionManageAction::WithdrawInput {
+            session_id,
+            user_turn_id,
+        } = &req.action
+            && matches!(
+                caller,
+                VerifiedPrincipal::EncryptedMember { .. }
+                    | VerifiedPrincipal::ConnectedMember { .. }
+            )
+        {
+            return self
+                .mcp_remote_withdraw_input(
+                    caller,
+                    &req.workspace_id,
+                    &req.invoking_session_id,
+                    session_id,
+                    user_turn_id,
+                )
+                .await;
+        }
         let (requester_uid, dp, metas, raw_fields, _active_tid, _depth) = match self
             .resolve_invoking_state_with_collab_check(
                 caller,
@@ -1031,62 +1054,14 @@ impl DaemonRuntime {
                         ));
                     }
                 };
-                let sid = match self.resolve_session_selector(
-                    Some(&session_id),
+                self.execute_withdraw_input_on_target(
+                    dp.as_ref(),
                     &req.workspace_id,
                     &req.invoking_session_id,
                     &requester_uid,
-                    &metas,
-                ) {
-                    Ok(id) => id,
-                    Err(err) => return Ok(mcp_outcome_err(err)),
-                };
-                let Some(meta) = metas.get(&sid) else {
-                    return Ok(err_resp(
-                        "SESSION_NOT_FOUND",
-                        "Target session not found",
-                        false,
-                    ));
-                };
-                if let Err(err) = self.assert_session_manage_access(
-                    &req.workspace_id,
-                    &requester_uid,
-                    meta,
-                    &machines_by_id,
-                ) {
-                    return Ok(mcp_outcome_err(err));
-                }
-                if meta.archived {
-                    return Ok(err_resp(
-                        "SESSION_ARCHIVED",
-                        "Target session is archived",
-                        false,
-                    ));
-                }
-                let mut response = json!({
-                    "type":"session/withdraw-input_response","sessionId":sid,"userTurnId":user_turn_id,
-                });
-                // Only the executing machine can serialize withdrawal against dispatch.
-                if meta.machine_id != self.deps.machine_id.0 {
-                    response["outcome"] = json!("error");
-                    response["error"] =
-                        json!("Update the target machine daemon to withdraw queued inputs");
-                } else {
-                    let (outcome, changed) = withdraw_input(
-                        dp.as_ref(),
-                        &req.workspace_id,
-                        meta,
-                        &req.invoking_session_id,
-                        &user_turn_id,
-                    )?;
-                    response["outcome"] = json!(outcome);
-                    if let Some(room) = changed
-                        && let Some(sink) = self.push_sink_slot.read().clone()
-                    {
-                        sink.notify_room_updated(&req.workspace_id.0, room);
-                    }
-                }
-                Ok(ok_json(response))
+                    (&metas, &machines_by_id),
+                    (&session_id, &user_turn_id),
+                )
             }
             McpSessionManageAction::Share {
                 request_id,
@@ -1808,6 +1783,131 @@ impl DaemonRuntime {
         }
         items
     }
+
+    async fn mcp_remote_withdraw_input(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        target_session_id: &str,
+        user_turn_id: &str,
+    ) -> PortResult<AppResponse> {
+        let (requester_uid, _auth_sid) = match self.authorize_mcp_caller(caller, workspace_id).await
+        {
+            Ok(pair) => pair,
+            Err(err) => return Ok(mcp_outcome_err(map_port_err(err))),
+        };
+        let Some(dp) = self.data_plane.as_ref() else {
+            return Ok(mcp_outcome_err(err_struct(
+                "UNAVAILABLE",
+                "Local data plane is not attached",
+                true,
+            )));
+        };
+        let (metas, _raw_fields) = match self
+            .load_workspace_session_metas_with_raw(dp.as_ref(), workspace_id)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return Ok(mcp_outcome_err(map_port_err(err))),
+        };
+        if let Some(requester_meta) = metas.get(&invoking_session_id.0) {
+            if requester_meta.has_explicit_owner && requester_meta.owner_user_id != requester_uid.0
+            {
+                return Ok(mcp_outcome_err(err_struct(
+                    "SESSION_PERMISSION_DENIED",
+                    "Caller does not own the invoking session",
+                    false,
+                )));
+            }
+            if requester_meta.archived {
+                return Ok(mcp_outcome_err(err_struct(
+                    "SESSION_ARCHIVED",
+                    format!(
+                        "Archived session '{}' cannot withdraw inputs",
+                        invoking_session_id.0
+                    ),
+                    false,
+                )));
+            }
+        }
+        let machines_by_id: BTreeMap<String, MachineEntry> = self
+            .load_workspace_machines(dp.as_ref(), workspace_id)?
+            .into_iter()
+            .map(|m| (m.id.clone(), m))
+            .collect();
+        self.execute_withdraw_input_on_target(
+            dp.as_ref(),
+            workspace_id,
+            invoking_session_id,
+            &requester_uid,
+            (&metas, &machines_by_id),
+            (target_session_id, user_turn_id),
+        )
+    }
+
+    fn execute_withdraw_input_on_target(
+        &self,
+        dp: &dyn DataPlaneSyncPort,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        requester_uid: &UserId,
+        (metas, machines_by_id): (
+            &BTreeMap<String, NormalizedSessionMeta>,
+            &BTreeMap<String, MachineEntry>,
+        ),
+        (session_id, user_turn_id): (&str, &str),
+    ) -> PortResult<AppResponse> {
+        let sid = match self.resolve_session_selector(
+            Some(session_id),
+            workspace_id,
+            invoking_session_id,
+            requester_uid,
+            metas,
+        ) {
+            Ok(id) => id,
+            Err(err) => return Ok(mcp_outcome_err(err)),
+        };
+        let Some(meta) = metas.get(&sid) else {
+            return Ok(err_resp(
+                "SESSION_NOT_FOUND",
+                "Target session not found",
+                false,
+            ));
+        };
+        if let Err(err) =
+            self.assert_session_manage_access(workspace_id, requester_uid, meta, machines_by_id)
+        {
+            return Ok(mcp_outcome_err(err));
+        }
+        if meta.archived {
+            return Ok(err_resp(
+                "SESSION_ARCHIVED",
+                "Target session is archived",
+                false,
+            ));
+        }
+        let mut response = json!({
+            "type": "session/withdraw-input_response",
+            "sessionId": sid,
+            "userTurnId": user_turn_id,
+        });
+        // Only the executing machine can serialize withdrawal against dispatch.
+        if meta.machine_id != self.deps.machine_id.0 {
+            response["outcome"] = json!("error");
+            response["error"] = json!("Update the target machine daemon to withdraw queued inputs");
+        } else {
+            let (outcome, changed) =
+                withdraw_input(dp, workspace_id, meta, invoking_session_id, user_turn_id)?;
+            response["outcome"] = json!(outcome);
+            if let Some(room) = changed
+                && let Some(sink) = self.push_sink_slot.read().clone()
+            {
+                sink.notify_room_updated(&workspace_id.0, room);
+            }
+        }
+        Ok(ok_json(response))
+    }
 }
 
 /// Match the stored sender before the status check, including retries. The storage
@@ -1820,6 +1920,17 @@ fn withdraw_input(
     tid: &str,
 ) -> PortResult<(&'static str, Option<DataPlaneRoom>)> {
     let roost = meta.history_backend.as_deref() == Some("roost");
+    let room_for_meta = |is_roost: bool| {
+        if is_roost {
+            DataPlaneRoom::RoostStream {
+                session_id: meta.id.clone(),
+            }
+        } else {
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", meta.id),
+            }
+        }
+    };
     let row = if roost {
         dp.roost_read_raw_entries(workspace, &meta.id)?
             .into_iter()
@@ -1829,7 +1940,40 @@ fn withdraw_input(
         dp.read_loro_session_history_entry(workspace, &meta.id, tid)?
     };
     let Some(row) = row.filter(|row| row["role"] == "user") else {
-        return Ok(("not_found", None));
+        let mq_entry = dp
+            .read_loro_session_mq_entries(workspace, &meta.id)?
+            .into_iter()
+            .find(|mq| mq.get("userTurnId").and_then(Value::as_str) == Some(tid));
+        let Some(mq_entry) = mq_entry else {
+            return Ok(("not_found", None));
+        };
+        if mq_entry["author"]["kind"] != "agent" || mq_entry["author"]["sessionId"] != sender.0 {
+            return Ok(("not_owner", None));
+        }
+        let op_id = mq_entry["operationId"].as_str().unwrap_or("").to_string();
+        if let Ok(Some(_)) = dp.mutate_loro_session_doc(
+            workspace,
+            &meta.id,
+            roost,
+            &lody_ports::LoroSessionDocMutation::WithdrawMqMessage {
+                operation_id: op_id,
+                turn_id: tid.to_string(),
+            },
+        ) {
+            return Ok(("withdrawn", Some(room_for_meta(roost))));
+        }
+        let promoted_row = if roost {
+            dp.roost_read_raw_entries(workspace, &meta.id)?
+                .into_iter()
+                .rev()
+                .find(|row| row["id"] == tid)
+        } else {
+            dp.read_loro_session_history_entry(workspace, &meta.id, tid)?
+        };
+        if promoted_row.as_ref().is_some_and(|r| r["role"] == "user") {
+            return Ok(("already_started", None));
+        }
+        return Ok(("already_withdrawn", None));
     };
     if row["author"]["kind"] != "agent" || row["author"]["sessionId"] != sender.0 {
         return Ok(("not_owner", None));
