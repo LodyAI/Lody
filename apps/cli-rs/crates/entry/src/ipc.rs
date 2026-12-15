@@ -73,7 +73,7 @@ fn credential_user_id(data_dir: &Path) -> Option<String> {
         })
 }
 
-fn cached_or_credential_user_id(data_dir: &Path) -> Option<String> {
+pub(crate) fn cached_or_credential_user_id(data_dir: &Path) -> Option<String> {
     credential_user_id(data_dir).or_else(|| {
         crate::data_plane::read_cached_remote_workspace_catalog(
             &data_dir.join("workspace-catalog.json"),
@@ -1495,10 +1495,17 @@ async fn handle_session_control(
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
-        other => session_control_err(
-            &headers,
-            &format!("unsupported session control type '{other}'"),
-        ),
+        other => {
+            match crate::session_cli::try_handle_session_cli_control(&st, &headers, other, &payload)
+                .await
+            {
+                Some(resp) => resp,
+                None => session_control_err(
+                    &headers,
+                    &format!("unsupported session control type '{other}'"),
+                ),
+            }
+        }
     }
 }
 
