@@ -911,7 +911,7 @@ impl DaemonRuntime {
             WorkspaceSecurityMode::Encrypted { .. }
         );
         let supervisor_wake = mount.supervisor_wake().cloned();
-        let handle = spawn_session_actor(
+        let handle = actor::spawn_session_actor_with_mcp_trust(
             SessionSpawnOptions {
                 workspace_id: workspace_id.clone(),
                 session_id: session_id.clone(),
@@ -934,6 +934,7 @@ impl DaemonRuntime {
             self.mcp_stdio_mount_builder.clone(),
             Arc::clone(&self.acp_start_semaphore),
             self.data_plane.clone(),
+            Some(self.mcp_workspace_trust()),
         );
         mount.insert_session(session_id.clone(), handle.clone());
         drop(guard);

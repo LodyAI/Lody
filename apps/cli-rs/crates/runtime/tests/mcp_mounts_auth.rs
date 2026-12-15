@@ -1,16 +1,21 @@
-use lody_engine::LoroEngineHub;
+use lody_engine::{LoroEngineHub, RepoEngineClient};
+use lody_kernel::{FrozenTurnInvocation, TurnSourceKind, WarmAgentHandle};
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, MachineId, McpServerTransport, SessionId, WorkspaceId,
+    DataPlaneRoom, DataPlaneSyncPort, MachineId, McpHttpHeader, McpServerMount, McpServerTransport,
+    SessionId, UserId, WorkspaceId,
 };
 use lody_runtime::McpStdioMountBuilder;
+use mcp_mounts::auth_local::{CredentialFailure, LocalAuth, LocalMcpCredentialResolver};
 use mcp_mounts::{
-    MountEnv, build_session_mcp_mounts, contains_reserved_mcp_env_reference, external_mcp_digest,
+    McpMountContext, McpTurnAdmission, McpTurnContext, McpWorkspaceBinding, MountEnv,
+    build_session_mcp_mounts, contains_reserved_mcp_env_reference, external_mcp_digest,
     load_external_mcp, resolve_external_mcp,
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 #[path = "../src/mcp_mounts.rs"]
 mod mcp_mounts;
@@ -77,7 +82,14 @@ async fn external_credentials_reach_the_mount_and_rotation_changes_its_digest() 
         .into(),
     );
     let ids = ["files", "http", "sse"].map(str::to_owned);
-    let selected = load_external_mcp(hub.as_ref(), &ws, &sid, &ids, &env);
+    let selected = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext::default(),
+    );
     let mounts = build_session_mcp_mounts(
         &Arc::new(RwLock::new(None)),
         None,
@@ -143,6 +155,29 @@ async fn external_credentials_reach_the_mount_and_rotation_changes_its_digest() 
         ]
     );
 
+    for mount in &mounts {
+        let debug = format!("{mount:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("bearer-fixture"));
+        assert!(!debug.contains("key-fixture"));
+    }
+    let explicit_bearer = McpServerMount {
+        name: "built-in".into(),
+        transport: McpServerTransport::Http {
+            url: "https://localhost/path-secret".into(),
+            bearer_token: Some("direct-bearer-secret".into()),
+            headers: vec![McpHttpHeader {
+                name: "Authorization".into(),
+                value: "header-secret".into(),
+            }],
+        },
+    };
+    let debug = format!("{explicit_bearer:?}");
+    assert!(debug.contains("[REDACTED]"));
+    for secret in ["path-secret", "direct-bearer-secret", "header-secret"] {
+        assert!(!debug.contains(secret));
+    }
+
     let original = external_mcp_digest(&mounts);
     let mut previous = original.clone();
     for (name, value) in [
@@ -151,7 +186,14 @@ async fn external_credentials_reach_the_mount_and_rotation_changes_its_digest() 
         ("MCP_TOKEN", "bearer-rotated"),
     ] {
         env.0.insert(name.to_owned(), value.to_owned());
-        let new = external_mcp_digest(&load_external_mcp(hub.as_ref(), &ws, &sid, &ids, &env));
+        let new = external_mcp_digest(&load_external_mcp(
+            hub.as_ref(),
+            &ws,
+            &sid,
+            &ids,
+            &env,
+            &McpMountContext::default(),
+        ));
         assert_ne!(new, previous);
         previous = new;
     }
@@ -235,7 +277,14 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         ]
         .into(),
     );
-    let mounts = load_external_mcp(hub.as_ref(), &ws, &sid, &ids, &env);
+    let mounts = load_external_mcp(
+        hub.as_ref(),
+        &ws,
+        &sid,
+        &ids,
+        &env,
+        &McpMountContext::default(),
+    );
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].name, "good");
 
@@ -274,7 +323,10 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         ("blocked-header", "reserved child environment"),
         ("bad-url", "without user information"),
         ("bad-auth", "invalid authentication"),
-        ("local-auth", "local MCP credentials are unavailable"),
+        (
+            "local-auth",
+            "local MCP credentials require the verified machine account",
+        ),
         ("bad-token", "invalid bearerToken"),
         ("unbound", "no verified binding"),
     ] {
@@ -294,4 +346,181 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
     ] {
         assert!(!logs.contains(secret));
     }
+}
+
+struct VaultFixture(RwLock<Option<Value>>);
+
+impl LocalMcpCredentialResolver for VaultFixture {
+    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+        // Computed independently using Node's JSON.stringify and createHash.
+        assert_eq!(
+            key,
+            "bdac06c3d9c59c2bcbfc2558bcf52c251c6a3cbaa943d32d4fc2bcc467bd7159"
+        );
+        Ok(self
+            .0
+            .read()
+            .as_ref()
+            .map(|record| Zeroizing::new(serde_json::to_vec(record).unwrap())))
+    }
+}
+
+#[test]
+fn encrypted_mount_requires_matching_verified_binding_and_current_oauth_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let machine = MachineId("mcp-host".into());
+    let ws = WorkspaceId("encrypted-mcp".into());
+    let sid = SessionId("bound".into());
+    let hub = LoroEngineHub::open_dir(root.path(), machine.clone()).unwrap();
+    put_server(
+        &hub,
+        &ws,
+        "local-auth",
+        json!({
+            "transport": "http",
+            "url": "https://${MCP_HOST}/mcp",
+            "authentication": "local",
+            "headers": {"X-Public": "${PUBLIC_VALUE}"},
+        }),
+    );
+    put_server(
+        &hub,
+        &ws,
+        "stdio",
+        json!({
+            "transport": "stdio",
+            "command": "tools",
+            "env": {"LOCAL_MODE": "${PUBLIC_VALUE}"},
+            "envPassthrough": ["MCP_HOST"],
+        }),
+    );
+    hub.configure_workspace_e2ee(&ws, [42; 32], [19; 32], &[])
+        .unwrap();
+    let account = UserId("account".into());
+    let target = r#"{"transport":"http","url":"https://mcp.example.test/mcp","authentication":"local","headers":{"X-Public":"${PUBLIC_VALUE}"}}"#;
+    let vault = VaultFixture(RwLock::new(Some(json!({
+        "target": target,
+        "settings": {"mode":"oauth", "headers":{"X-Vault":"vault-header"}},
+        "expiresAt": 2000,
+        "tokens":{"access_token":"oauth-v1", "token_type":"Bearer", "refresh_token":"unused"}
+    }))));
+    let env = MountEnv(
+        [
+            ("MCP_HOST".into(), "mcp.example.test".into()),
+            ("PUBLIC_VALUE".into(), "docs".into()),
+        ]
+        .into(),
+    );
+    let ids = ["local-auth", "stdio"].map(str::to_owned);
+    let resolve = |binding| {
+        load_external_mcp(
+            hub.as_ref(),
+            &ws,
+            &sid,
+            &ids,
+            &env,
+            &McpMountContext {
+                binding,
+                auth: Some(LocalAuth {
+                    machine: &machine,
+                    workspace: &ws,
+                    account: &account,
+                    now_ms: &|| 1000,
+                    resolver: &vault,
+                }),
+            },
+        )
+    };
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let trust_state = Arc::clone(&unlocked);
+    let trusted_workspace = ws.clone();
+    let admission = McpTurnAdmission {
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+        was_encrypted: true,
+        trust: Some(Arc::new(move |workspace, genesis| {
+            workspace == &trusted_workspace
+                && genesis == hex::encode([42; 32])
+                && trust_state.load(std::sync::atomic::Ordering::SeqCst)
+        })),
+        turn_verified: true,
+    };
+    let synced = McpTurnContext::for_synced_turn(
+        Arc::clone(&admission.engine),
+        admission.was_encrypted,
+        admission.trust.clone(),
+    );
+    let verified = || admission.binding(&ws);
+    assert!(resolve(synced.admission.unwrap().binding(&ws)).is_empty());
+    assert!(resolve(McpWorkspaceBinding::Unverified).is_empty());
+    assert!(
+        resolve(McpWorkspaceBinding::VerifiedEncrypted(hex::encode(
+            [24; 32]
+        )))
+        .is_empty()
+    );
+    assert!(resolve(McpWorkspaceBinding::Blocked("workspace is locked")).is_empty());
+
+    let mounts = resolve(verified());
+    let [remote, stdio] = mounts.as_slice() else {
+        panic!("expected selected HTTP and stdio mounts");
+    };
+    let McpServerTransport::Http { headers, .. } = &remote.transport else {
+        panic!("expected an HTTP mount");
+    };
+    assert!(headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("authorization") && header.value == "Bearer oauth-v1"
+    }));
+    assert!(
+        headers
+            .iter()
+            .any(|header| header.name == "x-vault" && header.value == "vault-header")
+    );
+    assert!(
+        headers
+            .iter()
+            .any(|header| header.name == "X-Public" && header.value == "docs")
+    );
+    let McpServerTransport::Stdio { env, .. } = &stdio.transport else {
+        panic!("expected a stdio mount");
+    };
+    assert_eq!(
+        env.iter()
+            .map(|item| item.value.as_str())
+            .collect::<Vec<_>>(),
+        ["docs", "mcp.example.test"]
+    );
+
+    vault.0.write().as_mut().unwrap()["tokens"]["access_token"] = json!("oauth-v2");
+    let rotated = resolve(verified());
+    let warm = WarmAgentHandle {
+        agent_instance_id: "warm".into(),
+        adapter_id: "adapter".into(),
+        mcp_selection_digest: external_mcp_digest(&mounts),
+        owner_user_id: account.0.clone(),
+        advertises_session_activity: false,
+    };
+    let mut next_turn = FrozenTurnInvocation {
+        turn_id: "next".into(),
+        requester_user_id: account.0.clone(),
+        prompt_text: "next".into(),
+        source: TurnSourceKind::Human,
+        adapter_id: warm.adapter_id.clone(),
+        mcp_selection_digest: external_mcp_digest(&mounts),
+        signed_intent_verified: true,
+        from_inbox: false,
+    };
+    assert!(warm.compatible_with(&next_turn));
+    next_turn.mcp_selection_digest = external_mcp_digest(&rotated);
+    assert!(!warm.compatible_with(&next_turn));
+
+    vault.0.write().as_mut().unwrap()["target"] =
+        json!(target.replace("mcp.example.test", "other.example.test"));
+    assert_eq!(resolve(verified()), &mounts[1..]);
+    vault.0.write().as_mut().unwrap()["target"] = json!(target);
+    vault.0.write().as_mut().unwrap()["expiresAt"] = json!(1000);
+    assert_eq!(resolve(verified()), &mounts[1..]);
+    *vault.0.write() = None;
+    assert_eq!(resolve(verified()), &mounts[1..]);
+    unlocked.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(resolve(verified()).is_empty());
 }

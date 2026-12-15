@@ -11,7 +11,7 @@ impl DaemonRuntime {
         data_plane: Arc<dyn DataPlaneSyncPort>,
     ) -> loro_session_runner::LoroSessionRunner {
         let dp_for_hook = Arc::clone(&data_plane);
-        let runner = loro_session_runner::LoroSessionRunner::new(
+        let mut runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
             data_plane,
             Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
@@ -22,6 +22,7 @@ impl DaemonRuntime {
             self.cancel_drain_timeout,
         )
         .with_data_dir(self.project_catalog_data_dir.clone());
+        runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
@@ -66,6 +67,15 @@ impl DaemonRuntime {
                 );
             }));
         runner
+    }
+
+    pub(super) fn mcp_workspace_trust(&self) -> crate::mcp_mounts::McpWorkspaceTrust {
+        let gateway = Arc::downgrade(&self.e2ee_gateway);
+        Arc::new(move |workspace, genesis| {
+            gateway
+                .upgrade()
+                .is_some_and(|gateway| gateway.has_verified_workspace_trust(workspace, genesis))
+        })
     }
 
     pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {

@@ -7,7 +7,10 @@ use crate::kernel_action_exec::{
     execute_shared_sink_action, spawn_background_port_terminate, terminate_port_blocking,
 };
 use crate::loro_cancel::{CancelOutcome, execute_subagent_cancel, normalize_cancel_id_marker};
-use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
+use crate::mcp_mounts::{
+    McpMachineAccount, McpTurnAdmission, McpTurnContext, McpWorkspaceTrust,
+    build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp_for_turn,
+};
 use crate::session_history_sink::{
     BoundedFlushOutcome, BufferedPortTurn, PermissionPromptInput, PortHistorySink,
     SessionHistorySink, UnsavedTurnSummary,
@@ -526,6 +529,7 @@ struct SessionActor {
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    mcp_workspace_trust: Option<McpWorkspaceTrust>,
     claimed_mcp_mounts: Option<(String, Vec<McpServerMount>)>,
     acp_start_semaphore: Arc<Semaphore>,
     state: SessionState,
@@ -558,6 +562,29 @@ pub fn spawn_session_actor(
     acp_start_semaphore: Arc<Semaphore>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
 ) -> SessionHandle {
+    spawn_session_actor_with_mcp_trust(
+        opts,
+        deps,
+        spawner,
+        mcp_endpoint,
+        mcp_stdio_mount_builder,
+        acp_start_semaphore,
+        data_plane,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_session_actor_with_mcp_trust(
+    opts: SessionSpawnOptions,
+    deps: Arc<DaemonDependencies>,
+    spawner: &TaskSpawner,
+    mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
+    mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    acp_start_semaphore: Arc<Semaphore>,
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    mcp_workspace_trust: Option<McpWorkspaceTrust>,
+) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
     let (event_tx, event_rx) = mpsc::channel(512);
     let mut state = SessionState::new(
@@ -585,6 +612,7 @@ pub fn spawn_session_actor(
         mcp_endpoint,
         mcp_stdio_mount_builder,
         data_plane,
+        mcp_workspace_trust,
         claimed_mcp_mounts: None,
         acp_start_semaphore,
         state,
@@ -1281,11 +1309,27 @@ impl SessionActor {
             &admitted.turn_id.0,
             input_cfg,
         );
-        let external_mcp_mounts = resolve_external_mcp(
+        let external_mcp_mounts = resolve_external_mcp_for_turn(
             self.data_plane.clone(),
             &self.opts.workspace_id,
             &self.opts.session_id,
             admitted.mcp_server_ids,
+            McpTurnContext {
+                admission: Some(McpTurnAdmission {
+                    engine: Arc::clone(&self.deps.engine),
+                    was_encrypted: self.state.workspace_encrypted,
+                    trust: self.mcp_workspace_trust.clone(),
+                    turn_verified: admitted.signed_intent_verified,
+                }),
+                machine_account: self.deps.backend.as_ref().and_then(|backend| {
+                    admitted.signed_intent_verified.then(|| McpMachineAccount {
+                        machine: self.deps.machine_id.clone(),
+                        requester: admitted.verified_requester.clone(),
+                        backend: Arc::clone(backend),
+                        clock: Arc::clone(&self.deps.clock),
+                    })
+                }),
+            },
         )
         .await;
         let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);

@@ -4,8 +4,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_app::McpHttpEndpointConfig;
 use lody_env::{HostEnv, is_blocked_child_env_key};
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, MachineId, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, SessionId, WorkspaceId, WorkspaceSecurityMode,
+    BackendPort, ClockPort, DataPlaneRoom, DataPlaneSyncPort, EnginePort, MachineId, McpEnvVar,
+    McpHttpHeader, McpServerMount, McpServerTransport, SessionId, UserId, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -14,6 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[path = "mcp_mounts_auth_local.rs"]
+pub(crate) mod auth_local;
+
+use auth_local::{Credential, CredentialFailure, LocalAuth, SystemMcpCredentialResolver};
 
 pub(crate) fn build_session_mcp_mounts(
     mcp_endpoint: &Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -84,8 +90,7 @@ struct Connection {
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    #[serde(default)]
-    env_passthrough: Vec<String>,
+    env_passthrough: Option<Vec<String>>,
     url: Option<String>,
     bearer_token: Option<String>,
     #[serde(default)]
@@ -110,9 +115,10 @@ impl<'de> Deserialize<'de> for CatalogAuthentication {
     }
 }
 
-#[derive(Debug)]
 enum MountFailure {
     Invalid(&'static str),
+    LocalAuth(CredentialFailure),
+    LocalAccountUnverified,
     MissingEnv {
         field: &'static str,
         variable: String,
@@ -126,6 +132,14 @@ impl fmt::Display for MountFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
+            Self::LocalAuth(failure) => write!(
+                f,
+                "{}; reauthenticate this MCP server in Settings → MCP",
+                failure.reason()
+            ),
+            Self::LocalAccountUnverified => f.write_str(
+                "local MCP credentials require the verified machine account; reauthenticate this MCP server on its executing machine",
+            ),
             Self::MissingEnv { field, variable } => write!(
                 f,
                 "{field} needs ${{{variable}}}; set {variable} in the daemon environment or update the server in Settings → MCP"
@@ -142,6 +156,10 @@ impl fmt::Display for MountFailure {
 
 fn invalid(reason: &'static str) -> MountFailure {
     MountFailure::Invalid(reason)
+}
+
+fn local_auth_failure(failure: CredentialFailure) -> MountFailure {
+    MountFailure::LocalAuth(failure)
 }
 
 pub(crate) fn reserved_mcp_env(name: &str) -> bool {
@@ -212,27 +230,30 @@ impl MountEnv {
 }
 
 impl CatalogServer {
-    fn into_mount(self, host: &MountEnv) -> Result<McpServerMount, MountFailure> {
+    fn into_mount(
+        self,
+        id: &str,
+        host: &MountEnv,
+        local_auth: Option<&LocalAuth<'_>>,
+    ) -> Result<McpServerMount, MountFailure> {
         let connection = self.connection;
         if self.transport != connection.transport || self.name.trim().is_empty() {
             return Err(invalid("invalid server name or transport"));
         }
-        match connection.authentication {
-            CatalogAuthentication::None => {}
+        let auth = match connection.authentication {
+            CatalogAuthentication::None => None,
             CatalogAuthentication::Local => {
-                return Err(invalid(
-                    "local MCP credentials are unavailable in this daemon; configure a credential reference in Settings → MCP",
-                ));
+                Some(local_auth.ok_or(MountFailure::LocalAccountUnverified)?)
             }
             CatalogAuthentication::Invalid => {
                 return Err(invalid(
                     "invalid authentication; expected the local credential marker",
                 ));
             }
-        }
+        };
         let transport = match self.transport.as_str() {
-            "stdio" => connection.stdio(host)?,
-            "http" | "sse" => connection.remote(host)?,
+            "stdio" => connection.stdio(host, id, auth)?,
+            "http" | "sse" => connection.remote(host, id, auth)?,
             _ => return Err(invalid("unsupported transport")),
         };
         Ok(McpServerMount {
@@ -243,7 +264,12 @@ impl CatalogServer {
 }
 
 impl Connection {
-    fn stdio(self, host: &MountEnv) -> Result<McpServerTransport, MountFailure> {
+    fn stdio(
+        self,
+        host: &MountEnv,
+        id: &str,
+        auth: Option<&LocalAuth<'_>>,
+    ) -> Result<McpServerTransport, MountFailure> {
         let command = host.expand(
             self.command
                 .as_deref()
@@ -253,11 +279,21 @@ impl Connection {
         if command.trim().is_empty() {
             return Err(invalid("stdio command is empty"));
         }
-        let args = self
+        let args: Vec<String> = self
             .args
             .iter()
             .map(|arg| host.expand(arg, "args"))
             .collect::<Result<_, _>>()?;
+        let local_env = if let Some(auth) = auth {
+            let target =
+                auth_local::stdio_target(&self, &command, &args).map_err(local_auth_failure)?;
+            let Credential::Stdio(env) = auth.resolve(id, &target, "stdio")? else {
+                return Err(local_auth_failure(CredentialFailure::Invalid));
+            };
+            env
+        } else {
+            BTreeMap::new()
+        };
         let mut env = Vec::new();
         let mut names = BTreeSet::new();
         let key = |name: &str| {
@@ -280,7 +316,7 @@ impl Connection {
             }
             env.push(McpEnvVar { name, value });
         }
-        for name in self.env_passthrough {
+        for name in self.env_passthrough.into_iter().flatten() {
             if !lody_app::is_valid_env_var_name(&name) {
                 return Err(invalid("invalid envPassthrough variable name"));
             }
@@ -295,6 +331,17 @@ impl Connection {
                 });
             }
         }
+        for (name, value) in local_env {
+            if !lody_app::is_valid_env_var_name(&name)
+                || reserved_mcp_env(&name)
+                || value.contains('\0')
+            {
+                return Err(local_auth_failure(CredentialFailure::Invalid));
+            }
+            let normalized = key(&name);
+            env.retain(|pair| key(&pair.name) != normalized);
+            env.push(McpEnvVar { name, value });
+        }
         env.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(McpServerTransport::Stdio {
             command: PathBuf::from(command),
@@ -303,7 +350,12 @@ impl Connection {
         })
     }
 
-    fn remote(self, host: &MountEnv) -> Result<McpServerTransport, MountFailure> {
+    fn remote(
+        self,
+        host: &MountEnv,
+        id: &str,
+        auth: Option<&LocalAuth<'_>>,
+    ) -> Result<McpServerTransport, MountFailure> {
         let raw_url = self
             .url
             .as_deref()
@@ -321,6 +373,34 @@ impl Connection {
             ));
         }
 
+        let local_credential = auth
+            .map(|auth| {
+                if parsed.query_pairs().any(|(name, _)| {
+                    let compact = name.to_ascii_lowercase().replace(['-', '_'], "");
+                    matches!(
+                        compact.as_str(),
+                        "accesstoken"
+                            | "refreshtoken"
+                            | "idtoken"
+                            | "apikey"
+                            | "apitoken"
+                            | "auth"
+                            | "authorization"
+                            | "bearer"
+                            | "token"
+                            | "secret"
+                            | "password"
+                            | "clientsecret"
+                    )
+                }) {
+                    return Err(invalid(
+                        "local MCP authentication requires a credential-free URL",
+                    ));
+                }
+                let target = auth_local::http_target(&self, &url).map_err(local_auth_failure)?;
+                auth.resolve(id, &target, &self.transport)
+            })
+            .transpose()?;
         let mut headers = Vec::new();
         let mut names = BTreeSet::new();
         if let Some(raw) = self.bearer_token {
@@ -350,6 +430,33 @@ impl Connection {
                 return Err(invalid("invalid HTTP header value"));
             }
             headers.push(McpHttpHeader { name, value });
+        }
+        if let Some(Credential::Remote {
+            headers: local_headers,
+            bearer_token,
+        }) = local_credential
+        {
+            let mut normalized = BTreeMap::new();
+            for (name, value) in local_headers {
+                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| local_auth_failure(CredentialFailure::Invalid))?;
+                if reqwest::header::HeaderValue::from_str(&value).is_err() {
+                    return Err(local_auth_failure(CredentialFailure::Invalid));
+                }
+                normalized.insert(name.as_str().to_owned(), value);
+            }
+            if let Some(token) = bearer_token {
+                if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+                    return Err(local_auth_failure(CredentialFailure::Invalid));
+                }
+                normalized.insert("authorization".to_owned(), format!("Bearer {token}"));
+            }
+            headers.retain(|header| !normalized.contains_key(&header.name.to_ascii_lowercase()));
+            headers.extend(
+                normalized
+                    .into_iter()
+                    .map(|(name, value)| McpHttpHeader { name, value }),
+            );
         }
         if parsed.scheme() == "http"
             && !headers.is_empty()
@@ -391,21 +498,93 @@ fn log_mount_failure(
     );
 }
 
+/// Caller evidence for opening the synced workspace MCP catalog.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) enum McpWorkspaceBinding {
+    #[default]
+    Unverified,
+    Plaintext,
+    VerifiedEncrypted(String),
+    EncryptedWithoutBinding,
+    Blocked(&'static str),
+}
+
+pub(crate) type McpWorkspaceTrust = Arc<dyn Fn(&WorkspaceId, &str) -> bool + Send + Sync>;
+
+pub(crate) struct McpTurnAdmission {
+    pub(crate) engine: Arc<dyn EnginePort>,
+    pub(crate) was_encrypted: bool,
+    pub(crate) trust: Option<McpWorkspaceTrust>,
+    pub(crate) turn_verified: bool,
+}
+
+impl McpTurnAdmission {
+    pub(crate) fn binding(&self, workspace: &WorkspaceId) -> McpWorkspaceBinding {
+        match self.engine.read_workspace_security_mode(workspace) {
+            Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+                if !self
+                    .trust
+                    .as_ref()
+                    .is_some_and(|trust| trust(workspace, &genesis_hash))
+                {
+                    return McpWorkspaceBinding::Blocked(
+                        "workspace E2EE binding is unverified, locked or conflicts with its retained identity",
+                    );
+                }
+                if self.turn_verified {
+                    McpWorkspaceBinding::VerifiedEncrypted(genesis_hash)
+                } else {
+                    McpWorkspaceBinding::EncryptedWithoutBinding
+                }
+            }
+            Ok(WorkspaceSecurityMode::Plaintext) if self.was_encrypted => {
+                McpWorkspaceBinding::Blocked(
+                    "workspace security mode conflicts with its retained encrypted mode",
+                )
+            }
+            Ok(WorkspaceSecurityMode::Plaintext) => McpWorkspaceBinding::Plaintext,
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
+                McpWorkspaceBinding::Blocked("workspace security mode is unavailable")
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct McpMountContext<'a> {
+    pub(crate) binding: McpWorkspaceBinding,
+    pub(crate) auth: Option<LocalAuth<'a>>,
+}
+
 pub(crate) fn load_external_mcp(
     data_plane: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
     selected: &[String],
     host: &MountEnv,
+    context: &McpMountContext<'_>,
 ) -> Vec<McpServerMount> {
-    // This resolver receives selection IDs only. A catalog read never proves
-    // that an encrypted turn authorized those IDs.
-    let reason = match data_plane.workspace_bundle_security_mode(workspace_id) {
-        Ok(WorkspaceSecurityMode::Plaintext) => None,
-        Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
+    let mode = data_plane.workspace_bundle_security_mode(workspace_id);
+    let reason = match (&context.binding, mode) {
+        (McpWorkspaceBinding::Blocked(reason), _) => Some(*reason),
+        (McpWorkspaceBinding::EncryptedWithoutBinding, _) => {
             Some("encrypted MCP selection has no verified binding to the executing turn")
         }
-        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
+        (
+            McpWorkspaceBinding::VerifiedEncrypted(expected),
+            Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }),
+        ) if expected == &genesis_hash => None,
+        (McpWorkspaceBinding::VerifiedEncrypted(_), _) => {
+            Some("workspace MCP security mode or genesis conflicts with the verified E2EE binding")
+        }
+        (
+            McpWorkspaceBinding::Plaintext | McpWorkspaceBinding::Unverified,
+            Ok(WorkspaceSecurityMode::Plaintext),
+        ) => None,
+        (_, Ok(WorkspaceSecurityMode::Encrypted { .. })) => {
+            Some("encrypted MCP selection has no verified binding to the executing turn")
+        }
+        (_, Ok(WorkspaceSecurityMode::Unknown) | Err(_)) => {
             Some("workspace security mode is unavailable")
         }
     };
@@ -443,7 +622,7 @@ pub(crate) fn load_external_mcp(
                 }
                 let server = serde_json::from_value::<CatalogServer>(row)
                     .map_err(|_| invalid("invalid or incomplete server configuration"))?;
-                server.into_mount(host)
+                server.into_mount(id, host, context.auth.as_ref())
             })
             .and_then(|mount| {
                 if names.insert(mount.name.to_ascii_lowercase()) {
@@ -466,6 +645,54 @@ pub(crate) async fn resolve_external_mcp(
     session_id: &SessionId,
     selected: Vec<String>,
 ) -> Vec<McpServerMount> {
+    resolve_external_mcp_for_turn(
+        data_plane,
+        workspace_id,
+        session_id,
+        selected,
+        Default::default(),
+    )
+    .await
+}
+
+pub(crate) struct McpMachineAccount {
+    pub(crate) machine: MachineId,
+    pub(crate) requester: UserId,
+    pub(crate) backend: Arc<dyn BackendPort>,
+    pub(crate) clock: Arc<dyn ClockPort>,
+}
+
+#[derive(Default)]
+pub(crate) struct McpTurnContext {
+    pub(crate) admission: Option<McpTurnAdmission>,
+    pub(crate) machine_account: Option<McpMachineAccount>,
+}
+
+impl McpTurnContext {
+    pub(crate) fn for_synced_turn(
+        engine: Arc<dyn EnginePort>,
+        was_encrypted: bool,
+        trust: Option<McpWorkspaceTrust>,
+    ) -> Self {
+        Self {
+            admission: Some(McpTurnAdmission {
+                engine,
+                was_encrypted,
+                trust,
+                turn_verified: false,
+            }),
+            machine_account: None,
+        }
+    }
+}
+
+pub(crate) async fn resolve_external_mcp_for_turn(
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    selected: Vec<String>,
+    context: McpTurnContext,
+) -> Vec<McpServerMount> {
     if selected.is_empty() {
         return Vec::new();
     }
@@ -487,13 +714,71 @@ pub(crate) async fn resolve_external_mcp(
                 MountEnv(BTreeMap::new())
             }
         };
-        load_external_mcp(
+        let resolver =
+            context
+                .machine_account
+                .as_ref()
+                .map(|account| SystemMcpCredentialResolver {
+                    account: &account.requester,
+                    backend: account.backend.control_plane(),
+                    verified: Default::default(),
+                });
+        let now_ms = || {
+            context
+                .machine_account
+                .as_ref()
+                .map_or(0, |account| account.clock.now_epoch_ms().0)
+        };
+        let auth =
+            context
+                .machine_account
+                .as_ref()
+                .zip(resolver.as_ref())
+                .map(|(account, resolver)| LocalAuth {
+                    machine: &account.machine,
+                    workspace: &workspace_id,
+                    account: &account.requester,
+                    now_ms: &now_ms,
+                    resolver,
+                });
+        let binding = context
+            .admission
+            .as_ref()
+            .map_or_else(McpWorkspaceBinding::default, |admission| {
+                admission.binding(&workspace_id)
+            });
+        let mounts = load_external_mcp(
             data_plane.as_ref(),
             &workspace_id,
             &session_id,
             &selected,
             &host,
-        )
+            &McpMountContext {
+                binding: binding.clone(),
+                auth,
+            },
+        );
+        if !mounts.is_empty()
+            && matches!(binding, McpWorkspaceBinding::VerifiedEncrypted(_))
+            && context.admission.as_ref().is_some_and(|admission| {
+                admission.binding(&workspace_id) != binding
+                    || !matches!(
+                        (&binding, data_plane.workspace_bundle_security_mode(&workspace_id)),
+                        (
+                            McpWorkspaceBinding::VerifiedEncrypted(expected),
+                            Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }),
+                        ) if expected == &genesis_hash
+                    )
+            })
+        {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id.0,
+                "workspace E2EE binding changed while resolving external MCP servers"
+            );
+            return Vec::new();
+        }
+        mounts
     })
     .await
     {
@@ -511,7 +796,7 @@ pub(crate) fn external_mcp_digest(mounts: &[McpServerMount]) -> String {
     }
     // The resolved configuration can change independently of the selected IDs.
     match serde_json::to_vec(mounts) {
-        Ok(bytes) => hex::encode(Sha256::digest(bytes)),
+        Ok(bytes) => hex::encode(Sha256::digest(zeroize::Zeroizing::new(bytes))),
         Err(_) => {
             lody_telemetry::tracing::warn!("could not fingerprint external MCP configuration");
             uuid::Uuid::new_v4().to_string()
