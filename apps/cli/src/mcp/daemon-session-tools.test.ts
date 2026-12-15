@@ -1363,6 +1363,273 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(rooms[0]!.released).toBe(true);
   });
 
+  it('wakes sleeping Cloud Machines across create/chat while keeping discovery and status non-waking', async () => {
+    stubCreateOptionsReaders();
+    await seedCreateOptionsCatalog('proj-local' as LocalProjectId);
+    await persistRemoteCatalogReceipt();
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+
+    const cloudMachineId = 'cloud-machine-1' as MachineId;
+    const personalMachineId = 'personal-offline-1' as MachineId;
+    await manager.repo.upsertDocMeta(getMachineRoomId(cloudMachineId), {
+      id: cloudMachineId,
+      name: 'Cloud Worker',
+      ownerUserId,
+      hostType: 'cloud',
+    });
+    await manager.repo.upsertDocMeta(getMachineRoomId(personalMachineId), {
+      id: personalMachineId,
+      name: 'Personal Offline',
+      ownerUserId,
+      hostType: 'user',
+    });
+    const cloudAgentId = await manager.createAgentConfig(
+      'custom',
+      'claude',
+      cloudMachineId,
+      'Cloud Agent'
+    );
+    const personalAgentId = await manager.createAgentConfig(
+      'custom',
+      'claude',
+      personalMachineId,
+      'Personal Agent'
+    );
+    const cloudSessionId = await manager.createSession(cloudMachineId, 'custom', 'claude');
+    const personalSessionId = await manager.createSession(personalMachineId, 'custom', 'claude');
+    await manager.repo.flush();
+
+    vi.spyOn(manager, 'getMachinePresenceView').mockResolvedValue({
+      online: new Set([machineId]),
+      synced: true,
+    });
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (ref) => {
+      if (getFunctionName(ref) === 'machines:canDelegateMachineUseFromCliToken') {
+        return { allowed: true };
+      }
+      throw new Error(`Unexpected query: ${getFunctionName(ref)}`);
+    });
+    const wakeMutations: Array<{ name: string; args: Record<string, unknown> }> = [];
+    vi.spyOn(ConvexHttpClient.prototype, 'mutation').mockImplementation(async (ref, args) => {
+      const name = getFunctionName(ref);
+      wakeMutations.push({ name, args: args as Record<string, unknown> });
+      if (name === 'cloudMachines:ensureAwakeForCli') {
+        return {
+          kind: 'cloud_machine',
+          wakeable: true,
+          wakeScheduled: true,
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+        };
+      }
+      throw new Error(`Unexpected mutation: ${name}`);
+    });
+
+    const optionsRes = await callTool('lody_session_create_options', {});
+    expect(optionsRes.isError, JSON.stringify(optionsRes)).not.toBe(true);
+    const optionsBody = JSON.parse(optionsRes.content[0]?.text ?? '{}');
+    expect(optionsBody.machines).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: machineId, online: true, onlineStatus: 'online' }),
+        expect.objectContaining({ id: cloudMachineId, online: false, onlineStatus: 'offline' }),
+      ])
+    );
+    expect(optionsBody.machines.map((m: { id: string }) => m.id)).not.toContain(personalMachineId);
+
+    const catalogRes = await callTool('lody_catalog', { action: 'machines' });
+    expect(catalogRes.isError, JSON.stringify(catalogRes)).not.toBe(true);
+    const catalogBody = JSON.parse(catalogRes.content[0]?.text ?? '{}');
+    expect(catalogBody.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: cloudMachineId,
+          onlineStatus: 'offline',
+          availability: { state: 'available', reason: 'cloud_machine_auto_wake' },
+        }),
+        expect.objectContaining({
+          id: personalMachineId,
+          onlineStatus: 'offline',
+          availability: { state: 'unavailable', reason: 'machine_offline' },
+        }),
+      ])
+    );
+
+    const statusRes = await callTool('lody_session_status_many', {
+      sessionIds: [cloudSessionId, personalSessionId],
+    });
+    expect(statusRes.isError, JSON.stringify(statusRes)).not.toBe(true);
+    const statusBody = JSON.parse(statusRes.content[0]?.text ?? '{}');
+    expect(statusBody.items).toEqual([
+      expect.objectContaining({
+        sessionId: cloudSessionId,
+        ok: true,
+        value: expect.objectContaining({
+          machine: { state: 'offline' },
+          actions: { chat: 'allowed' },
+        }),
+      }),
+      expect.objectContaining({
+        sessionId: personalSessionId,
+        ok: true,
+        value: expect.objectContaining({
+          machine: { state: 'offline' },
+          actions: {
+            chat: 'temporarily_blocked',
+            reason: expect.objectContaining({ code: 'MACHINE_OFFLINE' }),
+          },
+        }),
+      }),
+    ]);
+    expect(wakeMutations).toHaveLength(0);
+
+    const capturedCreateOpts: sessionCommands.CreateOptions[] = [];
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, _p, opts) => {
+        capturedCreateOpts.push(opts);
+        return {
+          sessionId: opts.sessionId!,
+          workspaceId,
+          machineId: (opts.machine ?? cloudMachineId) as MachineId,
+          userTurnId: opts.userTurnId!,
+          agentConfigId: opts.agentConfig ?? cloudAgentId,
+        } as never;
+      }
+    );
+
+    const singleCreateRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-single-create',
+      machineId: cloudMachineId,
+      agentConfigId: cloudAgentId,
+      mcpServerIds: [],
+      prompt: 'Run on sleeping cloud machine',
+    });
+    expect(singleCreateRes.isError, JSON.stringify(singleCreateRes)).not.toBe(true);
+    expect(JSON.parse(singleCreateRes.content[0]?.text ?? '{}')).toMatchObject({
+      state: 'active',
+      items: [expect.objectContaining({ status: 'active', inputDurable: true })],
+    });
+    expect(capturedCreateOpts[0]?.cloudMachineWakeSatisfied).toBe(true);
+    expect(wakeMutations).toEqual([
+      {
+        name: 'cloudMachines:ensureAwakeForCli',
+        args: {
+          cliToken: 'synthetic-token',
+          workspaceId,
+          lodyMachineId: cloudMachineId,
+          requesterUserId: 'synthetic-collaborator',
+          callerObservedOffline: true,
+        },
+      },
+    ]);
+
+    wakeMutations.length = 0;
+    capturedCreateOpts.length = 0;
+    const batchCreateRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-batch-create',
+      items: [
+        {
+          label: 'cloud-1',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 1',
+        },
+        {
+          label: 'cloud-2',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 2',
+        },
+        {
+          label: 'cloud-3',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 3',
+        },
+        {
+          label: 'personal-offline',
+          machineId: personalMachineId,
+          agentConfigId: personalAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 4',
+        },
+      ],
+    });
+    expect(batchCreateRes.isError, JSON.stringify(batchCreateRes)).not.toBe(true);
+    const batchCreateBody = JSON.parse(batchCreateRes.content[0]?.text ?? '{}');
+    expect(batchCreateBody.items).toEqual([
+      expect.objectContaining({ label: 'cloud-1', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'cloud-2', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'cloud-3', status: 'active', inputDurable: true }),
+      expect.objectContaining({
+        label: 'personal-offline',
+        status: 'failed',
+        error: expect.objectContaining({ code: 'MACHINE_OFFLINE' }),
+      }),
+    ]);
+    expect(wakeMutations).toHaveLength(1);
+    expect(capturedCreateOpts).toHaveLength(3);
+    expect(capturedCreateOpts.every((o) => o.cloudMachineWakeSatisfied === true)).toBe(true);
+
+    await (
+      await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId))
+    ).appendHistoryTurn({
+      id: 'synthetic-turn',
+      role: 'user',
+      timestamp: '2026-11-28T02:00:00.000Z',
+      items: [{ type: 'text', text: 'Drive delegated work' }],
+      fileDiff: [],
+      finished: true,
+    });
+
+    vi.spyOn(sessionCommands, 'sendSessionChatResult').mockImplementation(
+      async (_a, _w, _m, sid, _p, _cfg, _out, _req, orch) =>
+        ({
+          sessionId: sid,
+          workspaceId,
+          machineId: cloudMachineId,
+          userTurnId: orch?.userTurnId ?? 'turn-1',
+          delivery: 'queued',
+        }) as never
+    );
+
+    wakeMutations.length = 0;
+    const singleChatRes = await callTool('lody_session_chat', {
+      operationId: 'op-cloud-single-chat',
+      sessionId: cloudSessionId,
+      prompt: 'Wake and chat',
+    });
+    expect(singleChatRes.isError, JSON.stringify(singleChatRes)).not.toBe(true);
+    expect(JSON.parse(singleChatRes.content[0]?.text ?? '{}')).toMatchObject({
+      state: 'active',
+      items: [expect.objectContaining({ status: 'active', inputDurable: true })],
+    });
+    expect(wakeMutations).toHaveLength(1);
+
+    wakeMutations.length = 0;
+    const batchChatRes = await callTool('lody_session_chat', {
+      operationId: 'op-cloud-batch-chat',
+      items: [
+        { label: 'chat-cloud-1', sessionId: cloudSessionId, prompt: 'First' },
+        { label: 'chat-cloud-2', sessionId: cloudSessionId, prompt: 'Second' },
+        { label: 'chat-personal', sessionId: personalSessionId, prompt: 'Offline' },
+      ],
+    });
+    expect(batchChatRes.isError, JSON.stringify(batchChatRes)).not.toBe(true);
+    expect(JSON.parse(batchChatRes.content[0]?.text ?? '{}').items).toEqual([
+      expect.objectContaining({ label: 'chat-cloud-1', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'chat-cloud-2', status: 'active', inputDurable: true }),
+      expect.objectContaining({
+        label: 'chat-personal',
+        status: 'failed',
+        error: expect.objectContaining({ code: 'MACHINE_OFFLINE' }),
+      }),
+    ]);
+    expect(wakeMutations).toHaveLength(1);
+  });
+
   it('keeps standalone discovery sync failures explicit and offline reads available', async () => {
     await seedRoles();
     vi.spyOn(manager, 'syncMetaOrThrow').mockRejectedValue(new Error('Metadata unavailable'));

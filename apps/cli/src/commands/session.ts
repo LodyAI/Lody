@@ -195,12 +195,15 @@ import {
   canDelegateMachineUseForCliToken,
   canRequestMachineForCliToken,
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
+  type EnsureCloudMachineAwakeForCliResult,
   type WorkspaceBillingEntitlement,
   listWorkspaceGitHubRepositoriesForCliToken,
   listWorkspacesForToken,
   type MachineAccessCheckResult,
   type WorkspaceSummary,
 } from '@/lib/workspace';
+import { LODY_AUTH_URL } from '@/utils/const';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
@@ -362,6 +365,7 @@ export type CreateOptions = CommonOptions &
      * Materialization/replay must not add a second remote read barrier.
      */
     workspaceMetaPrewriteSatisfied?: boolean;
+    cloudMachineWakeSatisfied?: boolean;
   };
 
 export type ChatOptions = CommonOptions &
@@ -2974,6 +2978,32 @@ async function ensureLocalRuntimeAvailable(
   }
 }
 
+export type CloudMachineWakeMemo = Map<
+  MachineId,
+  Promise<EnsureCloudMachineAwakeForCliResult | null>
+>;
+
+export type CloudMachineWakeOptions = {
+  requesterUserId?: string;
+  localProjectId?: string;
+  memo?: CloudMachineWakeMemo;
+};
+
+function isCloudMachineWakeAuthorizationError(error: unknown): boolean {
+  const authPattern = /\b(?:not_authorized|unauthorized)\b/i;
+  if (authPattern.test(formatErrorMessage(error))) return true;
+  if (typeof error === 'object' && error !== null && 'data' in error) {
+    const data = (error as { data?: unknown }).data;
+    if (typeof data === 'string' && authPattern.test(data)) return true;
+    if (typeof data === 'object' && data !== null) {
+      const record = data as { code?: unknown; message?: unknown };
+      if (typeof record.code === 'string' && authPattern.test(record.code)) return true;
+      if (typeof record.message === 'string' && authPattern.test(record.message)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Rejects only a target that presence reports definitively offline. Delivery
  * runs through the synced Session document, so no one-shot RPC probe gates it:
@@ -2984,7 +3014,11 @@ export async function ensureTargetMachineNotOffline(args: {
   auth: AuthContext;
   workspaceId: WorkspaceId;
   machineId: MachineId;
-  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'>;
+  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'> & {
+    repo?: Pick<LoroDocumentManager['repo'], 'getDocMeta'>;
+    isEncryptedWorkspace?: () => boolean;
+  };
+  wakeCloudMachine?: CloudMachineWakeOptions;
 }): Promise<MachinePresence> {
   const target = await resolveDaemonTarget({
     auth: args.auth,
@@ -3006,7 +3040,78 @@ export async function ensureTargetMachineNotOffline(args: {
     return 'online';
   }
   const presence = await readMachinePresence(args.manager, args.machineId);
-  if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+  const wakeOptions = args.wakeCloudMachine;
+  if (!wakeOptions || args.manager.isEncryptedWorkspace?.()) {
+    if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+    return presence;
+  }
+  const machineRecord = await args.manager.repo
+    ?.getDocMeta(getMachineRoomId(args.machineId))
+    .catch(() => undefined);
+  const rawHostType =
+    machineRecord?.meta && !isLoroRepoDocDeleted(machineRecord)
+      ? (machineRecord.meta as MachineMeta).hostType
+      : undefined;
+  const runEnsureAwake = (callerObservedOffline: boolean) =>
+    ensureCloudMachineAwakeForCliToken({
+      cliToken: args.auth.token,
+      workspaceId: args.workspaceId,
+      lodyMachineId: args.machineId,
+      ...(wakeOptions.requesterUserId !== undefined
+        ? { requesterUserId: wakeOptions.requesterUserId }
+        : {}),
+      ...(wakeOptions.localProjectId !== undefined
+        ? { localProjectId: wakeOptions.localProjectId }
+        : {}),
+      callerObservedOffline,
+    });
+  const callEnsureAwake = (callerObservedOffline: boolean) => {
+    const memo = wakeOptions.memo;
+    if (!memo) return runEnsureAwake(callerObservedOffline);
+    let pending = memo.get(args.machineId);
+    if (!pending) {
+      pending = runEnsureAwake(callerObservedOffline);
+      memo.set(args.machineId, pending);
+    }
+    return pending;
+  };
+  if (presence === 'offline') {
+    if (rawHostType === 'user' || !args.auth.token || !LODY_AUTH_URL) {
+      throw new MachineOfflineError({ machineId: args.machineId });
+    }
+    let wakeResult: EnsureCloudMachineAwakeForCliResult | null;
+    try {
+      wakeResult = await callEnsureAwake(true);
+    } catch (error) {
+      if (isCloudMachineWakeAuthorizationError(error)) {
+        throw error;
+      }
+      throw new MachineOfflineError({
+        machineId: args.machineId,
+        ...(rawHostType === 'cloud'
+          ? { detail: `Cloud Machine wake failed: ${formatErrorMessage(error)}` }
+          : {}),
+      });
+    }
+    if (wakeResult?.kind === 'cloud_machine' && wakeResult.wakeable) {
+      return 'unknown';
+    }
+    throw new MachineOfflineError({
+      machineId: args.machineId,
+      ...(wakeResult?.kind === 'cloud_machine'
+        ? { detail: `Cloud Machine is not wakeable (${wakeResult.lifecycleState})` }
+        : {}),
+    });
+  }
+  if (rawHostType === 'cloud' && args.auth.token && LODY_AUTH_URL) {
+    try {
+      await callEnsureAwake(false);
+    } catch (error) {
+      getLogger('session').warn(
+        `[session] Best-effort Cloud Machine wake failed for ${args.machineId}: ${formatErrorMessage(error)}`
+      );
+    }
+  }
   return presence;
 }
 
@@ -4125,12 +4230,23 @@ async function resolveCreateContext(args: {
     machineId: targetMachine.id,
     requester: args.requester,
   });
-  if (args.skipMachineAvailabilityCheck !== true) {
+  if (
+    args.skipMachineAvailabilityCheck !== true &&
+    args.options.cloudMachineWakeSatisfied !== true
+  ) {
+    const wakeLocalProjectId =
+      parentSession?.project?.kind === 'local'
+        ? parentSession.project.localProjectId
+        : normalizedLocalProject;
     await ensureTargetMachineNotOffline({
       auth: args.auth,
       workspaceId,
       machineId: targetMachine.id,
       manager: args.manager,
+      wakeCloudMachine: {
+        requesterUserId,
+        ...(wakeLocalProjectId ? { localProjectId: wakeLocalProjectId } : {}),
+      },
     });
   }
   const agentConfig = await resolveAgentConfigForCreate({
@@ -4882,6 +4998,7 @@ export async function validateSessionChatTarget(args: {
   requesterUserIdOverride?: string;
   delegatedRequester?: DelegatedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -4895,6 +5012,7 @@ export async function validateSessionChatTarget(args: {
     sessionId: args.sessionId,
     requester,
     workspaceMetaPrewriteSatisfied: args.workspaceMetaPrewriteSatisfied,
+    wakeMemo: args.wakeMemo,
   });
 }
 
@@ -4905,6 +5023,7 @@ async function validateSessionChatTargetForRequester(args: {
   sessionId: SessionId;
   requester: ResolvedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   let needsMetaSync = args.workspaceMetaPrewriteSatisfied !== true;
   if (needsMetaSync) {
@@ -4943,6 +5062,13 @@ async function validateSessionChatTargetForRequester(args: {
     workspaceId: args.workspace.id as WorkspaceId,
     machineId: session.machineId,
     manager: args.manager,
+    wakeCloudMachine: {
+      requesterUserId: args.requester.userId,
+      ...(session.project?.kind === 'local'
+        ? { localProjectId: session.project.localProjectId }
+        : {}),
+      ...(args.wakeMemo ? { memo: args.wakeMemo } : {}),
+    },
   });
   return session;
 }
