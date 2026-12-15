@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-fn random_uuid_v4() -> String {
+pub(crate) fn random_uuid_v4() -> String {
     let mut b = [0u8; 16];
     if let Err(err) = getrandom::fill(&mut b) {
         return format!("fallback-{err:?}");

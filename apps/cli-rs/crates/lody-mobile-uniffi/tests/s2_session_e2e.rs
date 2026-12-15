@@ -764,19 +764,14 @@ fn real_repo_engine_s2_uniffi_session_projection_paging_detail_and_lifecycle() {
     assert_eq!(live_res.state, SessionLiveState::Unknown);
     assert_eq!(live_res.reason, Some(SessionLiveReason::MachineOffline));
 
-    // 6. Verify S3-S5 methods remain strictly fail-closed
-    for s3 in [
-        "sendTurn",
-        "controlTurn",
-        "respondPermission",
-        "createSession",
-    ] {
+    // 6. Verify S5 methods remain strictly fail-closed
+    for s5 in ["listDir", "readFile", "schedules", "remoteSettings"] {
         let err = client
-            .runtime_call(s3.to_string(), "{}".to_string())
-            .expect_err("S3-S5 must remain fail closed");
+            .runtime_call(s5.to_string(), "{}".to_string())
+            .expect_err("S5 must remain fail closed");
         assert!(
             matches!(err, MobileClientError::Failed { ref code, .. } if code == "unsupported_method"),
-            "expected unsupported_method for {s3}, got {err:?}"
+            "expected unsupported_method for {s5}, got {err:?}"
         );
     }
 

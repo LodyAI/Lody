@@ -48,6 +48,7 @@ struct RuntimeState {
     active_workspace: Option<WorkspaceId>,
     auth_registered_namespaces: BTreeSet<WorkspaceId>,
     observers: BTreeMap<WorkspaceId, WorkspaceObserverHandles>,
+    title_gen_cancels: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
 }
 
 /// Shared L2 client runtime implementing [`LodyClientPort`] over [`loro_repo_client::RepoClient`].
@@ -194,6 +195,44 @@ impl LodyClientRuntime {
     /// Returns a cloned snapshot of the materialized projection for `workspace_id`.
     pub fn projection_snapshot(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceProjection> {
         self.projections.read().get(workspace_id).cloned()
+    }
+
+    pub(crate) fn host_bridge_ref(&self) -> &Arc<dyn ClientHostBridge> {
+        &self.host_bridge
+    }
+
+    pub(crate) fn clock_ref(&self) -> &Arc<dyn ClockPort> {
+        &self.clock
+    }
+
+    pub(crate) fn remote_streams_configured(&self) -> bool {
+        let guard = self.state.lock();
+        guard.start_config.as_ref().is_some_and(|cfg| {
+            !cfg.read_only_offline && cfg.server_profile.streams_sync_url().is_some()
+        })
+    }
+
+    pub(crate) fn begin_title_gen(&self, key: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let prev = self
+            .state
+            .lock()
+            .title_gen_cancels
+            .insert(key.to_string(), tx);
+        if let Some(old_tx) = prev
+            && old_tx.send(true).is_err()
+        {}
+        rx
+    }
+
+    pub(crate) fn cancel_title_gen(&self, key: &str) {
+        if let Some(tx) = self.state.lock().title_gen_cancels.remove(key)
+            && tx.send(true).is_err()
+        {}
+    }
+
+    pub(crate) fn finish_title_gen(&self, key: &str) {
+        self.state.lock().title_gen_cancels.remove(key);
     }
 
     /// Executes a unified `runtime` JSON-RPC method (`hello`, `ping`, `capabilities`, etc.).

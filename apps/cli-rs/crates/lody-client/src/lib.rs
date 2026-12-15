@@ -21,6 +21,7 @@ mod rooms;
 pub mod runtime;
 mod runtime_s1;
 mod runtime_s2;
+mod runtime_s3_s4;
 mod session_sync;
 pub mod today;
 

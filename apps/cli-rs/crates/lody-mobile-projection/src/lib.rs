@@ -10,8 +10,11 @@ pub mod catalog;
 pub mod publication;
 pub mod roost_history;
 pub mod s1;
+pub mod s3_s4;
 pub mod session;
 pub mod session_items;
+
+pub use s3_s4::*;
 
 pub use catalog::{
     AgentQuota, AgentUsage, AgentUsageConfig, Catalog, CatalogLabels, ContextWindowUsage, FlockRow,

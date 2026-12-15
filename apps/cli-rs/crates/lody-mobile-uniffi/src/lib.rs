@@ -2987,8 +2987,8 @@ mod tests {
         assert_eq!(caps["workspaceId"], json!("ws-ev-1"));
 
         let err = client
-            .runtime_call("sendTurn".to_string(), "{}".to_string())
-            .expect_err("sendTurn must fail closed");
+            .runtime_call("listDir".to_string(), "{}".to_string())
+            .expect_err("listDir must fail closed");
         assert!(matches!(
             err,
             MobileClientError::Failed { ref code, .. } if code == "unsupported_method"
