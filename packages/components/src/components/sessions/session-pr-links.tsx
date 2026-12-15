@@ -13,7 +13,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@/ui/menu';
 import { toast } from '@/lib/toast';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { openExternalUrl } from '@/lib/native-browser';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import {
@@ -126,6 +126,7 @@ export function SessionPullRequestLinksPanel({
   onOpen,
   onUnlink,
 }: SessionPullRequestLinksProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const reasonText = {
     checking: t('sessions.prLinks.checking', 'Checking with GitHub…'),

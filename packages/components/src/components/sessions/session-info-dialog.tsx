@@ -10,7 +10,7 @@ import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { toast } from '@/lib/toast';
 import { Menu } from '@/ui/menu';
@@ -134,6 +134,7 @@ export function SessionInfoDialog({
   owner,
   t,
 }: SessionInfoDialogProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const copyLabel = t('sessions.infoCard.copy', 'Copy');
   const copyButton = (value: string, label: string, copiedMessage: string) => (
     <Button

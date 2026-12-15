@@ -35,7 +35,7 @@ import { activeWorkspaceRuntimeAtom, userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { machineOnlineStatusAtomFamily } from '@/atoms/presence';
-import { readTextFromClipboard, writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { toast } from '@/lib/toast';
 import { usePopupWindow } from '@/lib/popup-window-portal';
@@ -522,6 +522,7 @@ function InputDialog(p: {
   onClose: () => void;
   onSubmit: (k: 'text' | 'url', v: string) => Promise<boolean> | void;
 }) {
+  const { readTextFromClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const ti = (k: string, v?: Record<string, unknown>) => t(`sessions.iosSimulator.input.${k}`, v);
   const fieldId = useId();
@@ -1223,6 +1224,7 @@ export const SessionIosSimulatorPanel = (props: PanelProps) => (
 );
 
 function PanelController(p: PanelProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const {
     session,
     platform = 'ios',

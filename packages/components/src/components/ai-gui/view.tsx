@@ -37,7 +37,7 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import {
   type ComponentPropsWithoutRef,
   type ComponentType,
@@ -5539,6 +5539,7 @@ const ChatFailedNoticeView = ({
   capacityRetry?: CapacityRetryControl;
   inTurn?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(sessionMeta?.agentConfigId));
@@ -6342,6 +6343,7 @@ const UserMessageRowView = ({
    *  surfaces that cannot resolve mentions (share page, tour). */
   editMentionContext?: UserMessageEditMentionContext;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const { copyContext, forkForEdit } = useContext(SessionChatActionContext);
   const draftSource = useContext(ForkDraftSourceContext);
@@ -6461,7 +6463,7 @@ const UserMessageRowView = ({
 
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [hasTextContent, message.items, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasTextContent, message.items, copyWorkspaceId]);
 
   const handlePin = useCallback(() => {
     if (!pinCtx) return;
@@ -8069,6 +8071,7 @@ export const AssistantTurnFooter = ({
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t, i18n } = useTranslation();
   const { copyContext } = useContext(SessionChatActionContext);
   const isMobile = useIsMobile();
@@ -8128,7 +8131,7 @@ export const AssistantTurnFooter = ({
     if (!ok) return;
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [hasCopyableText, textContent, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasCopyableText, textContent, copyWorkspaceId]);
 
   return (
     <div {...stylex.props(viewStyles.columnGap1)}>
@@ -10737,6 +10740,7 @@ const PlanPanel = ({
   /** The plan is still being written. */
   isStreaming?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const plan = { markdown, status: isStreaming ? ('delta' as const) : ('completed' as const) };
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const handleAgentFileLinkClick = useCallback(
@@ -10753,7 +10757,7 @@ const PlanPanel = ({
     if (!ok) return;
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [plan.markdown, copyWorkspaceId]);
+  }, [writeTextToClipboard, plan.markdown, copyWorkspaceId]);
 
   /* A plan is long by nature and it now sits near the TOP of its turn, above the
      work it produced — unclamped it would push everything that happened after it

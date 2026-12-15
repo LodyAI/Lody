@@ -16,7 +16,7 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, type TestContext, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
 import {
   SessionFileContentView,
@@ -46,7 +46,10 @@ import { lodyPresenceStatesAtom, lodyPresenceSyncStateAtom } from '../src/atoms/
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 
 import { Tooltip } from '@lody/ui/tooltip';
-import { writeTextToClipboard } from '../src/lib/clipboard';
+import { useSessionFileActions } from '../src/hooks/use-session-file-actions';
+import { SessionFileActionsMenu } from '../src/components/sessions/session-file-actions-menu';
+import { DiffFileHeaderActions } from '../src/ui/diff-viewer/diff-file-header-actions';
+import { DetachedPanelWindowPortal } from '../src/components/sessions/side-panel/detached-panel-window';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 
 const i18n = createTestI18n();
@@ -56,9 +59,37 @@ vi.mock('@tanstack/react-router', async (importOriginal) => ({
   useRouter: () => ({ navigate: vi.fn() }),
 }));
 
-vi.mock('../src/lib/clipboard', () => ({
-  writeTextToClipboard: vi.fn(async () => true),
-}));
+function createClipboard() {
+  return {
+    text: '',
+    async writeText(text: string) {
+      this.text = text;
+    },
+  };
+}
+
+const mainClipboard = createClipboard();
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+beforeAll(() => {
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: mainClipboard });
+});
+afterAll(() => {
+  if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+  else Reflect.deleteProperty(navigator, 'clipboard');
+});
+
+function createPanelWindow(onTestFinished: TestContext['onTestFinished']) {
+  const frame = document.createElement('iframe');
+  document.body.appendChild(frame);
+  onTestFinished(() => frame.remove());
+  const popup = frame.contentDocument!.defaultView!;
+  popup.focus = () => {};
+  const clipboard = createClipboard();
+  Object.defineProperty(popup.navigator, 'clipboard', { value: clipboard });
+  const button = (label: string) =>
+    popup.document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+  return { popup, clipboard, button };
+}
 
 const saveBytesAsFile = vi.fn(async (..._args: unknown[]) => ({ saved: true }));
 vi.mock('../src/lib/download-file', () => ({
@@ -165,7 +196,7 @@ afterEach(() => {
   monacoMockState.emitInitialContentChange = false;
   monacoMockState.onContentChange = undefined;
   monacoMockState.readOnly = undefined;
-  vi.mocked(writeTextToClipboard).mockClear();
+  mainClipboard.text = '';
   sharedCodeCollabTextState = createCodeCollabSessionFileProviderTextState();
   delete window.__LODY_ELECTRON__;
   delete window.ipc;
@@ -890,7 +921,7 @@ describe('SessionFileContentView', () => {
         );
         expect(guide).toBeDefined();
         await act(async () => guide!.click());
-        expect(vi.mocked(writeTextToClipboard).mock.lastCall?.[0]).toBe('./guide.md');
+        expect(mainClipboard.text).toBe('./guide.md');
         expect(destinations).toEqual([uri, 'lody://session/legacy-target', actionUri, scheduleUri]);
         expect(
           view.querySelector('a[href="https://example.com/guide"]')?.getAttribute('target')
@@ -989,12 +1020,92 @@ describe('SessionFileContentView', () => {
       view.querySelector<HTMLButtonElement>('button[aria-label="Copy full Markdown"]')?.click();
     });
     await flushMicrotasks();
-    expect(writeTextToClipboard).toHaveBeenLastCalledWith(markdown);
+    expect(mainClipboard.text).toBe(markdown);
 
+    mainClipboard.text = '';
     await rerender(renderView(1));
     await flushMicrotasks();
-    expect(writeTextToClipboard).toHaveBeenCalledTimes(2);
-    expect(writeTextToClipboard).toHaveBeenLastCalledWith(markdown);
+    expect(mainClipboard.text).toBe(markdown);
+  });
+
+  it('uses the window showing the file menu and diff even when the opener built the actions', async ({
+    onTestFinished,
+  }) => {
+    const { popup, clipboard, button } = createPanelWindow(onTestFinished);
+    function Opener() {
+      const { menuItems } = useSessionFileActions({ session });
+      return (
+        <DetachedPanelWindowPortal
+          target={{ host: 'browser', popup }}
+          title="Changes"
+          onDockBack={() => {}}
+          moreSlot={<SessionFileActionsMenu filePath="docs/readme.md" items={menuItems} />}
+        >
+          <DiffFileHeaderActions path="src/changed.ts" />
+        </DetachedPanelWindowPortal>
+      );
+    }
+    await render(<Opener />);
+    await act(async () => button('Copy file path').click());
+    expect(clipboard.text).toBe('src/changed.ts');
+    await act(async () => button('File actions').click());
+    const copy = [...popup.document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === 'Copy relative path'
+    );
+    expect(copy).toBeDefined();
+    await act(async () => copy!.click());
+    expect(clipboard.text).toBe('docs/readme.md');
+    expect(mainClipboard.text).toBe('');
+  });
+
+  it('copies full Markdown through the detached window, including selection fallback', async ({
+    onTestFinished,
+  }) => {
+    const { popup, clipboard, button } = createPanelWindow(onTestFinished);
+    const markdown =
+      '# Detached\n\n**Full source**\n\n| Key | Value |\n| --- | --- |\n| name | Lody |';
+    const fileProvider = createFakeSessionFileProvider({
+      files: [{ path: 'README.md', kind: 'text', sourceState: 'live-readonly' }],
+      snapshots: { 'README.md': { kind: 'text', text: markdown } },
+    });
+    await render(
+      <DetachedPanelWindowPortal
+        target={{ host: 'browser', popup }}
+        title="README.md"
+        onDockBack={() => {}}
+      >
+        <SessionFileContentView
+          sessionId={session.id}
+          session={session}
+          filePath="README.md"
+          fileProvider={fileProvider}
+        />
+      </DetachedPanelWindowPortal>
+    );
+    await flushMicrotasks();
+    const table = button('Copy table');
+    await act(async () => table.click());
+    expect(clipboard.text).toBe('| Key | Value |\n| --- | --- |\n| name | Lody |');
+    const copy = button('Copy full Markdown');
+    await act(async () => copy.click());
+    expect(clipboard.text).toBe(markdown);
+    expect(mainClipboard.text).toBe('');
+
+    clipboard.text = '';
+    clipboard.writeText = async () => {
+      throw new Error('Clipboard unavailable');
+    };
+    popup.document.execCommand = (command) => {
+      const field = popup.document.querySelector('textarea:focus');
+      if (command !== 'copy' || !field) return false;
+      const { value, selectionStart, selectionEnd } = field as HTMLTextAreaElement;
+      clipboard.text = value.slice(selectionStart, selectionEnd);
+      return true;
+    };
+    await act(async () => copy.click());
+    expect(clipboard.text).toBe(markdown);
+    expect(popup.document.querySelector('textarea')).toBeNull();
+    expect(mainClipboard.text).toBe('');
   });
 
   it('uses the native selectable text surface for Markdown source on mobile', async () => {
@@ -1144,7 +1255,7 @@ describe('SessionFileContentView', () => {
         view.querySelector<HTMLButtonElement>('button[aria-label="Copy full Markdown"]')?.click();
       });
       await flushMicrotasks();
-      expect(writeTextToClipboard).toHaveBeenLastCalledWith(editedMarkdown);
+      expect(mainClipboard.text).toBe(editedMarkdown);
     }
   );
 

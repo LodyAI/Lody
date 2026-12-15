@@ -17,7 +17,7 @@ import * as stylex from '@stylexjs/stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
 import { conversation } from '@lody/views/conversation/tokens.stylex';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { useMarkdownCodeTokens, type MarkdownCodeToken } from './markdown-code-highlight';
 
 export type MarkdownCodeBlockProps = {
@@ -187,6 +187,7 @@ export function CodeBlockContainer({
 }
 
 export function CodeBlockCopyButton({ code }: { code: string }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timeoutRef = useRef(0);

@@ -6,7 +6,7 @@ import { activeWorkspaceRuntimeAtom, userAtom } from '@/atoms';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { machineOnlineStatusAtomFamily } from '@/atoms/presence';
 import { toast } from '@/lib/toast';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { openExternalUrl } from '@/lib/native-browser';
@@ -146,6 +146,7 @@ export function SessionBrowserPanel(props: PanelProps) {
 }
 
 function SessionBrowserPanelController(props: PanelProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const {
     session,
     instanceId,

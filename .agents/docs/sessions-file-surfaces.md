@@ -261,7 +261,9 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   return to read-only without discarding drafts; pending saves and conflicts stay
   actionable in either mode. Desktop viewers retain their existing editing default.
 - Markdown file viewers copy the latest complete source text (including unsaved
-  editor changes) from the top toolbar. On mobile, source mode uses the native
+  editor changes) from the top toolbar. Detached previews use the popup window
+  for both the Clipboard API and the selection fallback so the copy runs in the
+  focused document. On mobile, source mode uses the native
   text surface instead of Monaco so long-press keeps the OS selection menu;
   rendered Markdown is selectable through `MarkdownRenderer`'s
   `data-text-selectable` marker.

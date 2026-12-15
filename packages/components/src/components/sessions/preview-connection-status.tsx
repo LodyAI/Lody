@@ -10,7 +10,7 @@ import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { toast } from '@/lib/toast';
 import { PreviewDisconnectButton } from './preview-disconnect-button';
 
@@ -161,6 +161,7 @@ const isRebuild = (k: Kind) =>
   k === 'expired' || k === 'closed' || k === 'failed' || k === 'inactive';
 
 function StatusBody(p: PreviewConnectionStatusProps & { centered?: boolean; hideFacts?: boolean }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { centered, hideFacts, hidePopoverActions: hideActions } = p;
   const { t } = useTranslation();
   const [copyFeedback, setCopyFeedback] = useState<{
