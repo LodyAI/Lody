@@ -1147,65 +1147,42 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         .unwrap()
         .expect("expected seeded executable registry row");
 
-    // 1) Peer-owned and invalid gates (non-empty mcpServerIds, github project, extra agent fields,
-    //    malformed own_session without epoch, or message on non-once trigger) must reject with
-    //    Unavailable and zero writes while keeping the executable interval schedule intact.
-    let mut github_project_edit = executable_draft.clone();
-    github_project_edit["project"] = json!({
-        "kind": "github",
-        "repoFullName": "lodyai/lody",
-        "branch": "main"
+    // 1) Unsupported fields (agent.memory) must reject with Unavailable and zero writes while
+    //    keeping the executable interval schedule intact.
+    let mut agent_memory_edit = executable_draft.clone();
+    agent_memory_edit["agent"] = json!({
+        "agentConfigId": "agent_codex",
+        "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
     });
 
-    let mut agent_extra_edit = executable_draft.clone();
-    agent_extra_edit["agent"] =
-        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
-
-    let mut non_empty_mcp_edit = executable_draft.clone();
-    non_empty_mcp_edit["mcpServerIds"] = json!(["mcp_exec_1"]);
-
-    let mut bad_own_sess_edit = executable_draft.clone();
-    bad_own_sess_edit["destination"] = json!({ "kind": "own_session" });
-
-    let mut bad_proj_edit = executable_draft.clone();
-    bad_proj_edit["project"] = json!({
-        "kind": "github",
-        "repoFullName": "lodyai/lody",
-        "branch": "main"
-    });
-    for (req_id, bad_draft) in [
-        ("req_edit_github_proj", bad_proj_edit),
-        ("req_edit_agent", agent_extra_edit),
-        ("req_edit_non_empty_mcp", non_empty_mcp_edit),
-    ] {
-        assert_eq!(
-            repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable,
-            "ineligible edit {req_id} must fail closed"
-        );
-        let Ok(RpcResult::DocSnapshot {
-            value: doc_after_wire,
-            ..
-        }) = hub.engine().execute(ClientRequest::DocRead {
-            namespace: ws.0.clone(),
-            room: RoomKey::doc("schedule-sched_exec_1"),
-            path: WirePath(Default::default()),
-        })
-        else {
-            panic!("expected doc to remain readable after {req_id}");
-        };
-        assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
-        let row_after = hub
-            .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
-            .unwrap()
-            .expect("expected registry row to remain readable");
-        assert_eq!(row_after, row_before);
-        let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
-        assert_eq!(still_exec.len(), 1);
-        assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
-    }
+    let (req_id, bad_draft) = ("req_edit_agent_memory", agent_memory_edit.clone());
+    assert_eq!(
+        repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable,
+        "ineligible edit {req_id} must fail closed"
+    );
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_after_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_exec_1"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected doc to remain readable after {req_id}");
+    };
+    assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
+    let row_after = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+        .unwrap()
+        .expect("expected registry row to remain readable");
+    assert_eq!(row_after, row_before);
+    let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(still_exec.len(), 1);
+    assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
 
     // 2) Title-only edit preserves execution eligibility: succeeds and stays in list_ts_executable_schedules.
     let mut title_only_edit = executable_draft.clone();
@@ -1242,10 +1219,7 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
     );
     assert_eq!(exec_after_title[0].record.activation_id, "req_edit_title");
 
-    // 3) Paused schedule can still be edited into non-executable forms (modeId, etc.) and stays paused.
-    let mut paused_non_exec_edit = executable_draft.clone();
-    paused_non_exec_edit["agent"] =
-        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
+    // 3) Paused schedule can still be edited into non-executable forms (agent.memory) and stays paused.
     clock.advance_ms(1_000);
     assert!(
         repo.pause_schedule(&ws, None, &owner, "sched_exec_1", "req_pause_exec")
@@ -1256,12 +1230,12 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         &ws,
         &owner,
         "sched_exec_1",
-        "req_paused_mode",
-        &paused_non_exec_edit,
+        "req_paused_memory",
+        &agent_memory_edit,
     )
     .unwrap();
-    let paused_mode = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
-    assert!(!paused_mode.enabled);
+    let paused_memory = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(!paused_memory.enabled);
     assert!(
         repo.list_ts_executable_schedules(&ws, 10, 0)
             .unwrap()
@@ -1477,32 +1451,15 @@ fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
         assert_eq!(exec.len(), 1);
         assert_eq!(exec[0].record.activation_id, "req_resume_b2");
 
-        // 4) Negative gates: unsupported fields (non-empty mcpServerIds, modeId, github project,
-        //    malformed own_session) / cloud / e2ee / unregistered owner fail closed with zero
-        //    partial writes on both create and paused resume.
-        let mut non_empty_mcp_draft = executable_draft.clone();
-        non_empty_mcp_draft["mcpServerIds"] = json!(["mcp_a"]);
-        let mut mode_draft = executable_draft.clone();
-        mode_draft["agent"] =
-            json!({ "agentConfigId": "agent_codex", "modeId": "agent-full-access" });
-        let mut model_draft = executable_draft.clone();
-        model_draft["agent"] = json!({ "agentConfigId": "agent_codex", "modelId": "gpt-5" });
-        let mut github_proj_draft = executable_draft.clone();
-        github_proj_draft["project"] = json!({
-            "kind": "github",
-            "repoFullName": "lodyai/lody",
-            "branch": "main"
+        // 4) Negative gates: unsupported fields (agent.memory) / cloud / e2ee / unregistered owner
+        //    fail closed with zero partial writes on both create and paused resume.
+        let mut memory_draft = executable_draft.clone();
+        memory_draft["agent"] = json!({
+            "agentConfigId": "agent_codex",
+            "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
         });
 
-        for (idx, bad_draft) in [
-            non_empty_mcp_draft,
-            mode_draft,
-            model_draft,
-            github_proj_draft,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, bad_draft) in [memory_draft].into_iter().enumerate() {
             let sid = format!("sched_bad_sub_{idx}");
             assert_eq!(
                 repo.create_schedule(&ws, &owner, &sid, &format!("r_bad_{idx}"), &bad_draft)
@@ -2450,4 +2407,192 @@ fn ts_schedule_create_edit_request_run_supports_own_existing_manual_and_message(
             .kind,
         PortErrorKind::NotFound
     );
+}
+
+#[test]
+fn cloud_machine_schedule_mutations_enforce_capabilities_and_allow_human_target() {
+    use lody_ports::{ErrorCode, ScheduleRepoPort as _, VirtualClock};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let user_mid = MachineId("m_user_origin".to_string());
+    let cloud_mid = MachineId("m_cloud_target".to_string());
+    let stale_cloud_mid = MachineId("m_cloud_stale".to_string());
+    let foreign_user_mid = MachineId("m_foreign_user".to_string());
+    let ws = &WorkspaceId("ws_cloud_engine_1".to_string());
+    let owner = UserId("user_human_1".to_string());
+
+    std::fs::write(
+        data_dir.join("credentials.json"),
+        json!({
+            "token": "tok_cloud_test",
+            "user": { "id": owner.0 },
+            "machine": { "machineId": user_mid.0 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("local-identity.json"),
+        json!({ "userId": owner.0 }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("workspace-catalog.json"),
+        json!({
+            "identity": { "userId": owner.0 },
+            "machine": { "machineId": user_mid.0 },
+            "workspaces": [{ "workspaceId": ws.0, "slug": "cloud-ws", "role": "owner", "state": "active" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let hub = Arc::new(LoroEngineHub::open_dir(&data_dir, user_mid.clone()).unwrap());
+    let meta_room = RoomKey::meta();
+    let u_doc = format!("machine-{}", user_mid.0);
+    hub.flock_put(ws, &meta_room, &["e", &u_doc], &json!(true))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &u_doc, "ownerUserId"],
+        &json!(owner.0),
+    )
+    .unwrap();
+    hub.flock_put(ws, &meta_room, &["m", &u_doc, "hostType"], &json!("user"))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &u_doc, "protocolCapabilities"],
+        &json!({ "schedules": 3 }),
+    )
+    .unwrap();
+
+    let c_doc = format!("machine-{}", cloud_mid.0);
+    hub.flock_put(ws, &meta_room, &["e", &c_doc], &json!(true))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &c_doc, "ownerUserId"],
+        &json!(format!("svc_ws_{}", ws.0)),
+    )
+    .unwrap();
+    hub.flock_put(ws, &meta_room, &["m", &c_doc, "hostType"], &json!("cloud"))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &c_doc, "protocolCapabilities"],
+        &json!({ "schedules": 3, "managedCloudSchedules": 1 }),
+    )
+    .unwrap();
+
+    let sc_doc = format!("machine-{}", stale_cloud_mid.0);
+    hub.flock_put(ws, &meta_room, &["e", &sc_doc], &json!(true))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &sc_doc, "ownerUserId"],
+        &json!(format!("svc_ws_{}", ws.0)),
+    )
+    .unwrap();
+    hub.flock_put(ws, &meta_room, &["m", &sc_doc, "hostType"], &json!("cloud"))
+        .unwrap();
+    hub.flock_put(
+        ws,
+        &meta_room,
+        &["m", &sc_doc, "protocolCapabilities"],
+        &json!({ "schedules": 3 }),
+    )
+    .unwrap();
+
+    let f_doc = format!("machine-{}", foreign_user_mid.0);
+    hub.flock_put(ws, &meta_room, &["e", &f_doc], &json!(true))
+        .unwrap();
+    hub.flock_put(ws, &meta_room, &["m", &f_doc, "hostType"], &json!("user"))
+        .unwrap();
+
+    for mid in [&user_mid, &cloud_mid, &stale_cloud_mid] {
+        let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+        hub.flock_put(
+            ws,
+            &mf_room,
+            &["agentConfig", "agent_codex"],
+            &json!({
+                "id": "agent_codex",
+                "machineId": mid.0,
+                "name": "Codex",
+                "cliType": "codex",
+                "agentType": "codex",
+                "env": {}
+            }),
+        )
+        .unwrap();
+    }
+
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let cloud_draft = json!({
+        "title": "Cloud Sync Check",
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 300_000,
+            "anchorAt": "2026-04-12T00:00:00.000Z"
+        },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "new_session" },
+        "machineId": cloud_mid.0,
+        "agent": { "agentConfigId": "agent_codex" },
+        "prompt": "Check cloud health"
+    });
+    repo.create_schedule(ws, &owner, "sched_cloud_ok", "req_c_create", &cloud_draft)
+        .unwrap();
+
+    let rec = repo
+        .get_schedule(ws, "sched_cloud_ok")
+        .unwrap()
+        .expect("cloud schedule stored");
+    assert_eq!(rec.machine_id, cloud_mid);
+    assert_eq!(rec.author_user_id, owner);
+
+    // Pause, resume, and reassigning an enabled schedule back to the user machine succeed.
+    assert!(
+        repo.pause_schedule(ws, None, &owner, "sched_cloud_ok", "req_c_pause")
+            .unwrap()
+    );
+    assert!(
+        repo.resume_schedule(ws, &owner, "sched_cloud_ok", "req_c_resume")
+            .unwrap()
+    );
+    let mut moved_to_user = cloud_draft.clone();
+    moved_to_user["machineId"] = json!(user_mid.0);
+    repo.edit_schedule(ws, &owner, "sched_cloud_ok", "req_c_move", &moved_to_user)
+        .unwrap();
+    let moved_rec = repo.get_schedule(ws, "sched_cloud_ok").unwrap().unwrap();
+    assert_eq!(moved_rec.machine_id, user_mid);
+    assert!(moved_rec.enabled);
+
+    // Stale cloud machine without managedCloudSchedules >= 1 fails closed.
+    let mut stale_draft = cloud_draft.clone();
+    stale_draft["machineId"] = json!(stale_cloud_mid.0);
+    let err_stale = repo
+        .create_schedule(ws, &owner, "sched_cloud_stale", "req_c_stale", &stale_draft)
+        .unwrap_err();
+    assert_eq!(err_stale.kind, PortErrorKind::Unavailable);
+
+    // Remote user machine still returns MachineIdMismatch.
+    let mut foreign_draft = cloud_draft;
+    foreign_draft["machineId"] = json!(foreign_user_mid.0);
+    let err_foreign = repo
+        .create_schedule(ws, &owner, "sched_foreign", "req_c_foreign", &foreign_draft)
+        .unwrap_err();
+    assert_eq!(err_foreign.code(), ErrorCode::MachineIdMismatch);
 }

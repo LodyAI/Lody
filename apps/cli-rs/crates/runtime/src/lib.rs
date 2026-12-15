@@ -57,7 +57,9 @@ pub mod task_scope;
 mod text;
 mod title_generator;
 pub mod tonbo_hold;
+mod ts_schedule_cloud_wake;
 mod ts_schedule_e2ee_auth;
+mod ts_schedule_params;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
@@ -204,6 +206,7 @@ pub struct DaemonRuntime {
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
     launch_mode: String,
+    schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
     tonbo_hold: Arc<TonboHoldManager>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
@@ -315,9 +318,15 @@ impl DaemonRuntime {
             )
             .min(settling_timeout.max(Duration::from_millis(50))),
             launch_mode: "unknown".to_string(),
+            schedules_disabled_override: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tonbo_hold,
             owned_tokio,
         }
+    }
+
+    pub fn set_schedules_disabled(&self, disabled: bool) {
+        self.schedules_disabled_override
+            .store(disabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn tonbo_hold(&self) -> &Arc<TonboHoldManager> {

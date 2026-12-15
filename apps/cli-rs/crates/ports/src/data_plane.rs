@@ -676,6 +676,24 @@ pub trait ScheduleRepoPort: Send + Sync {
         request_id: &str,
     ) -> PortResult<bool>;
 
+    fn validate_schedule_draft(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _draft: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn has_ts_schedule_doc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     fn create_schedule(
         &self,
         _workspace_id: &WorkspaceId,

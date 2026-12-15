@@ -62,6 +62,40 @@ fn draft_local_project_id(draft: &Value) -> Option<LocalProjectId> {
         .map(|s| LocalProjectId(s.to_string()))
 }
 
+async fn verify_target_member_access(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    target_machine_id: Option<&str>,
+    author: &lody_app::UserId,
+    local_project_id: Option<LocalProjectId>,
+) -> PortResult<()> {
+    if let Some(mid) = target_machine_id
+        && crate::ts_schedule_cloud_wake::is_cloud_target_machine_for_runtime(
+            runtime,
+            workspace_id,
+            mid,
+        )
+    {
+        return crate::ts_schedule_cloud_wake::verify_cloud_requester_access(
+            runtime,
+            workspace_id,
+            mid,
+            author,
+            local_project_id,
+        )
+        .await;
+    }
+    if !verify_connected_schedule_member_access(runtime, workspace_id, author, local_project_id)
+        .await
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Schedules can run only for an authorized workspace member",
+        ));
+    }
+    Ok(())
+}
+
 impl DaemonRuntime {
     fn notify_schedule_change(&self, workspace_id: &WorkspaceId) {
         if let Some(wake) = self
@@ -149,11 +183,23 @@ impl DaemonRuntime {
         schedule_id: String,
         request_id: String,
     ) -> PortResult<AppResponse> {
+        let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
+        let valid_req = validate_schedule_identifier("requestId", &request_id)?;
+        crate::ts_schedule_cloud_wake::ensure_pause_allowed_for_cloud_target(
+            self,
+            &workspace_id,
+            caller,
+            invoking_session_id.as_ref(),
+            &valid_sched,
+        )?;
         let author = self
             .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
             .await?;
-        let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
-        let valid_req = validate_schedule_identifier("requestId", &request_id)?;
+        let target_machine_id = crate::ts_schedule_cloud_wake::read_schedule_machine_id(
+            self,
+            &workspace_id,
+            &valid_sched,
+        );
         if self.deps.backend.is_some() {
             match evaluate_ts_workspace_gate(self, &workspace_id) {
                 TsWorkspaceExecutionGate::ConnectedSyncPending => {
@@ -174,18 +220,55 @@ impl DaemonRuntime {
                         "schedule definition is still syncing and cannot be paused yet",
                     ));
                 }
-                TsWorkspaceExecutionGate::ConnectedReady { .. }
-                | TsWorkspaceExecutionGate::PureLocal { .. }
-                | TsWorkspaceExecutionGate::Blocked => {}
+                TsWorkspaceExecutionGate::ConnectedReady { .. } => {
+                    if let Some(mid) = target_machine_id.as_deref()
+                        && crate::ts_schedule_cloud_wake::is_cloud_target_machine_for_runtime(
+                            self,
+                            &workspace_id,
+                            mid,
+                        )
+                    {
+                        let local_project_id =
+                            self.schedule_row_local_project_id(&workspace_id, &valid_sched);
+                        crate::ts_schedule_cloud_wake::verify_cloud_requester_access(
+                            self,
+                            &workspace_id,
+                            mid,
+                            &author,
+                            local_project_id,
+                        )
+                        .await?;
+                    }
+                }
+                TsWorkspaceExecutionGate::PureLocal { .. } | TsWorkspaceExecutionGate::Blocked => {}
             }
         }
-        let changed = self.deps.schedule_repo.pause_schedule(
+        let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_pause_alarm(
+            self,
+            &workspace_id,
+            &author,
+            &valid_sched,
+        )
+        .await?;
+        let changed = match self.deps.schedule_repo.pause_schedule(
             &workspace_id,
             invoking_session_id.as_ref(),
             &author,
             &valid_sched,
             &valid_req,
-        )?;
+        ) {
+            Ok(changed) => changed,
+            Err(err) => {
+                crate::ts_schedule_cloud_wake::rollback_cloud_alarms(
+                    self,
+                    &workspace_id,
+                    &valid_sched,
+                    alarm_guard,
+                )
+                .await;
+                return Err(err);
+            }
+        };
         self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::SchedulePaused {
             schedule_id: valid_sched,
@@ -243,19 +326,16 @@ impl DaemonRuntime {
                         "Schedules can run only on a machine owned by the creator",
                     ));
                 }
-                if !verify_connected_schedule_member_access(
+                let target_machine_id =
+                    crate::ts_schedule_cloud_wake::extract_draft_machine_id(&draft);
+                verify_target_member_access(
                     self,
                     &workspace_id,
+                    target_machine_id.as_deref(),
                     &author,
                     draft_local_project_id(&draft),
                 )
-                .await
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Schedules can run only for an authorized workspace member",
-                    ));
-                }
+                .await?;
             }
             TsWorkspaceExecutionGate::ConnectedSyncPending => {
                 return Err(PortError::new(
@@ -270,13 +350,51 @@ impl DaemonRuntime {
                 ));
             }
         }
-        self.deps.schedule_repo.create_schedule(
+        self.deps.schedule_repo.validate_schedule_draft(
+            &workspace_id,
+            &author,
+            &valid_sched,
+            &draft,
+        )?;
+        if self.is_schedule_tombstoned_in_registry(&workspace_id, &valid_sched) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Schedule was deleted",
+            ));
+        }
+        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let alarm_guard = if crate::ts_schedule_cloud_wake::schedule_exists_in_store(
+            self,
+            &workspace_id,
+            &valid_sched,
+        ) {
+            crate::ts_schedule_cloud_wake::CloudAlarmSyncGuard::default()
+        } else {
+            crate::ts_schedule_cloud_wake::prepare_cloud_create_alarm(
+                self,
+                &workspace_id,
+                &valid_sched,
+                &draft,
+                now_ms,
+            )
+            .await?
+        };
+        if let Err(err) = self.deps.schedule_repo.create_schedule(
             &workspace_id,
             &author,
             &valid_sched,
             &valid_req,
             &draft,
-        )?;
+        ) {
+            crate::ts_schedule_cloud_wake::rollback_cloud_alarms(
+                self,
+                &workspace_id,
+                &valid_sched,
+                alarm_guard,
+            )
+            .await;
+            return Err(err);
+        }
         self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
@@ -332,19 +450,16 @@ impl DaemonRuntime {
                             "Schedules can run only on a machine owned by the creator",
                         ));
                     }
-                    if !verify_connected_schedule_member_access(
+                    let target_machine_id =
+                        crate::ts_schedule_cloud_wake::extract_draft_machine_id(&draft);
+                    verify_target_member_access(
                         self,
                         &workspace_id,
+                        target_machine_id.as_deref(),
                         &author,
                         draft_local_project_id(&draft),
                     )
-                    .await
-                    {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "Schedules can run only for an authorized workspace member",
-                        ));
-                    }
+                    .await?;
                 }
                 TsWorkspaceExecutionGate::ConnectedSyncPending => {
                     return Err(PortError::new(
@@ -360,13 +475,38 @@ impl DaemonRuntime {
                 }
             }
         }
-        self.deps.schedule_repo.edit_schedule(
+        self.deps.schedule_repo.validate_schedule_draft(
+            &workspace_id,
+            &author,
+            &valid_sched,
+            &draft,
+        )?;
+        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_edit_alarm(
+            self,
+            &workspace_id,
+            &author,
+            &valid_sched,
+            &draft,
+            now_ms,
+        )
+        .await?;
+        if let Err(err) = self.deps.schedule_repo.edit_schedule(
             &workspace_id,
             &author,
             &valid_sched,
             &valid_req,
             &draft,
-        )?;
+        ) {
+            crate::ts_schedule_cloud_wake::rollback_cloud_alarms(
+                self,
+                &workspace_id,
+                &valid_sched,
+                alarm_guard,
+            )
+            .await;
+            return Err(err);
+        }
         self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
@@ -451,19 +591,19 @@ impl DaemonRuntime {
                 }
                 let local_project_id =
                     self.schedule_row_local_project_id(&workspace_id, &valid_sched);
-                if !verify_connected_schedule_member_access(
+                let target_machine_id = crate::ts_schedule_cloud_wake::read_schedule_machine_id(
                     self,
                     &workspace_id,
+                    &valid_sched,
+                );
+                verify_target_member_access(
+                    self,
+                    &workspace_id,
+                    target_machine_id.as_deref(),
                     &author,
                     local_project_id,
                 )
-                .await
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Schedules can run only for an authorized workspace member",
-                    ));
-                }
+                .await?;
             }
             TsWorkspaceExecutionGate::ConnectedSyncPending => {
                 return Err(PortError::new(
@@ -489,12 +629,33 @@ impl DaemonRuntime {
                 ));
             }
         }
-        let _changed = self.deps.schedule_repo.resume_schedule(
+        let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().as_u64()).unwrap_or(0);
+        let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_resume_alarm(
+            self,
+            &workspace_id,
+            &author,
+            &valid_sched,
+            now_ms,
+        )
+        .await?;
+        let _changed = match self.deps.schedule_repo.resume_schedule(
             &workspace_id,
             &author,
             &valid_sched,
             &valid_req,
-        )?;
+        ) {
+            Ok(changed) => changed,
+            Err(err) => {
+                crate::ts_schedule_cloud_wake::rollback_cloud_alarms(
+                    self,
+                    &workspace_id,
+                    &valid_sched,
+                    alarm_guard,
+                )
+                .await;
+                return Err(err);
+            }
+        };
         self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
@@ -523,7 +684,10 @@ impl DaemonRuntime {
                 ));
             }
             match evaluate_ts_workspace_gate(self, &workspace_id) {
-                TsWorkspaceExecutionGate::ConnectedReady { .. } => {
+                TsWorkspaceExecutionGate::ConnectedReady {
+                    auth_user_id,
+                    is_service_principal,
+                } => {
                     if !self.is_schedule_tombstoned_in_registry(&workspace_id, &valid_sched)
                         && !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched)
                     {
@@ -531,6 +695,30 @@ impl DaemonRuntime {
                             PortErrorKind::Unavailable,
                             "schedule definition is still syncing and cannot be deleted yet",
                         ));
+                    }
+                    if !is_service_principal
+                        && auth_user_id == author.0
+                        && let Some(mid) = crate::ts_schedule_cloud_wake::read_schedule_machine_id(
+                            self,
+                            &workspace_id,
+                            &valid_sched,
+                        )
+                        && crate::ts_schedule_cloud_wake::is_cloud_target_machine_for_runtime(
+                            self,
+                            &workspace_id,
+                            &mid,
+                        )
+                    {
+                        let local_project_id =
+                            self.schedule_row_local_project_id(&workspace_id, &valid_sched);
+                        crate::ts_schedule_cloud_wake::verify_cloud_requester_access(
+                            self,
+                            &workspace_id,
+                            &mid,
+                            &author,
+                            local_project_id,
+                        )
+                        .await?;
                     }
                 }
                 TsWorkspaceExecutionGate::ConnectedSyncPending => {
@@ -547,9 +735,27 @@ impl DaemonRuntime {
                 }
             }
         }
-        self.deps
-            .schedule_repo
-            .delete_schedule(&workspace_id, &author, &valid_sched)?;
+        let alarm_guard = crate::ts_schedule_cloud_wake::prepare_cloud_delete_alarm(
+            self,
+            &workspace_id,
+            &author,
+            &valid_sched,
+        )
+        .await?;
+        if let Err(err) =
+            self.deps
+                .schedule_repo
+                .delete_schedule(&workspace_id, &author, &valid_sched)
+        {
+            crate::ts_schedule_cloud_wake::rollback_cloud_alarms(
+                self,
+                &workspace_id,
+                &valid_sched,
+                alarm_guard,
+            )
+            .await;
+            return Err(err);
+        }
         self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
@@ -634,19 +840,19 @@ impl DaemonRuntime {
                 }
                 let local_project_id =
                     self.schedule_row_local_project_id(&workspace_id, &valid_sched);
-                if !verify_connected_schedule_member_access(
+                let target_machine_id = crate::ts_schedule_cloud_wake::read_schedule_machine_id(
                     self,
                     &workspace_id,
+                    &valid_sched,
+                );
+                verify_target_member_access(
+                    self,
+                    &workspace_id,
+                    target_machine_id.as_deref(),
                     &author,
                     local_project_id,
                 )
-                .await
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Schedules can run only for an authorized workspace member",
-                    ));
-                }
+                .await?;
             }
             TsWorkspaceExecutionGate::ConnectedSyncPending => {
                 return Err(PortError::new(

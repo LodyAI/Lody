@@ -14,6 +14,8 @@ pub(crate) mod ts_schedule_auth;
 mod ts_schedule_exec;
 #[path = "ts_schedule_messages.rs"]
 pub(crate) mod ts_schedule_messages;
+#[path = "ts_schedule_validation.rs"]
+mod ts_schedule_validation;
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, TxId, WirePatch, WirePath, WritePrecondition};
@@ -1462,6 +1464,27 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             &request_id,
             (flock_tx_id, &flock_val),
         )
+    }
+
+    fn validate_schedule_draft(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        draft: &Value,
+    ) -> PortResult<()> {
+        let valid_sched = validate_schedule_identifier("scheduleId", schedule_id)?;
+        self.preflight_draft_for_target(workspace_id, author, &valid_sched, draft)
+    }
+
+    fn has_ts_schedule_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<bool> {
+        Ok(self
+            .doc_read_with_tx(workspace_id, &schedule_doc_room(schedule_id))?
+            .is_some())
     }
 
     fn create_schedule(

@@ -1,7 +1,10 @@
+use super::ts_schedule_validation::{
+    is_safe_schedule_agent_spec, is_safe_schedule_mcp_server_ids, is_safe_schedule_project_ref,
+};
 use super::{
     EngineScheduleRepo, ParsedTsScheduleDoc, TsScheduleRegistryRow, json_as_i64, json_as_u64,
     non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc, schedule_doc_room,
-    schedule_registry_room, trimmed_non_empty_str, ts_doc_matches_registry_row,
+    schedule_registry_room, ts_doc_matches_registry_row,
 };
 use crate::hub::LoroEngineHub;
 use crate::schedules::ts_schedule_messages::{
@@ -323,32 +326,37 @@ pub(super) fn verify_plaintext_ts_origin(
             "Target machine is deleted",
         ));
     }
-    if let Some(host_type) = fields.get("hostType")
-        && host_type.as_str() != Some("user")
-    {
-        return Err(unavailable());
-    }
+    let host_type = fields.get("hostType").and_then(Value::as_str);
     let meta_owner = non_empty_str(fields.get("ownerUserId")).ok_or_else(|| {
         PortError::new(
             PortErrorKind::Unavailable,
             "local machine owner is not registered",
         )
     })?;
-    if meta_owner != expected_uid || author.0 != expected_uid {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "Schedules can run only on a machine owned by the creator",
-        ));
+    let is_cloud = host_type == Some("cloud");
+    if is_cloud {
+        let svc_uid = format!("svc_ws_{}", workspace_id.0);
+        if workspace_id.0.is_empty()
+            || expected_uid != svc_uid
+            || meta_owner != svc_uid
+            || author.0.trim().is_empty()
+            || author.0 == svc_uid
+        {
+            return Err(unavailable());
+        }
+    } else {
+        if host_type.is_some_and(|kind| kind != "user") {
+            return Err(unavailable());
+        }
+        if meta_owner != expected_uid || author.0 != expected_uid {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Schedules can run only on a machine owned by the creator",
+            ));
+        }
     }
 
     Ok(())
-}
-
-fn is_safe_agent_only_config_id(val: Option<&Value>) -> bool {
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return false;
-    };
-    obj.len() == 1 && non_empty_str(obj.get("agentConfigId")).is_some()
 }
 
 fn is_safe_misfire_policy(val: Option<&Value>) -> bool {
@@ -377,54 +385,13 @@ fn is_safe_retry_policy(val: Option<&Value>) -> bool {
             .is_some_and(|v| (1..=86_400_000).contains(&v))
 }
 
-fn is_safe_project_ref(row: &TsScheduleRegistryRow, val: Option<&Value>) -> bool {
-    let Some(project_val) = val else {
-        return row.project_kind.is_none() && row.project_key.is_none();
-    };
-    let Some(obj) = project_val.as_object() else {
-        return false;
-    };
-    if obj.get("kind").and_then(Value::as_str) != Some("local") {
-        return false;
-    }
-    const ALLOWED_LOCAL_PROJECT_KEYS: &[&str] = &[
-        "kind",
-        "localProjectId",
-        "branch",
-        "githubRepoFullName",
-        "useWorktree",
-    ];
-    if !obj
-        .keys()
-        .all(|k| ALLOWED_LOCAL_PROJECT_KEYS.contains(&k.as_str()))
-    {
-        return false;
-    }
-    let Some(lpid) = non_empty_str(obj.get("localProjectId")) else {
-        return false;
-    };
-    for opt_str in ["branch", "githubRepoFullName"] {
-        if let Some(v) = obj.get(opt_str)
-            && trimmed_non_empty_str(Some(v)).is_none()
-        {
-            return false;
-        }
-    }
-    if let Some(v) = obj.get("useWorktree")
-        && !v.is_boolean()
-    {
-        return false;
-    }
-    row.project_kind.as_deref() == Some("local") && row.project_key.as_deref() == Some(lpid)
-}
-
 pub(super) fn ts_execution_eligible_for_run(
     row: &TsScheduleRegistryRow,
     doc: &ParsedTsScheduleDoc,
     doc_val: &Value,
     allow_disabled: bool,
 ) -> bool {
-    if (!allow_disabled && (!row.enabled || !doc.enabled)) || row.elevated_permissions {
+    if !allow_disabled && (!row.enabled || !doc.enabled) {
         return false;
     }
     if !ts_doc_matches_registry_row(row, doc) {
@@ -450,7 +417,7 @@ pub(super) fn ts_execution_eligible_for_run(
     ) {
         return false;
     }
-    if !is_safe_project_ref(row, doc.definition_obj.get("project")) {
+    if !is_safe_schedule_project_ref(row, doc.definition_obj.get("project")) {
         return false;
     }
     if validate_schedule_identifier("scheduleId", &doc.schedule_id).is_err()
@@ -474,7 +441,7 @@ pub(super) fn ts_execution_eligible_for_run(
         return false;
     }
     if !is_safe_trigger(doc.definition_obj.get("trigger"))
-        || !is_safe_agent_only_config_id(doc.definition_obj.get("agent"))
+        || !is_safe_schedule_agent_spec(row, doc.definition_obj.get("agent"))
         || !is_safe_misfire_policy(doc.definition_obj.get("misfirePolicy"))
         || !matches!(
             doc.definition_obj
@@ -486,13 +453,7 @@ pub(super) fn ts_execution_eligible_for_run(
     {
         return false;
     }
-    // Allow omitted `mcpServerIds` (default MCP resolved at run preparation) and explicit `[]`.
-    // Non-empty explicit `mcpServerIds` selections are deferred to a follow-up PR.
-    match doc.definition_obj.get("mcpServerIds") {
-        None => true,
-        Some(Value::Array(ids)) if ids.is_empty() => true,
-        _ => false,
-    }
+    is_safe_schedule_mcp_server_ids(doc.definition_obj.get("mcpServerIds"))
 }
 
 pub(super) fn ts_execution_eligible(
