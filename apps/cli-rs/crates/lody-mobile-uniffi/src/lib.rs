@@ -5,6 +5,8 @@
 
 pub mod callbacks;
 pub mod command_json;
+mod prod_backend;
+mod system_clock;
 pub mod today;
 pub mod types;
 
@@ -32,34 +34,59 @@ pub use types::{
     MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
-use async_trait::async_trait;
 use callbacks::MobileHostBridgeAdapter;
 use command_json::{encode_reply_envelope, parse_command_envelope};
+use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
     ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
-    ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
+    ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime,
 };
 use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
-    OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, OFFICIAL_CLOUD_SERVER_ID,
+    ServerId, ServerProfile, WellKnownDiscoveryDoc, normalize_server_origin,
 };
 use lody_ports::{
-    ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortResult,
-    StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    CapabilitySet, ClockPort, PlatformCapability, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 #[cfg(feature = "sqlite-store")]
 use loro_e2ee::SqliteE2eeStore;
 use loro_repo_client::{ClientOptions, RepoClient};
-use loro_repo_engine::{OpenDirOptions, RepoEngine, SuspendMemoryBudget, SuspendOptions};
+use loro_repo_engine::{
+    ContentProtector, LodyKeyringProtector, OpenDirOptions, RepoEngine, SuspendMemoryBudget,
+    SuspendOptions,
+};
+use prod_backend::{MobileConvexControlBackend, build_production_e2ee_engine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::Duration;
+use system_clock::SystemClock;
 use tokio::task::JoinHandle;
 
 uniffi::setup_scaffolding!();
+
+fn ensure_rustls_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            drop(rustls::crypto::ring::default_provider().install_default());
+        }
+    });
+}
+
+fn derive_server_origin(auth_issuer_url: &str) -> Result<String, MobileClientError> {
+    let trimmed = auth_issuer_url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let candidate = format!("{scheme}://{authority}");
+        if let Ok(normalized) = normalize_server_origin(&candidate) {
+            return Ok(normalized);
+        }
+    }
+    normalize_server_origin(trimmed).map_err(Into::into)
+}
 
 struct AttachedBridges {
     host_bridge: Arc<MobileHostBridgeAdapter>,
@@ -74,64 +101,6 @@ struct ProductionStoragePlan {
     repo_client: Arc<RepoClient>,
     #[cfg(feature = "sqlite-store")]
     e2ee_store: Arc<SqliteE2eeStore>,
-}
-
-struct MobileLocalAuthAccess {
-    user_id: Option<UserId>,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for MobileLocalAuthAccess {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(self.user_id.clone())
-    }
-}
-
-struct MobileLocalStreamsTokens;
-
-#[async_trait]
-impl StreamsTokenPort for MobileLocalStreamsTokens {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("streams_sync_token"))
-    }
-}
-
-struct MobileLocalControlBackend {
-    profile: ServerProfile,
-    auth: MobileLocalAuthAccess,
-    streams: MobileLocalStreamsTokens,
-}
-
-impl LodyControlBackend for MobileLocalControlBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        &self.auth
-    }
-
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        &self.streams
-    }
 }
 
 struct OpenExternalDocEntry {
@@ -182,6 +151,7 @@ pub struct MobileLodyClient {
     server_id: ServerId,
     base_data_dir: PathBuf,
     read_only_offline: bool,
+    system_clock: Arc<SystemClock>,
     clock: Arc<dyn ClockPort>,
     client_port: RwLock<Option<Arc<dyn LodyClientPort>>>,
     repo_engine: RwLock<Option<Arc<RepoEngine>>>,
@@ -223,6 +193,7 @@ fn parse_optional_workspace_id(
 pub fn create_mobile_lody_client(
     config: MobileClientConfig,
 ) -> Result<Arc<MobileLodyClient>, MobileClientError> {
+    ensure_rustls_crypto_provider();
     if config.base_data_dir.trim().is_empty() {
         return Err(MobileClientError::invalid_input(
             "base_data_dir must not be empty",
@@ -236,13 +207,15 @@ pub fn create_mobile_lody_client(
     let initial_workspace_id = parse_optional_workspace_id(config.initial_workspace_id)?;
     let tokio_runtime = build_tokio_runtime()?;
 
-    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::default());
+    let system_clock = Arc::new(SystemClock::new());
+    let clock: Arc<dyn ClockPort> = Arc::clone(&system_clock) as Arc<dyn ClockPort>;
     let today = Arc::new(today::MobileTodayState::new(Arc::clone(&clock)));
 
     Ok(Arc::new(MobileLodyClient {
         server_id,
         base_data_dir: PathBuf::from(config.base_data_dir),
         read_only_offline: config.read_only_offline,
+        system_clock,
         clock,
         client_port: RwLock::new(None),
         repo_engine: RwLock::new(None),
@@ -261,6 +234,7 @@ pub fn create_mobile_lody_client(
 pub fn open_mobile_lody_client_production(
     config: MobileProductionConfig,
 ) -> Result<Arc<MobileLodyClient>, MobileClientError> {
+    ensure_rustls_crypto_provider();
     if config.base_data_dir.trim().is_empty() {
         return Err(MobileClientError::invalid_input(
             "base_data_dir must not be empty",
@@ -281,8 +255,9 @@ pub fn open_mobile_lody_client_production(
             "auth_issuer_url must not be empty",
         ));
     }
+    let server_origin = derive_server_origin(&config.auth_issuer_url)?;
     let server_id = if config.server_id.trim().is_empty() {
-        ServerId::official_cloud()
+        ServerId::from_origin(&server_origin)?
     } else {
         ServerId::new(config.server_id)?
     };
@@ -298,12 +273,17 @@ pub fn open_mobile_lody_client_production(
         ))
     })?;
 
+    let protector: Arc<dyn ContentProtector> = Arc::new(LodyKeyringProtector::new());
     let repo_engine = RepoEngine::open_dir_with(
         &repo_dir,
         OpenDirOptions {
             lock_directory: true,
-            protector: None,
-            default_streams_url: config.streams_sync_url.clone(),
+            protector: Some(protector),
+            default_streams_url: if config.read_only_offline {
+                None
+            } else {
+                config.streams_sync_url.clone()
+            },
         },
     )
     .map_err(|err| {
@@ -333,10 +313,13 @@ pub fn open_mobile_lody_client_production(
 
     let mut capabilities = BackendCapabilities::local_only();
     capabilities.rpc_secret_v2 = true;
+    if !config.read_only_offline {
+        capabilities.features = CapabilitySet::new([PlatformCapability::CloudSync]);
+    }
 
     let profile = ServerProfile {
         server_id: server_id.clone(),
-        server_origin: config.auth_issuer_url.clone(),
+        server_origin,
         discovery: WellKnownDiscoveryDoc {
             schema_version: 1,
             instance_id: config.instance_id,
@@ -353,19 +336,22 @@ pub fn open_mobile_lody_client_production(
         },
         network: BackendNetworkPolicy::default(),
     };
+    profile.validate()?;
     let user_id = config
         .user_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(UserId);
 
-    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::default());
+    let system_clock = Arc::new(SystemClock::new());
+    let clock: Arc<dyn ClockPort> = Arc::clone(&system_clock) as Arc<dyn ClockPort>;
     let today = Arc::new(today::MobileTodayState::new(Arc::clone(&clock)));
 
     Ok(Arc::new(MobileLodyClient {
         server_id,
         base_data_dir: base_dir,
         read_only_offline: config.read_only_offline,
+        system_clock,
         clock,
         client_port: RwLock::new(None),
         repo_engine: RwLock::new(Some(repo_engine)),
@@ -869,6 +855,7 @@ impl MobileLodyClient {
         event_listener: Option<Arc<dyn MobileEventListener>>,
         event_listener_v2: Option<Arc<dyn MobileEventListenerV2>>,
     ) -> Result<(), MobileClientError> {
+        ensure_rustls_crypto_provider();
         let host_bridge = Arc::new(MobileHostBridgeAdapter::new(
             auth_bridge,
             kek_custody.clone(),
@@ -896,31 +883,56 @@ impl MobileLodyClient {
             state.active_workspace.clone()
         };
 
+        // Ensure RepoEngine and SqliteE2eeStore are resumed if `start()` is called again after `stop()`.
+        if let Some(repo_engine) = self.attached_repo_engine()?
+            && repo_engine.lifecycle_state() == loro_repo_engine::EngineLifecycleState::Suspended
+        {
+            self.tokio_runtime
+                .block_on(repo_engine.resume())
+                .map_err(|err| {
+                    MobileClientError::unavailable(format!("RepoEngine::resume failed: {err}"))
+                })?;
+        }
+        #[cfg(feature = "sqlite-store")]
+        if let Some(ref plan) = self.production_plan
+            && plan.e2ee_store.is_suspended()
+        {
+            plan.e2ee_store.resume_storage().map_err(|err| {
+                MobileClientError::unavailable(format!("SqliteE2eeStore::resume failed: {err}"))
+            })?;
+        }
+
         // If constructed via `open_mobile_lody_client_production` and no external port was
-        // overridden, assemble the real SQLite-backed `LoroE2eeRuntimeEngine` + `LodyClientRuntime`.
+        // overridden, assemble the real SQLite-backed `LoroE2eeRuntimeEngine` + `LodyClientRuntime`
+        // wired to `lody-backend` (`ConvexControlBackend` + `ConvexE2eeBackend`).
         if self.attached_port()?.is_none()
             && let Some(ref plan) = self.production_plan
         {
             #[cfg(feature = "sqlite-store")]
             {
-                let backend: Arc<dyn LodyControlBackend> = Arc::new(MobileLocalControlBackend {
-                    profile: plan.profile.clone(),
-                    auth: MobileLocalAuthAccess {
-                        user_id: plan.user_id.clone(),
-                    },
-                    streams: MobileLocalStreamsTokens,
-                });
-                let e2ee_engine: Arc<dyn ClientE2eeEngine> = Arc::new(LoroE2eeRuntimeEngine::new(
+                let host_bridge_dyn: Arc<dyn ClientHostBridge> =
+                    Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>;
+                let backend: Arc<dyn LodyControlBackend> =
+                    Arc::new(MobileConvexControlBackend::new(
+                        plan.profile.clone(),
+                        Arc::clone(&host_bridge_dyn),
+                        Arc::clone(&self.clock),
+                        self.read_only_offline,
+                        plan.user_id.clone(),
+                    ));
+                let e2ee_engine: Arc<dyn ClientE2eeEngine> = build_production_e2ee_engine(
                     Arc::clone(&plan.repo_client),
                     Arc::clone(&backend),
-                    Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
-                    Arc::clone(&plan.e2ee_store) as Arc<dyn loro_e2ee::E2eeStore>,
+                    Arc::clone(&host_bridge_dyn),
+                    Arc::clone(&plan.e2ee_store),
+                    plan.profile.clone(),
+                    self.read_only_offline,
                     Arc::clone(&self.clock),
-                ));
+                );
                 let runtime = Arc::new(LodyClientRuntime::new(
                     Arc::clone(&plan.repo_client),
                     backend,
-                    Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+                    host_bridge_dyn,
                     Arc::clone(&e2ee_engine),
                     Arc::clone(&self.clock),
                 ));
@@ -931,12 +943,15 @@ impl MobileLodyClient {
                         initial_workspace_id: active_workspace.clone(),
                         read_only_offline: self.read_only_offline,
                     }))?;
-                let remote_id = plan
-                    .profile
-                    .discovery
-                    .streams_sync_url
-                    .as_ref()
-                    .map(|_| "origin".to_string());
+                let remote_id = if self.read_only_offline {
+                    None
+                } else {
+                    plan.profile
+                        .discovery
+                        .streams_sync_url
+                        .as_ref()
+                        .map(|_| DEFAULT_REMOTE_ID.to_string())
+                };
                 self.today.manager.attach_repo_client(
                     Arc::clone(&plan.repo_client),
                     Some(e2ee_engine),
@@ -1067,6 +1082,15 @@ impl MobileLodyClient {
             all_storage_released = report.all_storage_released,
             "suspended mobile RepoEngine"
         );
+        #[cfg(feature = "sqlite-store")]
+        if let Some(ref plan) = self.production_plan {
+            let deadline = self
+                .system_clock
+                .deadline_after(Duration::from_millis(drain_timeout_ms.max(100)));
+            plan.e2ee_store.suspend_storage(deadline).map_err(|err| {
+                MobileClientError::unavailable(format!("SqliteE2eeStore::suspend failed: {err}"))
+            })?;
+        }
 
         let should_emit = {
             let mut state = self
@@ -1108,6 +1132,14 @@ impl MobileLodyClient {
                 .map_err(|err| {
                     MobileClientError::unavailable(format!("RepoEngine::resume failed: {err}"))
                 })?;
+        }
+        #[cfg(feature = "sqlite-store")]
+        if let Some(ref plan) = self.production_plan
+            && plan.e2ee_store.is_suspended()
+        {
+            plan.e2ee_store.resume_storage().map_err(|err| {
+                MobileClientError::unavailable(format!("SqliteE2eeStore::resume failed: {err}"))
+            })?;
         }
         let has_port = self.attached_port()?.is_some();
         let next_status = {
@@ -1188,16 +1220,15 @@ impl MobileLodyClient {
         })
     }
 
-    /// Gracefully stops the mobile client facade, closes open external docs, and detaches listeners.
+    /// Gracefully stops the mobile client facade, closes open external docs, detaches listeners,
+    /// and suspends the underlying `RepoEngine` so `files.lock` and SQLite handles are released.
     pub fn stop(&self) -> Result<(), MobileClientError> {
-        let (forwarder, open_docs, listener_v1, listener_v2, seq_v1, seq_v2) = {
+        let (was_stopped, forwarder, open_docs, listener_v1, listener_v2, seq_v1, seq_v2) = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if matches!(state.status, MobileClientStatus::Stopped) {
-                return Ok(());
-            }
+            let was_stopped = matches!(state.status, MobileClientStatus::Stopped);
             state.status = MobileClientStatus::Stopped;
             state.active = false;
             let forwarder = state.event_forwarder.take();
@@ -1208,7 +1239,7 @@ impl MobileLodyClient {
                 Some(bridges) => (bridges.event_listener, bridges.event_listener_v2),
                 None => (None, None),
             };
-            (forwarder, open_docs, l1, l2, seq_v1, seq_v2)
+            (was_stopped, forwarder, open_docs, l1, l2, seq_v1, seq_v2)
         };
 
         if let Some(task) = forwarder {
@@ -1235,6 +1266,53 @@ impl MobileLodyClient {
             self.tokio_runtime.block_on(port.stop())?;
         }
         self.today.close_all();
+
+        if let Some(repo_engine) = self.attached_repo_engine()? {
+            match self
+                .tokio_runtime
+                .block_on(repo_engine.suspend(SuspendOptions {
+                    drain_timeout: Duration::from_millis(2_000),
+                    retain: SuspendMemoryBudget::EVICT_ALL,
+                })) {
+                Ok(report) => {
+                    tracing::debug!(
+                        evicted_rooms = report.evicted_rooms,
+                        all_storage_released = report.all_storage_released,
+                        directory_lock_released = report.directory_lock_released,
+                        "suspended mobile RepoEngine during stop"
+                    );
+                    if !report.all_storage_released {
+                        return Err(MobileClientError::unavailable(format!(
+                            "RepoEngine::suspend during stop failed to release storage for namespaces: {:?}",
+                            report.failed_namespaces
+                        )));
+                    }
+                }
+                Err(loro_repo_engine::RepoError::Suspended) => {}
+                Err(err) => {
+                    return Err(MobileClientError::unavailable(format!(
+                        "RepoEngine::suspend during stop failed: {err}"
+                    )));
+                }
+            }
+        }
+        #[cfg(feature = "sqlite-store")]
+        if let Some(ref plan) = self.production_plan
+            && !plan.e2ee_store.is_suspended()
+        {
+            let deadline = self
+                .system_clock
+                .deadline_after(Duration::from_millis(2_000));
+            plan.e2ee_store.suspend_storage(deadline).map_err(|err| {
+                MobileClientError::unavailable(format!(
+                    "SqliteE2eeStore::suspend during stop failed: {err}"
+                ))
+            })?;
+        }
+
+        if was_stopped {
+            return Ok(());
+        }
         let ts = self.clock.now_epoch_ms().as_u64();
         if let Some(listener) = listener_v1 {
             listener.on_client_event(MobileClientEvent {
@@ -1761,6 +1839,7 @@ impl MobileLodyClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lody_ports::VirtualClock;
     use std::sync::Mutex as StdMutex;
 
     struct MockAuthBridge {
@@ -1882,10 +1961,10 @@ mod tests {
             server_id: String::new(),
             base_data_dir: dir.to_string_lossy().into_owned(),
             initial_workspace_id: initial_ws.map(ToOwned::to_owned),
-            read_only_offline: false,
+            read_only_offline: true,
             instance_id: "inst-mobile-prod-test".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://lody.ai".to_string(),
+            control_api_url: "http://127.0.0.1:1/api".to_string(),
+            auth_issuer_url: "http://127.0.0.1:1".to_string(),
             streams_sync_url: None,
             user_id: Some("mobile-u1".to_string()),
         }

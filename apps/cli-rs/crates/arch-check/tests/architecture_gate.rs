@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_LINES_PER_FILE: usize = 3000;
-const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 1;
-const MAX_PRODUCTION_INSTANT_NOW: usize = 1;
+const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 2;
+const MAX_PRODUCTION_INSTANT_NOW: usize = 2;
 const MAX_PRODUCTION_LET_UNDERSCORE: usize = 0;
 const MAX_PRODUCTION_OK_SWALLOW: usize = 16;
 const MAX_PRODUCTION_ERR_BRACE_SWALLOW: usize = 1;
@@ -245,7 +245,13 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     );
     allowed_internal.insert(
         "lody-mobile-uniffi",
-        BTreeSet::from(["lody-client", "lody-core", "lody-ports", "lody-telemetry"]),
+        BTreeSet::from([
+            "lody-backend",
+            "lody-client",
+            "lody-core",
+            "lody-ports",
+            "lody-telemetry",
+        ]),
     );
     allowed_internal.insert(
         "lody-sim",
@@ -1534,7 +1540,10 @@ fn library_crates_never_write_directly_to_stdout_or_stderr() {
 #[test]
 fn side_effect_and_swallow_ratchet_never_regresses() {
     let root = workspace_root();
-    let allowed_clock_file = root.join("crates/runtime/src/system_effects.rs");
+    let allowed_clock_files = [
+        root.join("crates/runtime/src/system_effects.rs"),
+        root.join("crates/lody-mobile-uniffi/src/system_clock.rs"),
+    ];
     let mut totals = SideEffectCounts::default();
     let mut entry_json_macros = 0usize;
     let mut clock_violations = Vec::new();
@@ -1543,7 +1552,9 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
         let content = fs::read_to_string(&file).expect("read rs file");
         let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
         let counts = SideEffectCounts::from_code(&prod);
-        if (counts.system_time_now > 0 || counts.instant_now > 0) && file != allowed_clock_file {
+        if (counts.system_time_now > 0 || counts.instant_now > 0)
+            && !allowed_clock_files.contains(&file)
+        {
             clock_violations.push(format!(
                 "direct clock call outside system_effects.rs in {} (SystemTime::now={}, Instant::now={})",
                 file.display(),

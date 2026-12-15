@@ -2694,6 +2694,8 @@ name = "lody-mobile-uniffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "lody-backend",
  "lody-client",
  "lody-core",
  "lody-ports",
@@ -2702,8 +2704,10 @@ dependencies = [
  "loro-e2ee",
  "loro-repo-client",
  "loro-repo-engine",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "uniffi",
