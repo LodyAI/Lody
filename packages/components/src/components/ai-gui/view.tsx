@@ -5531,6 +5531,42 @@ const SystemNoticeView = ({
   return <InlineNoticeDividerRow message={mainMessage} />;
 };
 
+/** Format a duration as a compact human countdown: "in 2 h 14 min" / "in 45 min" / "in 30 s". */
+const formatCountdownUntil = (targetMs: number, nowMs: number): string => {
+  const remainingSeconds = Math.max(0, Math.round((targetMs - nowMs) / 1_000));
+  if (remainingSeconds < 60) return `${remainingSeconds} s`;
+  const minutes = Math.floor(remainingSeconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes > 0 ? `${hours} h ${restMinutes} min` : `${hours} h`;
+};
+
+/** Absolute quota-reset time with a live countdown underneath, refreshing every 30 seconds. */
+const QuotaResetCountdown = ({ resetAtMs }: { resetAtMs: number }) => {
+  const { t } = useTranslation();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const clock = new Date(resetAtMs).toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const countdown = formatCountdownUntil(resetAtMs, nowMs);
+  return (
+    <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
+      {resetAtMs <= nowMs
+        ? t('sessions.systemNotices.chatFailed.quotaResetElapsed', 'Quota reset time has passed — you can retry now.')
+        : t('sessions.systemNotices.chatFailed.quotaResetsAt', 'Resets at {{time}} (in {{countdown}})', {
+            time: clock,
+            countdown,
+          })}
+    </span>
+  );
+};
+
 /**
  * Renders a chat_failed system notice as an error message
  */
@@ -5571,6 +5607,8 @@ const ChatFailedNoticeView = ({
         reason?: string;
         code?: ChatFailedCode;
         message?: string;
+        resetAt?: string;
+        resetAtEpochSeconds?: number;
       }
     | undefined;
 
@@ -5647,6 +5685,16 @@ const ChatFailedNoticeView = ({
           'sessions.systemNotices.chatFailed.acpProviderOverloaded',
           'Selected model is at capacity. Please try a different model.'
         );
+      case 'acp_quota_exhausted':
+        return t(
+          'sessions.systemNotices.chatFailed.acpQuotaExhausted',
+          'Provider usage quota exhausted'
+        );
+      case 'acp_billing_exhausted':
+        return t(
+          'sessions.systemNotices.chatFailed.acpBillingExhausted',
+          'Provider balance or quota exhausted'
+        );
       case 'acp_session_storage_incompatible':
         return t(
           'sessions.systemNotices.chatFailed.acpSessionStorageIncompatible',
@@ -5682,11 +5730,25 @@ const ChatFailedNoticeView = ({
 
   const reasonMessage = getReasonMessage(meta?.reason);
   const installUrl = diagnosticCopy?.installUrl;
+  const reasonActionMessage =
+    meta?.reason === 'acp_billing_exhausted'
+      ? t(
+          'sessions.systemNotices.chatFailed.acpBillingExhaustedAction',
+          'Top up your balance, switch API key, or choose a different model, then retry.'
+        )
+      : meta?.reason === 'acp_quota_exhausted'
+        ? t(
+            'sessions.systemNotices.chatFailed.acpQuotaExhaustedAction',
+            'Wait for the quota window to reset or choose a different model, then retry.'
+          )
+        : undefined;
   const actionMessage = diagnosticCopy
     ? t(diagnosticCopy.actionKey, diagnosticCopy.action)
-    : undefined;
+    : reasonActionMessage;
   const rawMessage = meta?.message?.trim() ? meta.message : undefined;
   const isProviderOverloaded = meta?.reason === 'acp_provider_overloaded';
+  const isQuotaExhausted = meta?.reason === 'acp_quota_exhausted';
+  const isCapacityFailure = isProviderOverloaded || isQuotaExhausted;
   // Mount the quota leaf only for a message that can carry the shortcut. The
   // leaf still proves the terminal failure and exhausted 5h reset from history
   // and provider quota before rendering; this gate only avoids a subscription
@@ -5695,6 +5757,24 @@ const ChatFailedNoticeView = ({
     sessionMeta && isClaudeSessionLimitMessage(rawMessage) ? (
       <SessionLimitContinueAction session={sessionMeta} entryId={entryId} />
     ) : null;
+  const quotaResetAtMs = isQuotaExhausted
+    ? typeof meta?.resetAt === 'string' && Number.isFinite(Date.parse(meta.resetAt))
+      ? Date.parse(meta.resetAt)
+      : typeof meta?.resetAtEpochSeconds === 'number' && meta.resetAtEpochSeconds > 0
+        ? meta.resetAtEpochSeconds * 1000
+        : null
+    : null;
+  const quotaResetRow =
+    isQuotaExhausted && quotaResetAtMs !== null ? (
+      <QuotaResetCountdown resetAtMs={quotaResetAtMs} />
+    ) : null;
+  const bannerAfterDetail = (
+    <>
+      {quotaResetRow}
+      {quotaContinue}
+    </>
+  );
+  const hasBannerAfterDetail = quotaResetRow !== null || quotaContinue !== null;
 
   const retryInSeconds = capacityRetry?.retryInSeconds ?? null;
   const isRetryCountdown = retryInSeconds !== null;
@@ -5703,7 +5783,7 @@ const ChatFailedNoticeView = ({
     'Stop auto-retry'
   );
   const retryAction =
-    isProviderOverloaded && capacityRetry ? (
+    isCapacityFailure && capacityRetry ? (
       <button
         type="button"
         aria-label={isRetryCountdown ? stopAutoRetryLabel : undefined}
@@ -5776,7 +5856,7 @@ const ChatFailedNoticeView = ({
         message: rawMessage,
       })}
       action={retryAction}
-      afterDetail={quotaContinue}
+      afterDetail={hasBannerAfterDetail ? bannerAfterDetail : undefined}
       footer={
         <>
           {installUrl ? (
