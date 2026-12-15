@@ -23,13 +23,13 @@ import {
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
 import { useLocalSessionContinuation } from './use-local-session-continuation';
+import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
 import { SessionContinuationTweaks } from './session-continuation-tweaks';
 import { AutoDeliveryDialog, SessionAutoDeliveryNote } from './session-auto-delivery';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
-import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
 import { useSessionPendingMessages } from '@/components/chat/session-pending-messages';
 import {
@@ -505,7 +505,11 @@ import {
   SessionConversationPage,
   SessionConversationPageHeader,
 } from './session-conversation-page';
-import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import {
+  lastKnownLocalMachineIdAtom,
+  localHomeDirAtom,
+  localMachineIdAtom,
+} from '@/atoms/local-probe';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import {
   resolveUnstartedTrailingDispatchAtMs,
@@ -2920,33 +2924,22 @@ export const SessionChatInterface = memo(
       session.id
     );
     const localMachineId = useAtomValue(localMachineIdAtom);
+    const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
     const localHomeDir = useAtomValue(localHomeDirAtom);
     const liveSessionPresence = useAtomValue(sessionLivePresenceAtomFamily(session.id));
     const liveSessionStatus = liveSessionPresence?.status ?? null;
     const isLocalSession = !!localMachineId && session.machineId === localMachineId;
-    const automationContent = {
-      mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext',
-    } as const;
-    const automationSupported = !!runtime && workspaceSupports(automationContent, 'automations');
     const continuation = useLocalSessionContinuation(
-      automationSupported &&
-        workspaceId &&
-        session.machineId &&
-        (isLocalSession ||
-          // Remote control rides workspace Machine RPC; encrypted workspaces withhold it.
-          (!!localMachineId &&
-            !!getAutomationProofIssuer() &&
-            workspaceSupports(automationContent, 'rpc') &&
-            !!currentUser?.id))
-        ? {
-            workspaceId,
-            machineId: session.machineId,
-            sessionId: session.id,
-            ...(!isLocalSession && runtime && currentUser?.id
-              ? { remote: { runtime, requesterUserId: currentUser.id } }
-              : {}),
-          }
-        : null,
+      sessionContinuationTarget({
+        runtime,
+        workspaceId,
+        machineId: session.machineId,
+        sessionId: session.id,
+        localMachineId,
+        lastKnownLocalMachineId,
+        requesterUserId: currentUser?.id,
+        hasAutomationProofIssuer: !!getAutomationProofIssuer(),
+      }),
       isVisible
     );
     const continuationNow = useStableNow(10_000).getTime();
