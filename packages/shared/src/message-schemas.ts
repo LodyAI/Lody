@@ -24,6 +24,7 @@ import {
 import {
   BotChannelContextSummarySchema,
   BotConnectionDocSchema,
+  BotConnectionGroupSummarySchema,
   BotConnectionPendingPairingSchema,
   BotConnectionRuntimeStatusSchema,
 } from './bot-connectors';
@@ -2769,6 +2770,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
       pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
       channelContexts: z.array(BotChannelContextSummarySchema).optional(),
+      knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
     })
     .strict(),
   z

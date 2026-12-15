@@ -11,6 +11,7 @@ import {
   type BotChannelContextSummary,
   type BotConnectionConfig,
   type BotConnectionDoc,
+  type BotConnectionGroupSummary,
   type BotConnectionIdentityBinding,
   type BotConnectionPendingPairing,
   type BotConnectionRuntimeStatus,
@@ -82,6 +83,14 @@ type StoredPairingRow = {
   attempts: number;
   expires_at: number;
   created_at: number;
+};
+
+type StoredGroupRow = {
+  connection_id: string;
+  chat_id: string;
+  tenant_key: string;
+  title: string | null;
+  last_seen_at: number;
 };
 
 type StoredChannelContextRow = {
@@ -298,6 +307,28 @@ export class BotConnectionRuntime {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (context_session_id, assistant_turn_id)
       );
+
+      CREATE TABLE IF NOT EXISTS bot_channel_inbound_turns (
+        context_session_id TEXT NOT NULL,
+        user_turn_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        thread_id TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (context_session_id, user_turn_id)
+      );
+      CREATE INDEX IF NOT EXISTS bot_channel_inbound_turns_created
+        ON bot_channel_inbound_turns(context_session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS bot_connector_groups (
+        connection_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        tenant_key TEXT NOT NULL DEFAULT '',
+        title TEXT,
+        last_seen_at INTEGER NOT NULL,
+        PRIMARY KEY (connection_id, chat_id)
+      );
+      CREATE INDEX IF NOT EXISTS bot_connector_groups_seen
+        ON bot_connector_groups(connection_id, last_seen_at);
     `);
     this.ensureChannelContextColumns();
   }
@@ -659,6 +690,7 @@ export class BotConnectionRuntime {
     connectionRuntimeById: Record<string, BotConnectionRuntimeStatus>;
     pendingPairings: BotConnectionPendingPairing[];
     channelContexts: BotChannelContextSummary[];
+    knownGroups: BotConnectionGroupSummary[];
     connectedPlugins: Set<ConnectorPluginId>;
   } {
     const now = this.deps.now();
@@ -688,6 +720,7 @@ export class BotConnectionRuntime {
 
     const pendingPairings: BotConnectionPendingPairing[] = [];
     const channelContexts: BotChannelContextSummary[] = [];
+    const knownGroupsMap = new Map<string, BotConnectionGroupSummary>();
 
     if (connectionIds.length > 0) {
       const placeholders = connectionIds.map(() => '?').join(', ');
@@ -729,14 +762,63 @@ export class BotConnectionRuntime {
           turnCount: ctx.turn_count,
           lastUsedAt: ctx.last_used_at,
         });
+        if (ctx.chat_type === 'group') {
+          const mapKey = `${ctx.connection_id}:${ctx.chat_id}`;
+          if (!knownGroupsMap.has(mapKey)) {
+            knownGroupsMap.set(mapKey, {
+              connectionId: ctx.connection_id,
+              chatId: ctx.chat_id,
+              ...(ctx.title ? { title: ctx.title } : {}),
+              lastSeenAt: ctx.last_used_at,
+            });
+          }
+        }
+      }
+
+      const groupRows = this.deps.connection.raw
+        .prepare(
+          `SELECT * FROM bot_connector_groups
+           WHERE connection_id IN (${placeholders})
+           ORDER BY last_seen_at DESC
+           LIMIT 64`
+        )
+        .all(...connectionIds) as StoredGroupRow[];
+      for (const grp of groupRows) {
+        const mapKey = `${grp.connection_id}:${grp.chat_id}`;
+        const prev = knownGroupsMap.get(mapKey);
+        knownGroupsMap.set(mapKey, {
+          connectionId: grp.connection_id,
+          chatId: grp.chat_id,
+          ...(grp.title ? { title: grp.title } : prev?.title ? { title: prev.title } : {}),
+          lastSeenAt: Math.max(grp.last_seen_at, prev?.lastSeenAt ?? 0),
+        });
       }
     }
+
+    // Ensure every explicitly authorized group ID stays visible even before new traffic.
+    for (const conn of connections) {
+      for (const chatId of conn.config.channel.allowedGroupIds) {
+        const mapKey = `${conn.id}:${chatId}`;
+        if (!knownGroupsMap.has(mapKey)) {
+          knownGroupsMap.set(mapKey, {
+            connectionId: conn.id,
+            chatId,
+            lastSeenAt: conn.updatedAt,
+          });
+        }
+      }
+    }
+
+    const knownGroups = [...knownGroupsMap.values()].sort(
+      (a, b) => b.lastSeenAt - a.lastSeenAt || a.chatId.localeCompare(b.chatId)
+    );
 
     return {
       connections,
       connectionRuntimeById,
       pendingPairings,
       channelContexts,
+      knownGroups,
       connectedPlugins,
     };
   }
@@ -965,11 +1047,16 @@ export class BotConnectionRuntime {
     await this.syncConnectionDoc(saved);
     const activeHandle = this.activeHandles.get(connectionId);
     const activeState = activeHandle?.getRuntimeStatus().state;
-    const canReuseLiveHandle =
+    const transportConfigUnchanged =
       Boolean(existing) &&
       !secretChanged &&
-      existing!.config_json === serializedConfig &&
-      Boolean(existing!.enabled) === payload.enabled &&
+      !settingsChanged &&
+      Boolean(existingParsed?.success) &&
+      existingParsed!.data.channel.enableDm === payload.config.channel.enableDm &&
+      existingParsed!.data.channel.enableGroupAt === payload.config.channel.enableGroupAt &&
+      Boolean(existing!.enabled) === payload.enabled;
+    const canReuseLiveHandle =
+      transportConfigUnchanged &&
       payload.enabled &&
       Boolean(activeHandle) &&
       (activeState === 'connected' || activeState === 'connecting');
@@ -989,6 +1076,7 @@ export class BotConnectionRuntime {
       connectionRuntimeById: snapshot.connectionRuntimeById,
       pendingPairings: snapshot.pendingPairings,
       channelContexts: snapshot.channelContexts,
+      knownGroups: snapshot.knownGroups,
     };
   }
 
@@ -1038,6 +1126,7 @@ export class BotConnectionRuntime {
       connectionRuntimeById: snapshot.connectionRuntimeById,
       pendingPairings: snapshot.pendingPairings,
       channelContexts: snapshot.channelContexts,
+      knownGroups: snapshot.knownGroups,
     };
   }
 
@@ -1065,6 +1154,17 @@ export class BotConnectionRuntime {
         .prepare(`DELETE FROM bot_connector_seen_events WHERE connection_id = ?`)
         .run(connectionId);
       this.deps.connection.raw
+        .prepare(
+          `DELETE FROM bot_channel_inbound_turns
+           WHERE context_session_id IN (
+             SELECT context_session_id FROM bot_channel_contexts WHERE connection_id = ?
+           )`
+        )
+        .run(connectionId);
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connector_groups WHERE connection_id = ?`)
+        .run(connectionId);
+      this.deps.connection.raw
         .prepare(`DELETE FROM bot_channel_contexts WHERE connection_id = ?`)
         .run(connectionId);
       this.deps.connection.raw
@@ -1083,6 +1183,7 @@ export class BotConnectionRuntime {
       connectionRuntimeById: snapshot.connectionRuntimeById,
       pendingPairings: snapshot.pendingPairings,
       channelContexts: snapshot.channelContexts,
+      knownGroups: snapshot.knownGroups,
     };
   }
 
@@ -1209,6 +1310,7 @@ export class BotConnectionRuntime {
       connectionRuntimeById: snapshot.connectionRuntimeById,
       pendingPairings: snapshot.pendingPairings,
       channelContexts: snapshot.channelContexts,
+      knownGroups: snapshot.knownGroups,
     };
   }
 
@@ -1246,6 +1348,7 @@ export class BotConnectionRuntime {
       connectionRuntimeById: snapshot.connectionRuntimeById,
       pendingPairings: snapshot.pendingPairings,
       channelContexts: snapshot.channelContexts,
+      knownGroups: snapshot.knownGroups,
     };
   }
 
@@ -1267,6 +1370,9 @@ export class BotConnectionRuntime {
     if (ctxRow) {
       this.deps.connection.withImmediate(() => {
         this.deps.connection.raw
+          .prepare(`DELETE FROM bot_channel_inbound_turns WHERE context_session_id = ?`)
+          .run(ctxRow.context_session_id);
+        this.deps.connection.raw
           .prepare(
             `DELETE FROM bot_channel_contexts WHERE connection_id = ? AND conversation_key = ?`
           )
@@ -1284,6 +1390,7 @@ export class BotConnectionRuntime {
       connectionRuntimeById: snapshot.connectionRuntimeById,
       pendingPairings: snapshot.pendingPairings,
       channelContexts: snapshot.channelContexts,
+      knownGroups: snapshot.knownGroups,
     };
   }
 
@@ -1423,21 +1530,38 @@ export class BotConnectionRuntime {
       )
       .get(connectionId, ref.senderId, ref.tenantKey) as StoredIdentityRow | undefined;
 
-    // 1. Unbound external user -> NEVER wake model.
+    const now = this.deps.now();
+    // Always record any group chat where the bot is @mentioned so the owner can toggle
+    // per-group member authorization directly from Lody's connector detail panel.
+    let recordedGroupTitle: string | undefined;
+    if (ref.chatType === 'group') {
+      recordedGroupTitle = await this.recordKnownGroup({
+        connectionId,
+        chatId: ref.chatId,
+        tenantKey: ref.tenantKey,
+        now,
+      });
+    }
+
+    const hasBoundOwner = this.listIdentities(connectionId).length > 0;
+    const isAuthorizedGroup =
+      ref.chatType === 'group' &&
+      hasBoundOwner &&
+      config.channel.allowedGroupIds.includes(ref.chatId);
+
+    // 1. Unbound external user -> NEVER wake model unless they are inside an owner-authorized group.
     //    Owner pairing is strictly 1:1 DM-only so pairing codes are never leaked into a group chat.
-    if (!identity) {
+    if (!identity && !isAuthorizedGroup) {
       if (ref.chatType === 'group') {
-        const hasBoundOwner = this.listIdentities(connectionId).length > 0;
         await sendDirectReply(
           hasBoundOwner
-            ? `当前 ${providerLabel} 连接仅限已绑定的 Bot 管理员使用。`
+            ? `当前群聊尚未向群成员开放使用权限，请 Bot 管理员在 Lody → 连接器 → ${providerLabel} 中开启该群授权。`
             : `请先在 ${providerLabel} 私聊中向我发送任意消息完成管理员身份绑定，绑定后即可在群聊中 @我 使用。`,
-          hasBoundOwner ? 'group-denied' : 'group-pair-dm-only'
+          hasBoundOwner ? 'group-unauthorized' : 'group-pair-dm-only'
         );
         return;
       }
 
-      const now = this.deps.now();
       const pairing = this.deps.connection.withImmediate(() => {
         this.deps.connection.raw
           .prepare(`DELETE FROM bot_connector_pairings WHERE connection_id = ? AND expires_at <= ?`)
@@ -1517,11 +1641,16 @@ export class BotConnectionRuntime {
       botName = bot.name || botName;
     }
 
-    const isOwner =
-      identity.lody_user_id === ownerUserId && identity.lody_user_id === this.deps.userId;
-    if (config.channel.accessPolicy === 'owner_only' && !isOwner) {
+    const isOwner = Boolean(
+      identity &&
+      identity.lody_user_id === ownerUserId &&
+      identity.lody_user_id === this.deps.userId
+    );
+    if (config.channel.accessPolicy === 'owner_only' && !isOwner && !isAuthorizedGroup) {
       await sendDirectReply(
-        `当前 ${providerLabel} 连接仅限 Bot 主人使用，未向其他成员开放执行权限。`,
+        ref.chatType === 'group'
+          ? `当前群聊尚未向群成员开放使用权限，请 Bot 管理员在 Lody → 连接器 → ${providerLabel} 中开启该群授权。`
+          : `当前 ${providerLabel} 连接仅限 Bot 主人使用，未向其他成员开放执行权限。`,
         'denied'
       );
       return;
@@ -1577,6 +1706,7 @@ export class BotConnectionRuntime {
       botId: effectiveBotId,
       botName,
       identity,
+      resolvedGroupTitle: recordedGroupTitle,
       message,
     });
 
@@ -1605,7 +1735,7 @@ export class BotConnectionRuntime {
       message,
       verifiedOwner: isOwner,
     });
-    const now = this.deps.now();
+    const turnNow = this.deps.now();
     const userTurnId = randomUUID();
     const contextSessionId = ctxRow.context_session_id as SessionId;
     const workItemId =
@@ -1644,8 +1774,8 @@ export class BotConnectionRuntime {
         summary: summarizeLine(message.text, 240),
         progressNote: `Processing ${providerLabel} message…`,
         mode: existing?.mode ?? 'delegated',
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
+        createdAt: existing?.createdAt ?? turnNow,
+        updatedAt: turnNow,
       }),
     });
 
@@ -1654,7 +1784,7 @@ export class BotConnectionRuntime {
         .prepare(
           `UPDATE bot_channel_contexts
            SET primary_session_id = ?,
-               thread_id = COALESCE(?, thread_id),
+               thread_id = ?,
                last_inbound_message_id = ?,
                last_inbound_user_turn_id = ?,
                work_item_id = ?,
@@ -1668,10 +1798,29 @@ export class BotConnectionRuntime {
           ref.messageId,
           userTurnId,
           workItemId,
-          now,
+          turnNow,
           connectionId,
           ref.conversationKey
         );
+      this.deps.connection.raw
+        .prepare(
+          `INSERT OR REPLACE INTO bot_channel_inbound_turns (
+            context_session_id, user_turn_id, message_id, thread_id, created_at
+          ) VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(contextSessionId, userTurnId, ref.messageId, ref.threadId ?? null, turnNow);
+      // Keep per-session turn-to-message anchor table bounded.
+      this.deps.connection.raw
+        .prepare(
+          `DELETE FROM bot_channel_inbound_turns
+           WHERE context_session_id = ? AND user_turn_id NOT IN (
+             SELECT user_turn_id FROM bot_channel_inbound_turns
+             WHERE context_session_id = ?
+             ORDER BY created_at DESC
+             LIMIT 64
+           )`
+        )
+        .run(contextSessionId, contextSessionId);
     });
 
     const contextDoc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
@@ -1680,7 +1829,7 @@ export class BotConnectionRuntime {
       userId: ownerUserId,
       userTurnId,
       operationId: `channel:${connectionId}:${ref.messageId}`,
-      timestamp: new Date(now).toISOString(),
+      timestamp: new Date(turnNow).toISOString(),
       isEditing: false,
       editingStartedAt: undefined,
       project: contextMeta.project,
@@ -1691,15 +1840,51 @@ export class BotConnectionRuntime {
     this.deps.enqueueSessionCheck?.(contextSessionId);
   }
 
+  private async recordKnownGroup(args: {
+    connectionId: string;
+    chatId: string;
+    tenantKey: string;
+    now: number;
+  }): Promise<string | undefined> {
+    const existing = this.deps.connection.raw
+      .prepare(`SELECT title FROM bot_connector_groups WHERE connection_id = ? AND chat_id = ?`)
+      .get(args.connectionId, args.chatId) as { title: string | null } | undefined;
+    let title = existing?.title?.trim() || undefined;
+    if (!title) {
+      title =
+        (
+          await this.activeHandles
+            .get(args.connectionId)
+            ?.messenger?.getChatTitle?.(args.chatId)
+            .catch(() => undefined)
+        )?.trim() || undefined;
+    }
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `INSERT INTO bot_connector_groups (connection_id, chat_id, tenant_key, title, last_seen_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(connection_id, chat_id) DO UPDATE SET
+             tenant_key = CASE WHEN excluded.tenant_key != '' THEN excluded.tenant_key ELSE bot_connector_groups.tenant_key END,
+             title = COALESCE(excluded.title, bot_connector_groups.title),
+             last_seen_at = excluded.last_seen_at`
+        )
+        .run(args.connectionId, args.chatId, args.tenantKey, title ?? null, args.now);
+    });
+    return title;
+  }
+
   private async ensureChannelContextSession(args: {
     connectionRow: StoredConnectionRow;
     primaryMeta: SessionMeta;
     botId: BotId | null;
     botName: string;
-    identity: StoredIdentityRow;
+    identity?: StoredIdentityRow;
+    resolvedGroupTitle?: string;
     message: ExternalConversationMessage;
   }): Promise<{ ctxRow: StoredChannelContextRow; contextMeta: SessionMeta }> {
-    const { connectionRow, primaryMeta, botId, botName, identity, message } = args;
+    const { connectionRow, primaryMeta, botId, botName, identity, resolvedGroupTitle, message } =
+      args;
     const { ref } = message;
     const now = this.deps.now();
 
@@ -1720,13 +1905,21 @@ export class BotConnectionRuntime {
     }
 
     const contextSessionId = randomUUID() as SessionId;
-    const senderLabel = identity.display_name?.trim() || maskExternalId(ref.senderId);
+    const senderLabel = identity?.display_name?.trim() || maskExternalId(ref.senderId);
     const providerLabel = this.pluginDisplayName(ref.pluginId);
-    const groupTopicLabel = summarizeLine(message.text, 48) || botName;
+    const groupTitle =
+      resolvedGroupTitle ??
+      (ref.chatType === 'group'
+        ? await this.activeHandles
+            .get(connectionRow.id)
+            ?.messenger?.getChatTitle?.(ref.chatId)
+            .catch(() => undefined)
+        : undefined);
+    const groupLabel = groupTitle?.trim() || maskExternalId(ref.chatId) || botName;
     const channelTitle =
       ref.chatType === 'p2p'
         ? `${providerLabel} DM · ${senderLabel}`.slice(0, 140)
-        : `${providerLabel} Group · ${groupTopicLabel}`.slice(0, 140);
+        : `${providerLabel} Group · ${groupLabel}`.slice(0, 140);
     const workItemId = `ch_${connectionRow.id.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
 
     const contextMeta: SessionMeta = {
@@ -1870,25 +2063,42 @@ export class BotConnectionRuntime {
       if (!handle?.messenger) {
         deliveryError = 'Connection messenger unavailable';
       } else {
-        const candidateTurnIds = new Set([input.turnId, ...(input.originTurnIds ?? [])]);
+        const candidateTurnIds = [...new Set([input.turnId, ...(input.originTurnIds ?? [])])];
+        let matchedInbound: { message_id: string; thread_id: string | null } | undefined;
+        if (candidateTurnIds.length > 0) {
+          const placeholders = candidateTurnIds.map(() => '?').join(', ');
+          matchedInbound = this.deps.connection.raw
+            .prepare(
+              `SELECT message_id, thread_id FROM bot_channel_inbound_turns
+               WHERE context_session_id = ? AND user_turn_id IN (${placeholders})
+               ORDER BY created_at DESC
+               LIMIT 1`
+            )
+            .get(input.sessionId, ...candidateTurnIds) as
+            | { message_id: string; thread_id: string | null }
+            | undefined;
+        }
         const isDirectReplyToInbound = Boolean(
-          ctxRow.last_inbound_message_id &&
-          ctxRow.last_inbound_user_turn_id &&
-          candidateTurnIds.has(ctxRow.last_inbound_user_turn_id)
+          matchedInbound ||
+          (ctxRow.last_inbound_message_id &&
+            ctxRow.last_inbound_user_turn_id &&
+            candidateTurnIds.includes(ctxRow.last_inbound_user_turn_id))
         );
+        const anchorMessageId = matchedInbound?.message_id ?? ctxRow.last_inbound_message_id;
+        const anchorThreadId = matchedInbound ? matchedInbound.thread_id : ctxRow.thread_id;
         const idempotencyKey = `out:${ctxRow.connection_id}:${assistantTurnId}`;
         // In group chats, anchor EVERY turn (including async Worker completions) to the
         // originating message/thread so replies never float unanchored in a busy group.
         const shouldReplyToMessage =
-          Boolean(ctxRow.last_inbound_message_id) &&
+          Boolean(anchorMessageId) &&
           (ctxRow.chat_type === 'group' || (isDirectReplyToInbound && replyToMessage));
         try {
-          if (shouldReplyToMessage && ctxRow.last_inbound_message_id) {
+          if (shouldReplyToMessage && anchorMessageId) {
             try {
               const sent = await handle.messenger.replyMessage({
-                messageId: ctxRow.last_inbound_message_id,
+                messageId: anchorMessageId,
                 text: replyText,
-                ...(ctxRow.thread_id ? { replyInThread: true } : {}),
+                ...(anchorThreadId ? { replyInThread: true } : {}),
                 idempotencyKey,
               });
               remoteMessageId = sent.messageId;

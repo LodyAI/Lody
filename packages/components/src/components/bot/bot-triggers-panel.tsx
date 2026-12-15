@@ -15,6 +15,7 @@ import {
   withScheduleRecurrenceTimeZone,
   type BotChannelContextSummary,
   type BotConnectionDoc,
+  type BotConnectionGroupSummary,
   type BotConnectionPendingPairing,
   type BotConnectionRuntimeStatus,
   type BotId,
@@ -1554,6 +1555,7 @@ export function BotConnectorsPanel({
   >({});
   const [pendingPairings, setPendingPairings] = useState<BotConnectionPendingPairing[]>([]);
   const [channelContexts, setChannelContexts] = useState<BotChannelContextSummary[]>([]);
+  const [knownGroups, setKnownGroups] = useState<BotConnectionGroupSummary[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1591,6 +1593,7 @@ export function BotConnectorsPanel({
     setConnectionRuntimeById({});
     setPendingPairings([]);
     setChannelContexts([]);
+    setKnownGroups([]);
   }, [coordinatorSessionId]);
 
   const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
@@ -1717,6 +1720,9 @@ export function BotConnectorsPanel({
       if (reply.channelContexts) {
         setChannelContexts(reply.channelContexts);
       }
+      if (reply.knownGroups) {
+        setKnownGroups(reply.knownGroups);
+      }
       return reply;
     },
     [coordinatorSessionId, effectiveMachineId, t, workspaceId]
@@ -1742,6 +1748,7 @@ export function BotConnectorsPanel({
       if (reply?.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
       if (reply?.pendingPairings) setPendingPairings(reply.pendingPairings);
       if (reply?.channelContexts) setChannelContexts(reply.channelContexts);
+      if (reply?.knownGroups) setKnownGroups(reply.knownGroups);
     } catch {
       // Ignore transient daemon status poll failures.
     }
@@ -2284,6 +2291,7 @@ export function BotConnectorsPanel({
           machineName={machineDisplayName}
           pendingPairings={pendingPairings.filter((p) => p.connectionId === viewedConnection.id)}
           channelContexts={channelContexts.filter((c) => c.connectionId === viewedConnection.id)}
+          knownGroups={knownGroups.filter((g) => g.connectionId === viewedConnection.id)}
           stableNow={stableNow}
           saving={saving}
           onSavingChange={setSaving}

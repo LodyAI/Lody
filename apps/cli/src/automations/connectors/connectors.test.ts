@@ -2111,6 +2111,7 @@ describe('BotTriggerService & pluggable connectors', () => {
             enableGroupAt: false,
             replyToMessage: true,
             accessPolicy: 'owner_only',
+            allowedGroupIds: [],
           },
         },
         secrets: { appSecret: 'wrong_secret' },
@@ -2136,6 +2137,7 @@ describe('BotTriggerService & pluggable connectors', () => {
             enableGroupAt: false,
             replyToMessage: true,
             accessPolicy: 'owner_only',
+            allowedGroupIds: [],
           },
         },
         secrets: { appSecret: 'sec_valid_feishu' },
@@ -2601,6 +2603,7 @@ describe('BotTriggerService & pluggable connectors', () => {
           enableGroupAt: false,
           replyToMessage: true,
           accessPolicy: 'owner_only' as const,
+          allowedGroupIds: [],
         },
       },
       secrets: { appSecret: 'sec_same_secret' },
@@ -2770,6 +2773,8 @@ describe('BotTriggerService & pluggable connectors', () => {
       replyInThread?: boolean;
     }> = [];
     const enqueuedSessions: SessionId[] = [];
+    let testConnectionCount = 0;
+    let startConnectionCount = 0;
 
     const fakePlugin: ConnectorPluginRuntime<
       ConnectorTriggerConfig,
@@ -2784,8 +2789,12 @@ describe('BotTriggerService & pluggable connectors', () => {
       getConnectionAccountKey: (c) => `feishu:${String(c.settings?.appId ?? '')}`,
       checkAuth: async () => ({ status: 'needs_auth' }),
       seedCursor: () => ({}),
-      testConnection: async () => ({ ok: true, remoteBotName: 'Chief', remoteBotId: 'ou_bot' }),
+      testConnection: async () => {
+        testConnectionCount += 1;
+        return { ok: true, remoteBotName: 'Chief', remoteBotId: 'ou_bot' };
+      },
       startConnection: async (args) => {
+        startConnectionCount += 1;
         emitFromFeishu = args.onInput;
         args.onStatusChange?.({
           connectionId: args.connectionId,
@@ -2814,6 +2823,8 @@ describe('BotTriggerService & pluggable connectors', () => {
               sentReplies.push({ kind: 'send', target: msg.chatId, text: msg.text });
               return { messageId: `om_out_${sentReplies.length}` };
             },
+            getChatTitle: async (chatId) =>
+              chatId === 'oc_eng' ? '研发群' : chatId === 'oc_product' ? '产品群' : undefined,
           },
           dispose: () => {},
         };
@@ -2847,6 +2858,7 @@ describe('BotTriggerService & pluggable connectors', () => {
             enableGroupAt: true,
             replyToMessage: true,
             accessPolicy: 'owner_only',
+            allowedGroupIds: [],
           },
         },
         secrets: { appSecret: 'sec_group' },
@@ -2930,11 +2942,22 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     });
     expect(enqueuedSessions).toHaveLength(0);
-    expect(sentReplies[3]!.text).toContain('仅限已绑定的 Bot 管理员');
+    expect(sentReplies[3]!.text).toContain('尚未向群成员开放使用权限');
     expect(sentReplies[3]!.text).not.toMatch(/\d{6}/);
+    const statusWithDiscoveredGroup = await service.handleAction(primarySessionId, {
+      kind: 'status',
+    });
+    expect(statusWithDiscoveredGroup.knownGroups).toEqual([
+      expect.objectContaining({
+        connectionId: 'conn_group_1',
+        chatId: 'oc_eng',
+        title: '研发群',
+      }),
+    ]);
 
-    // 4. Bound admin @Bot in a Feishu group topic -> runs in isolated group context and replies in thread
-    //    for BOTH Turn 1 AND Turn 2 (async Worker completion).
+    // 4. Bound admin sends two separate @Bot messages in the SAME group (back-to-back):
+    //    BOTH reuse ONE shared group session (`group:t1:oc_eng`), named after the group,
+    //    and each turn still quote-replies to its OWN exact originating message!
     now += 3_000;
     await emitFromFeishu!({
       kind: 'conversation',
@@ -2942,7 +2965,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         ref: {
           pluginId: 'feishu',
           connectionId: 'conn_group_1',
-          conversationKey: 'group:t1:oc_eng:omt_rel_1',
+          conversationKey: 'group:t1:oc_eng',
           tenantKey: 't1',
           chatId: 'oc_eng',
           chatType: 'group',
@@ -2956,11 +2979,38 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
-    expect(enqueuedSessions).toHaveLength(1);
+    now += 500;
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_eng',
+          tenantKey: 't1',
+          chatId: 'oc_eng',
+          chatType: 'group',
+          senderId: 'ou_admin',
+          messageId: 'om_main_2',
+        },
+        occurredAt: now,
+        text: '顺便发一下今日变更摘要',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(2);
+    expect(enqueuedSessions[1]).toBe(enqueuedSessions[0]);
     const groupSessionId = enqueuedSessions[0]!;
-    const groupDoc = ensureDoc(groupSessionId);
-    const turn1Id = (await groupDoc.getDocState()).mq[0]!.userTurnId;
+    expect(metaMap.get(groupSessionId)?.title).toBe('Feishu Group · 研发群');
 
+    const groupDoc = ensureDoc(groupSessionId);
+    const mq = (await groupDoc.getDocState()).mq;
+    expect(mq).toHaveLength(2);
+    const turn1Id = mq[0]!.userTurnId;
+    const turn2InboundId = mq[1]!.userTurnId;
+
+    // Turn 1 settles AFTER om_main_2 already arrived -> STILL replies to om_topic_1 with replyInThread!
     await groupDoc.sessionData.commands.appendTurn({
       id: `assistant:${turn1Id}`,
       role: 'assistant',
@@ -2982,30 +3032,192 @@ describe('BotTriggerService & pluggable connectors', () => {
       replyInThread: true,
     });
 
-    // Async Worker finishes later (Turn 2) -> STILL anchored via replyMessage + replyInThread!
-    const turn2Id = 'worker-done-group-2';
+    // Turn 2 settles -> replies to om_main_2 (without stale replyInThread from om_topic_1!).
     await groupDoc.sessionData.commands.appendTurn({
-      id: `assistant:${turn2Id}`,
+      id: `assistant:${turn2InboundId}`,
       role: 'assistant',
-      userTurnId: turn2Id,
-      timestamp: new Date(now + 60_000).toISOString(),
+      userTurnId: turn2InboundId,
+      timestamp: new Date(now + 2_000).toISOString(),
       finished: true,
-      items: [
-        { type: 'bot_message', id: 'g-2', body: 'release 分支 CI 全部通过。', createdAt: now },
-      ],
+      items: [{ type: 'bot_message', id: 'g-2', body: '今日共合入 3 个 PR。', createdAt: now }],
     } as never);
     await service.handleTurnOutcome({
       sessionId: groupSessionId,
-      turnId: turn2Id,
-      assistantTurnId: `assistant:${turn2Id}`,
+      turnId: turn2InboundId,
+      assistantTurnId: `assistant:${turn2InboundId}`,
       outcomeKind: 'succeeded',
     });
     expect(sentReplies[5]).toEqual({
       kind: 'reply',
-      target: 'om_topic_1',
-      text: 'release 分支 CI 全部通过。',
-      replyInThread: true,
+      target: 'om_main_2',
+      text: '今日共合入 3 个 PR。',
     });
+
+    // Async Worker finishes later -> anchored via replyMessage to the group's latest message!
+    const workerTurnId = 'worker-done-group-3';
+    await groupDoc.sessionData.commands.appendTurn({
+      id: `assistant:${workerTurnId}`,
+      role: 'assistant',
+      userTurnId: workerTurnId,
+      timestamp: new Date(now + 60_000).toISOString(),
+      finished: true,
+      items: [
+        { type: 'bot_message', id: 'g-3', body: 'release 分支 CI 全部通过。', createdAt: now },
+      ],
+    } as never);
+    await service.handleTurnOutcome({
+      sessionId: groupSessionId,
+      turnId: workerTurnId,
+      assistantTurnId: `assistant:${workerTurnId}`,
+      outcomeKind: 'succeeded',
+    });
+    expect(sentReplies[6]).toEqual({
+      kind: 'reply',
+      target: 'om_main_2',
+      text: 'release 分支 CI 全部通过。',
+    });
+
+    // 5. A second distinct Feishu group gets its own independent session.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_product',
+          tenantKey: 't1',
+          chatId: 'oc_product',
+          chatType: 'group',
+          senderId: 'ou_admin',
+          messageId: 'om_prod_1',
+        },
+        occurredAt: now + 70_000,
+        text: '同步一下本周排期',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(3);
+    expect(enqueuedSessions[2]).not.toBe(groupSessionId);
+    expect(metaMap.get(enqueuedSessions[2]!)?.title).toBe('Feishu Group · 产品群');
+
+    // 6. Admin authorizes `oc_eng` for all group members -> ZERO WS restart and ZERO re-auth!
+    const authGroupRes = await service.handleAction(primarySessionId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: 'conn_group_1',
+        enabled: true,
+        config: {
+          pluginId: 'feishu',
+          settings: { domain: 'feishu', appId: 'cli_group_001' },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            allowedGroupIds: ['oc_eng'],
+          },
+        },
+      },
+    });
+    expect(authGroupRes.ok).toBe(true);
+    expect(testConnectionCount).toBe(1);
+    expect(startConnectionCount).toBe(1);
+    expect(authGroupRes.knownGroups?.map((g) => g.chatId).sort()).toEqual(['oc_eng', 'oc_product']);
+
+    // Coworker @Bot in authorized `oc_eng` now succeeds inside the SAME group session with `verifiedOwner: false`!
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_eng',
+          tenantKey: 't1',
+          chatId: 'oc_eng',
+          chatType: 'group',
+          senderId: 'ou_coworker',
+          messageId: 'om_coworker_allowed',
+        },
+        occurredAt: now + 75_000,
+        text: '帮忙查一下今天测试环境状态',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(4);
+    expect(enqueuedSessions[3]).toBe(groupSessionId);
+    const mqAfterCoworker = (await groupDoc.getDocState()).mq;
+    const coworkerParsed = parseBotChannelMessagePrompt(
+      mqAfterCoworker[mqAfterCoworker.length - 1]!.acpSessionConfig.prompt
+    );
+    expect(coworkerParsed?.header.verifiedOwner).toBe(false);
+    expect(coworkerParsed?.header.senderId).toBe('ou_coworker');
+
+    // Same coworker in unauthorized `oc_product` is STILL blocked!
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_product',
+          tenantKey: 't1',
+          chatId: 'oc_product',
+          chatType: 'group',
+          senderId: 'ou_coworker',
+          messageId: 'om_coworker_prod_denied',
+        },
+        occurredAt: now + 80_000,
+        text: '产品群也能用吗',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(4);
+    expect(sentReplies[sentReplies.length - 1]!.text).toContain('尚未向群成员开放使用权限');
+
+    // Revoking `oc_eng` immediately blocks the coworker again without dropping WS.
+    const revokeRes = await service.handleAction(primarySessionId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: 'conn_group_1',
+        enabled: true,
+        config: {
+          pluginId: 'feishu',
+          settings: { domain: 'feishu', appId: 'cli_group_001' },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            allowedGroupIds: [],
+          },
+        },
+      },
+    });
+    expect(revokeRes.ok).toBe(true);
+    expect(startConnectionCount).toBe(1);
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_eng',
+          tenantKey: 't1',
+          chatId: 'oc_eng',
+          chatType: 'group',
+          senderId: 'ou_coworker',
+          messageId: 'om_coworker_after_revoke',
+        },
+        occurredAt: now + 85_000,
+        text: '再试一下',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(4);
 
     service.dispose();
   });

@@ -1007,6 +1007,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
           enableGroupAt: false,
           replyToMessage: true,
           accessPolicy: 'owner_only',
+          allowedGroupIds: ['oc_eng'],
         },
       },
       accountLabel: 'cli_a1b2c3d4e5f60001',

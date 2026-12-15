@@ -844,6 +844,7 @@ export class BotTriggerService {
             connectionRuntimeById: connSnapshot.connectionRuntimeById,
             pendingPairings: connSnapshot.pendingPairings,
             channelContexts: connSnapshot.channelContexts,
+            knownGroups: connSnapshot.knownGroups,
           };
         }
 

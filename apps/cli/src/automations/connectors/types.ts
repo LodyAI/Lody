@@ -82,6 +82,8 @@ export interface ConnectorMessenger {
     replyInThread?: boolean;
     idempotencyKey?: string;
   }): Promise<{ messageId?: string }>;
+  /** Optional best-effort lookup for a human-readable group/channel title. */
+  getChatTitle?(chatId: string): Promise<string | undefined>;
 }
 
 export interface ConnectorConnectionTestResult {

@@ -94,6 +94,7 @@ export class FeishuApiClient {
   private readonly requestTimeoutMs: number;
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private inflightTokenPromise: Promise<string> | null = null;
+  private readonly chatNameCache = new Map<string, string | null>();
 
   constructor(private readonly options: FeishuApiClientOptions) {
     this.baseUrl = resolveFeishuApiBaseUrl(options.domain ?? 'feishu');
@@ -243,6 +244,29 @@ export class FeishuApiClient {
       ...(bot.avatar_url ? { avatarUrl: bot.avatar_url } : {}),
       ...(typeof bot.activate_status === 'number' ? { activateStatus: bot.activate_status } : {}),
     };
+  }
+
+  async getChatName(chatId: string): Promise<string | undefined> {
+    const cleanId = chatId.trim();
+    if (!cleanId) return undefined;
+    if (this.chatNameCache.has(cleanId)) {
+      return this.chatNameCache.get(cleanId) ?? undefined;
+    }
+    try {
+      const res = await this.requestJson<{ data?: { name?: string } }>(
+        `/open-apis/im/v1/chats/${encodeURIComponent(cleanId)}`,
+        { method: 'GET' }
+      );
+      const name = res.data?.name?.trim() || null;
+      if (this.chatNameCache.size > 256) {
+        this.chatNameCache.clear();
+      }
+      this.chatNameCache.set(cleanId, name);
+      return name ?? undefined;
+    } catch {
+      // Missing optional `im:chat:readonly` scope or transient error — fall back cleanly.
+      return undefined;
+    }
   }
 
   async sendMessage(args: {

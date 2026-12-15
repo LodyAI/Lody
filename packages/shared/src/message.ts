@@ -1097,6 +1097,8 @@ export type SessionBotTriggersResponse = {
   pendingPairings?: import('./bot-connectors').BotConnectionPendingPairing[];
   /** Active persistent Channel conversations managed by this Bot. */
   channelContexts?: import('./bot-connectors').BotChannelContextSummary[];
+  /** Discovered external group chats for per-group member authorization toggles. */
+  knownGroups?: import('./bot-connectors').BotConnectionGroupSummary[];
 };
 
 export type SessionBotDiagnosticsRequest = {

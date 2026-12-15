@@ -305,6 +305,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
           enableGroupAt: false,
           replyToMessage: true,
           accessPolicy: 'owner_only',
+          allowedGroupIds: [],
         },
       },
       remoteBotOpenId: 'ou_bot_self',
@@ -339,6 +340,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
           enableGroupAt: false,
           replyToMessage: true,
           accessPolicy: 'owner_only',
+          allowedGroupIds: [],
         },
       },
       remoteBotOpenId: 'ou_owner_1',
@@ -385,6 +387,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
           enableGroupAt: false,
           replyToMessage: true,
           accessPolicy: 'owner_only',
+          allowedGroupIds: [],
         },
       },
       secrets: { appSecret: 'sec_fast' },
@@ -408,7 +411,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     await handle.dispose();
   });
 
-  it('parses group @mentions with thread/root conversation keys and ignores non-bot mentions', () => {
+  it('maps every @mention in the same group to one shared group conversation key and separates distinct groups', () => {
     const groupConfig = {
       pluginId: 'feishu' as const,
       settings: { domain: 'feishu', appId: 'cli_a1b2c3d4e5f60001' },
@@ -417,6 +420,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
         enableGroupAt: true,
         replyToMessage: true,
         accessPolicy: 'owner_only' as const,
+        allowedGroupIds: [],
       },
     };
 
@@ -445,37 +449,36 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       },
     });
 
-    // Fresh @Bot in group anchors on message_id.
-    const rootParsed = parseFeishuInboundMessage({
+    // First @Bot in group maps to group:<tenant>:<chatId>.
+    const firstMsg = parseFeishuInboundMessage({
       connectionId: 'conn_1',
       config: groupConfig,
       remoteBotOpenId: 'ou_bot_self',
       envelope: baseEvent({}),
     });
-    expect(rootParsed).toMatchObject({
+    expect(firstMsg).toMatchObject({
       text: '帮我查一下发布进度',
       mentionedBot: true,
       ref: {
         chatType: 'group',
         chatId: 'oc_group_eng',
-        conversationKey: 'group:tenant_1:oc_group_eng:om_grp_1',
+        conversationKey: 'group:tenant_1:oc_group_eng',
       },
     });
 
-    // Quote-replying to the bot's reply shares the same root_id -> same conversationKey!
-    const followUp = parseFeishuInboundMessage({
+    // Another standalone @Bot in the SAME group (without quoting) shares the exact same conversationKey!
+    const secondMsg = parseFeishuInboundMessage({
       connectionId: 'conn_1',
       config: groupConfig,
       remoteBotOpenId: 'ou_bot_self',
       envelope: baseEvent({
         message_id: 'om_grp_2',
-        root_id: 'om_grp_1',
-        parent_id: 'om_bot_reply_1',
+        content: JSON.stringify({ text: '@_user_1 再顺便查一下昨天的 PR' }),
       }),
     });
-    expect(followUp?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng:om_grp_1');
+    expect(secondMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng');
 
-    // Topic group anchors on thread_id and preserves threadId for replyInThread.
+    // Topic message in the same group shares the group conversationKey while preserving threadId for replyInThread.
     const topicMsg = parseFeishuInboundMessage({
       connectionId: 'conn_1',
       config: groupConfig,
@@ -485,8 +488,20 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
         thread_id: 'omt_release_42',
       }),
     });
-    expect(topicMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng:omt_release_42');
+    expect(topicMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng');
     expect(topicMsg?.ref.threadId).toBe('omt_release_42');
+
+    // A different Feishu group gets its own distinct conversationKey.
+    const otherGroupMsg = parseFeishuInboundMessage({
+      connectionId: 'conn_1',
+      config: groupConfig,
+      remoteBotOpenId: 'ou_bot_self',
+      envelope: baseEvent({
+        message_id: 'om_other_1',
+        chat_id: 'oc_group_product',
+      }),
+    });
+    expect(otherGroupMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_product');
 
     // Mentioning another colleague or @all without mentioning the bot is ignored.
     expect(

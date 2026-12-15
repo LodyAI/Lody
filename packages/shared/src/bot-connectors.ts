@@ -32,6 +32,8 @@ export const BotChannelSettingsSchema = z
     enableGroupAt: z.boolean().default(false),
     replyToMessage: z.boolean().default(true),
     accessPolicy: BotChannelAccessPolicySchema.default('owner_only'),
+    /** External group chat IDs explicitly authorized by the Bot owner for all group members to @mention the Bot. */
+    allowedGroupIds: z.array(z.string().trim().min(1).max(160)).max(200).default([]),
   })
   .strict();
 export type BotChannelSettings = z.infer<typeof BotChannelSettingsSchema>;
@@ -61,6 +63,7 @@ export const BotConnectionConfigSchema = z
       enableGroupAt: false,
       replyToMessage: true,
       accessPolicy: 'owner_only',
+      allowedGroupIds: [],
     }),
   })
   .strict();
@@ -186,6 +189,16 @@ export type BotChannelContextSummary = Omit<
 > & {
   contextSessionId: SessionId;
 };
+
+export const BotConnectionGroupSummarySchema = z
+  .object({
+    connectionId: z.string().trim().min(1).max(128),
+    chatId: z.string().trim().min(1).max(160),
+    title: z.string().trim().max(160).optional(),
+    lastSeenAt: z.number().finite().nonnegative(),
+  })
+  .strict();
+export type BotConnectionGroupSummary = z.infer<typeof BotConnectionGroupSummarySchema>;
 
 export interface ExternalConversationRef {
   readonly pluginId: ConnectorPluginId;

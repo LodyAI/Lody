@@ -4,6 +4,7 @@ import {
   type BotChannelContextSummary,
   type BotChannelSettings,
   type BotConnectionDoc,
+  type BotConnectionGroupSummary,
   type BotConnectionPendingPairing,
   type BotConnectionRuntimeStatus,
   type BotTriggerAction,
@@ -27,6 +28,7 @@ import {
   Trash2,
   UserCheck,
   UserMinus,
+  Users,
 } from 'lucide-react';
 import { useState, type ComponentType } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -52,6 +54,7 @@ export interface ConnectionDetailViewProps {
   readonly machineName: string;
   readonly pendingPairings: readonly BotConnectionPendingPairing[];
   readonly channelContexts: readonly BotChannelContextSummary[];
+  readonly knownGroups: readonly BotConnectionGroupSummary[];
   readonly stableNow: Date;
   readonly saving: boolean;
   readonly onSavingChange: (saving: boolean) => void;
@@ -397,6 +400,7 @@ export function ChannelConnectionDetailView({
   machineName,
   pendingPairings,
   channelContexts,
+  knownGroups,
   stableNow,
   saving,
   onSavingChange,
@@ -467,6 +471,15 @@ export function ChannelConnectionDetailView({
     } finally {
       onSavingChange(false);
     }
+  };
+
+  const allowedGroupIds = connection.config.channel.allowedGroupIds ?? [];
+
+  const handleToggleGroupAuthorized = async (chatId: string, allowed: boolean) => {
+    const next = allowed
+      ? [...new Set([...allowedGroupIds, chatId])]
+      : allowedGroupIds.filter((id) => id !== chatId);
+    await handleUpdateChannelSetting({ allowedGroupIds: next });
   };
 
   const handleConfirmPairing = async () => {
@@ -588,7 +601,13 @@ export function ChannelConnectionDetailView({
               {t('bot.triggers.feishu.accessScopeLabel', 'Access Scope')}
             </span>
             <span {...stylex.props(styles.metaVal)}>
-              {t('bot.triggers.feishu.accessOwnerOnly', 'Owner only (paired identity)')}
+              {allowedGroupIds.length > 0
+                ? t(
+                    'bot.triggers.feishu.accessOwnerAndGroups',
+                    'Owner + {{count}} authorized group(s)',
+                    { count: allowedGroupIds.length }
+                  )
+                : t('bot.triggers.feishu.accessOwnerOnly', 'Owner only (paired identity)')}
             </span>
           </div>
 
@@ -720,7 +739,7 @@ export function ChannelConnectionDetailView({
               <span {...stylex.props(styles.fieldHint)}>
                 {t(
                   'bot.triggers.feishu.enableGroupAtHint',
-                  'Respond when the DM-paired owner @mentions this Bot in group chats, keeping each thread isolated.'
+                  'Respond when the DM-paired owner @mentions this Bot in group chats, keeping one continuous conversation per group.'
                 )}
               </span>
             </div>
@@ -754,6 +773,81 @@ export function ChannelConnectionDetailView({
             />
           </div>
         </div>
+
+        {connection.config.channel.enableGroupAt ? (
+          <div {...stylex.props(styles.sectionCard)}>
+            <div {...stylex.props(styles.sectionHeader)}>
+              <span {...stylex.props(styles.sectionTitle)}>
+                <Users size={13} />
+                {t('bot.triggers.feishu.groupAuthTitle', 'Group Member Access')}
+              </span>
+              <div {...stylex.props(styles.chipRow)}>
+                {allowedGroupIds.length > 0 ? (
+                  <span {...stylex.props(styles.statusPill, styles.statusSuccess)}>
+                    {t('bot.triggers.feishu.groupAuthCount', '{{count}} allowed', {
+                      count: allowedGroupIds.length,
+                    })}
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={refreshing || saving}
+                  onClick={() => void handleRefresh()}
+                  title={t('common.refresh', 'Refresh')}
+                  {...stylex.props(styles.iconBtn)}
+                >
+                  <RefreshCw size={13} />
+                </button>
+              </div>
+            </div>
+
+            <span {...stylex.props(styles.fieldHint)}>
+              {t(
+                'bot.triggers.feishu.groupAuthHint',
+                'You can always @mention this Bot in any group. Turn on a group below to let all members of that group @mention it too. Groups appear here automatically once @mentioned.'
+              )}
+            </span>
+
+            {knownGroups.length === 0 ? (
+              <span {...stylex.props(styles.fieldHint)}>
+                {t(
+                  'bot.triggers.feishu.groupAuthEmpty',
+                  'No groups detected yet — add this bot to a Feishu group, @mention it once, then click Refresh.'
+                )}
+              </span>
+            ) : (
+              <div {...stylex.props(styles.identityList)}>
+                {knownGroups.map((group) => {
+                  const isAllowed = allowedGroupIds.includes(group.chatId);
+                  return (
+                    <div key={group.chatId} {...stylex.props(styles.identityRow)}>
+                      <div {...stylex.props(styles.identityInfo)}>
+                        <span {...stylex.props(styles.identityPrimary)}>
+                          {group.title || maskExternalId(group.chatId)}
+                        </span>
+                        <span {...stylex.props(styles.identitySub)}>
+                          {isAllowed
+                            ? t('bot.triggers.feishu.groupAuthStatusAllowed', 'All group members')
+                            : t('bot.triggers.feishu.groupAuthStatusOwnerOnly', 'Owner only')}
+                          {' · '}
+                          {formatLocalizedRelativeTime(group.lastSeenAt, t, stableNow)}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={isAllowed}
+                        disabled={saving || connection.boundIdentities.length === 0}
+                        onCheckedChange={(checked) =>
+                          void handleToggleGroupAuthorized(group.chatId, checked)
+                        }
+                        aria-label={group.title || group.chatId}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : null}
 
         {channelContexts.length > 0 ? (
           <div {...stylex.props(styles.sectionCard)}>
@@ -871,6 +965,7 @@ export function FeishuConnectForm({
               enableGroupAt: true,
               replyToMessage: true,
               accessPolicy: 'owner_only',
+              allowedGroupIds: [],
             },
           },
           ...(cleanSecret ? { secrets: { appSecret: cleanSecret } } : {}),
