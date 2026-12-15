@@ -1,0 +1,646 @@
+use lody_app::{ApplicationService, PortErrorKind};
+use lody_engine::{
+    EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
+};
+use lody_ports::{
+    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
+    AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
+    BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlaneRoom, DataPlaneSyncPort,
+    InboxStorePort, InstalledArtifact, MachineAccessCheck, MachineAccessDecision, MachineId,
+    ManagedArtifactSource, PortError, PortResult, ProfileId, SequentialIdGenerator, SessionId,
+    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, SubmissionStage, TurnId,
+    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
+    UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger, UserId,
+    VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
+};
+use lody_runtime::{DaemonDependencies, DaemonRuntime};
+use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct DisabledExecution;
+
+impl InboxStorePort for DisabledExecution {
+    fn store_name(&self) -> &'static str {
+        "disabled"
+    }
+    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+        Err(PortError::capability_unavailable("inbox"))
+    }
+    fn claim_next_runnable(
+        &self,
+        _: &WorkspaceId,
+        _: &SessionId,
+    ) -> PortResult<Option<AdmittedTurnInput>> {
+        Ok(None)
+    }
+    fn update_submission_stage(
+        &self,
+        _: &WorkspaceId,
+        _: &SessionId,
+        _: &TurnId,
+        _: SubmissionStage,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("inbox"))
+    }
+    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+        Err(PortError::capability_unavailable("inbox"))
+    }
+}
+
+impl ArtifactRegistryPort for DisabledExecution {
+    fn source(&self) -> &ManagedArtifactSource {
+        &ManagedArtifactSource::Disabled
+    }
+    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+        Err(PortError::capability_unavailable("artifacts"))
+    }
+}
+
+impl AcpLauncherPort for DisabledExecution {
+    fn max_concurrent_starts(&self) -> usize {
+        1
+    }
+    fn launch_session(
+        &self,
+        _: &AcpSpawnSpec,
+        _: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        Err(PortError::capability_unavailable("acp"))
+    }
+}
+
+struct MockCloudControlPlane {
+    authenticated: bool,
+}
+
+impl ControlPlanePort for MockCloudControlPlane {
+    fn verify_machine_access(&self, _: &MachineAccessCheck) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("streams"))
+    }
+    fn verify_session_history_read(
+        &self,
+        _: &WorkspaceId,
+        _: &MachineId,
+        _: &SessionId,
+        _: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+    fn has_authenticated_session(&self) -> Option<bool> {
+        Some(self.authenticated)
+    }
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(self.authenticated.then(|| UserId("user_cloud_1".into())))
+    }
+}
+
+struct MockCloudBackend {
+    profile: BackendProfile,
+    control: MockCloudControlPlane,
+}
+
+impl MockCloudBackend {
+    fn new(control_api_url: String, authenticated: bool) -> Self {
+        Self {
+            profile: BackendProfile {
+                profile_id: ProfileId("cloud-test".into()),
+                server_origin: control_api_url.clone(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-test".into(),
+                    control_api_url,
+                    auth_issuer_url: "https://auth.example.test".into(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            control: MockCloudControlPlane { authenticated },
+        }
+    }
+}
+
+impl BackendPort for MockCloudBackend {
+    fn profile(&self) -> &BackendProfile {
+        &self.profile
+    }
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        &self.control
+    }
+}
+
+fn build_fixture(
+    path: &Path,
+    backend: Option<Arc<dyn BackendPort>>,
+    catalog_dir: Option<&Path>,
+) -> (
+    DaemonRuntime,
+    Arc<LoroEngineHub>,
+    WorkspaceId,
+    VerifiedPrincipal,
+) {
+    let machine = MachineId("machine-p2d2".into());
+    let hub = LoroEngineHub::in_memory(machine.clone());
+    let workspace = WorkspaceId("ws-p2d2".into());
+    // 2026-12-15T00:00:00Z = 1_797_292_800_000 ms
+    let clock = Arc::new(VirtualClock::new(1_797_292_800_000));
+    let mut runtime = DaemonRuntime::new(DaemonDependencies {
+        machine_id: machine.clone(),
+        identity: Arc::new(StaticMachineIdentity(machine)),
+        default_cwd: path.to_path_buf(),
+        shell_command: ("unused".into(), vec![]),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
+        inbox: Arc::new(DisabledExecution),
+        projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), workspace.clone())),
+        schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(UnavailableGithubPollerClient),
+        diff_store: Arc::new(LocalTurnDiffStore::new(path)),
+        artifacts: Arc::new(DisabledExecution),
+        acp: Arc::new(DisabledExecution),
+        pty: Arc::new(UnavailablePtyPort),
+        worktree: Arc::new(GitWorktreeManager::new(path)),
+        backend,
+        clock,
+        ids: Arc::new(SequentialIdGenerator::default()),
+    })
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    if let Some(dir) = catalog_dir {
+        runtime = runtime.with_data_dir(dir.to_path_buf());
+    }
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("alice".into())),
+    };
+    (runtime, hub, workspace, caller)
+}
+
+#[test]
+fn today_read_edit_list_search_roundtrip_persists_in_loro() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _hub, ws, caller) = build_fixture(dir.path(), None, None);
+
+    // 1. Add a root todo and a nested outline subtree on today (2026-12-15).
+    let added = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "Ship P2-D2 runtime wiring", "todo": true }),
+        )
+        .unwrap();
+    assert_eq!(added["date"], "2026-12-15");
+    assert_eq!(added["userId"], "alice");
+    let root_id = added["createdIds"][0].as_str().unwrap().to_string();
+    let root_link = added["createdLinks"][0].as_str().unwrap().to_string();
+    assert!(root_link.contains("lody://today/alice/2026-12-15?workspace=ws-p2d2&focus="));
+
+    let outline_added = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({
+                "under": root_id,
+                "outline": true,
+                "text": "- [ ] Wire Today Loro\n  - [x] Register doc in meta\n- [ ] Wire Schedule options"
+            }),
+        )
+        .unwrap();
+    assert_eq!(outline_added["createdIds"].as_array().unwrap().len(), 3);
+    let child1_id = outline_added["createdIds"][0].as_str().unwrap().to_string();
+    let grandchild_id = outline_added["createdIds"][1].as_str().unwrap().to_string();
+    let child2_id = outline_added["createdIds"][2].as_str().unwrap().to_string();
+
+    // 2. Read full page and verify hierarchy + markdown.
+    let read_res = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    assert_eq!(read_res["exists"], true);
+    assert_eq!(read_res["totalNodes"], 4);
+    assert_eq!(read_res["returnedNodes"], 4);
+    assert_eq!(read_res["truncated"], false);
+    let nodes = read_res["nodes"].as_array().unwrap();
+    assert_eq!(nodes[0]["text"], "Ship P2-D2 runtime wiring");
+    assert_eq!(nodes[0]["todo"], "open");
+    assert_eq!(nodes[0]["childCount"], 2);
+    assert_eq!(nodes[0]["descendantCount"], 3);
+    assert_eq!(nodes[1]["depth"], 1);
+    assert_eq!(nodes[1]["text"], "Wire Today Loro");
+    assert_eq!(nodes[2]["depth"], 2);
+    assert_eq!(nodes[2]["todo"], "done");
+
+    // 3. Edit with expectText conflict check and mention protection.
+    let conflict = runtime.today_edit(
+        &caller,
+        &ws,
+        "edit",
+        json!({
+            "ref": root_link,
+            "text": "Updated",
+            "expectText": "Wrong text"
+        }),
+    );
+    assert_eq!(conflict.unwrap_err().kind, PortErrorKind::Conflict);
+
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({
+                "ref": root_link,
+                "text": "Ship P2-D2 \u{FFFC} runtime wiring",
+                "expectText": "Ship P2-D2 runtime wiring"
+            }),
+        )
+        .unwrap();
+    assert_eq!(edited["node"]["text"], "Ship P2-D2 \u{FFFC} runtime wiring");
+
+    // Dropping mention without allowDropMentions must fail.
+    let drop_err = runtime.today_edit(
+        &caller,
+        &ws,
+        "edit",
+        json!({ "ref": root_id, "text": "No mention" }),
+    );
+    assert_eq!(drop_err.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // 4. Toggle / done / clear todo states.
+    let todo_done = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "todo",
+            json!({ "refs": [child1_id], "mode": "done" }),
+        )
+        .unwrap();
+    assert_eq!(todo_done["updated"][0]["todo"], "done");
+
+    let todo_clear = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "todo",
+            json!({ "refs": [child2_id], "mode": "clear" }),
+        )
+        .unwrap();
+    assert!(todo_clear["updated"][0].get("todo").is_none());
+
+    // 5. Add a note on another date and verify list + search across dates.
+    let _yesterday = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "date": "yesterday", "text": "Prepare P2-D2 design notes", "todo": true }),
+        )
+        .unwrap();
+
+    let listed = runtime.today_read(&caller, &ws, "list", json!({})).unwrap();
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["date"], "2026-12-15");
+    assert_eq!(entries[1]["date"], "2026-12-14");
+
+    let search_hits = runtime
+        .today_read(
+            &caller,
+            &ws,
+            "search",
+            json!({ "query": "meta", "todo": "done" }),
+        )
+        .unwrap();
+    let hits = search_hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], grandchild_id);
+    assert_eq!(hits[0]["ancestors"].as_array().unwrap().len(), 2);
+
+    // 6. Move child2 under root level ("root").
+    let moved = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "move",
+            json!({ "refs": [child2_id], "under": "root" }),
+        )
+        .unwrap();
+    assert_eq!(moved["movedLinks"].as_array().unwrap().len(), 1);
+
+    // 7. Non-recursive rm of a parent with children fails; recursive rm succeeds.
+    let non_rec_err = runtime.today_edit(&caller, &ws, "rm", json!({ "refs": [root_id] }));
+    assert_eq!(non_rec_err.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    let rec_rm = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "rm",
+            json!({ "refs": [root_id, "999@1"], "recursive": true }),
+        )
+        .unwrap();
+    assert_eq!(rec_rm["removedLinks"].as_array().unwrap().len(), 1);
+    assert_eq!(rec_rm["alreadyMissing"], json!(["999@1"]));
+
+    let after_rm = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    assert_eq!(after_rm["totalNodes"], 1);
+    assert_eq!(after_rm["nodes"][0]["id"], child2_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_agent_feedback_rejects_secrets_offline_and_submits_to_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = SessionId("sess-fb".into());
+
+    // 1. Local-only (no backend) returns Unauthorized, never silently dropped.
+    let (local_rt, _, ws, caller) = build_fixture(dir.path(), None, None);
+    let err = local_rt
+        .submit_agent_feedback(
+            &caller,
+            &ws,
+            &session,
+            "Please add keyboard shortcut for split view.",
+            "0.99.0",
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Unauthorized);
+
+    // 2. Secret detection blocks submission even in direct ApplicationService calls.
+    let secret_err = local_rt
+        .submit_agent_feedback(
+            &caller,
+            &ws,
+            &session,
+            "Token leaked: sk-1234567890abcdef",
+            "0.99.0",
+        )
+        .unwrap_err();
+    assert_eq!(secret_err.kind, PortErrorKind::InvalidInput);
+
+    // 3. Connected to cloud backend: real HTTP POST /api/mutation roundtrip.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_srv = Arc::clone(&captured);
+
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = stream.read(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]);
+        if let Some((_, body)) = raw.split_once("\r\n\r\n")
+            && let Ok(parsed) = serde_json::from_str::<Value>(body)
+        {
+            *captured_srv.lock().unwrap() = Some(parsed);
+        }
+        let resp_body = r#"{"status":"success","value":{"ok":true,"feedbackId":"fb_cloud_42"}}"#;
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        stream.write_all(http_resp.as_bytes()).await.unwrap();
+    });
+
+    let creds_dir = dir.path().join("creds");
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    std::fs::write(
+        creds_dir.join("credentials.json"),
+        r#"{"token":"cli_tok_valid_123"}"#,
+    )
+    .unwrap();
+
+    let backend: Arc<dyn BackendPort> = Arc::new(MockCloudBackend::new(
+        format!("http://127.0.0.1:{}", addr.port()),
+        true,
+    ));
+    let (cloud_rt, _, ws, caller) = build_fixture(dir.path(), Some(backend), Some(&creds_dir));
+    let res = cloud_rt
+        .submit_agent_feedback(
+            &caller,
+            &ws,
+            &session,
+            "Preview panel should remember zoom level.",
+            "0.99.0",
+        )
+        .unwrap();
+    server_task.await.unwrap();
+
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["feedbackId"], "fb_cloud_42");
+    let req_body = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(req_body["path"], "agentFeedback:submitFromCli");
+    assert_eq!(req_body["args"]["cliToken"], "cli_tok_valid_123");
+    assert_eq!(req_body["args"]["source"], "mcp");
+    assert_eq!(
+        req_body["args"]["feedback"],
+        "Preview panel should remember zoom level."
+    );
+    assert_eq!(req_body["args"]["systemInfo"]["cliVersion"], "0.99.0");
+}
+
+#[test]
+fn simulator_preview_control_returns_structured_host_gated_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _hub, ws, caller) = build_fixture(dir.path(), None, None);
+    let sid = SessionId("sess-sim".into());
+
+    // Invalid platform is rejected cleanly.
+    let bad_platform =
+        runtime.simulator_preview_control(&caller, &ws, &sid, "webos", json!({ "action": "list" }));
+    assert_eq!(bad_platform.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // Status without an active preview succeeds with no preview handle.
+    let status_idle = runtime
+        .simulator_preview_control(&caller, &ws, &sid, "android", json!({ "action": "status" }))
+        .unwrap();
+    assert_eq!(status_idle["type"], "android-emulator/control_response");
+    assert_eq!(status_idle["success"], true);
+    assert!(status_idle.get("preview").is_none());
+
+    // Stop with unknown operationId returns structured unavailable error.
+    let stop_missing = runtime
+        .simulator_preview_control(
+            &caller,
+            &ws,
+            &sid,
+            "android",
+            json!({ "action": "stop", "operationId": "op-nonexistent" }),
+        )
+        .unwrap();
+    assert_eq!(stop_missing["success"], false);
+    assert_eq!(stop_missing["error"], "unavailable");
+
+    // List on android returns either a real device array or structured `environment` error.
+    let android_list = runtime
+        .simulator_preview_control(&caller, &ws, &sid, "android", json!({ "action": "list" }))
+        .unwrap();
+    assert_eq!(android_list["type"], "android-emulator/control_response");
+    if android_list["success"] == true {
+        assert!(android_list["devices"].is_array());
+    } else {
+        assert_eq!(android_list["error"], "environment");
+    }
+
+    // List on ios: on macOS either real devices or `environment`, on non-macOS `unsupported`.
+    let ios_list = runtime
+        .simulator_preview_control(&caller, &ws, &sid, "ios", json!({ "action": "list" }))
+        .unwrap();
+    assert_eq!(ios_list["type"], "ios-simulator/control_response");
+    if cfg!(target_os = "macos") {
+        if ios_list["success"] == true {
+            assert!(ios_list["devices"].is_array());
+        } else {
+            assert_eq!(ios_list["error"], "environment");
+        }
+    } else {
+        assert_eq!(ios_list["success"], false);
+        assert_eq!(ios_list["error"], "unsupported");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn propose_schedule_with_options_persists_destination_and_target_losslessly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, ws, caller) = build_fixture(dir.path(), None, None);
+    let invoking_session = SessionId("sess-sched-1".into());
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&["e", "session-sess-sched-1"], &json!(true))],
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        "sess-sched-1",
+        &BTreeMap::from([
+            ("userId".into(), json!("alice")),
+            ("machineId".into(), json!("machine-p2d2")),
+        ]),
+    )
+    .unwrap();
+    let registry_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+
+    // 1. new_session + full target object.
+    let dest_new = json!({ "kind": "new_session" });
+    let target_full = json!({
+        "machineId": "machine-p2d2",
+        "agentConfigId": "cfg-claude",
+        "agentRoleId": "role-reviewer",
+        "projectId": "proj-1",
+        "project": { "kind": "local", "localProjectId": "proj-1" }
+    });
+    let out1 = runtime
+        .propose_schedule_with_options(
+            &caller,
+            &ws,
+            &invoking_session,
+            "req_new_1".to_string(),
+            "Daily Review".to_string(),
+            "Summarize open PRs".to_string(),
+            json!({ "kind": "daily", "hour": 9, "minute": 0, "timeZone": "UTC" }),
+            Some(dest_new.clone()),
+            Some(target_full.clone()),
+        )
+        .unwrap();
+    assert_eq!(out1.status, "pending_confirmation");
+
+    let persisted1 = hub
+        .flock_get_value(&ws, &registry_room, &["proposal", &out1.proposal_id])
+        .unwrap()
+        .expect("proposal card persisted");
+    assert_eq!(persisted1["destination"], dest_new);
+    assert_eq!(persisted1["target"], target_full);
+    assert_eq!(persisted1["title"], "Daily Review");
+
+    // 2. own_session.
+    let dest_own = json!({ "kind": "own_session" });
+    let out2 = runtime
+        .propose_schedule_with_options(
+            &caller,
+            &ws,
+            &invoking_session,
+            "req_own_2".to_string(),
+            "Own Session Check".to_string(),
+            "Check CI".to_string(),
+            json!({ "kind": "interval", "everyMinutes": 30 }),
+            Some(dest_own.clone()),
+            None,
+        )
+        .unwrap();
+    let persisted2 = hub
+        .flock_get_value(&ws, &registry_room, &["proposal", &out2.proposal_id])
+        .unwrap()
+        .expect("own_session proposal persisted");
+    assert_eq!(persisted2["destination"], dest_own);
+    assert!(persisted2.get("target").is_none());
+
+    // 3. existing_session.
+    let dest_existing = json!({ "kind": "existing_session", "sessionId": "sess-target-9" });
+    let out3 = runtime
+        .propose_schedule_with_options(
+            &caller,
+            &ws,
+            &invoking_session,
+            "req_existing_3".to_string(),
+            "Existing Session Ping".to_string(),
+            "Post status update".to_string(),
+            json!({ "kind": "daily", "hour": 18, "minute": 30, "timeZone": "UTC" }),
+            Some(dest_existing.clone()),
+            Some(json!({ "machineId": "machine-p2d2" })),
+        )
+        .unwrap();
+    let persisted3 = hub
+        .flock_get_value(&ws, &registry_room, &["proposal", &out3.proposal_id])
+        .unwrap()
+        .expect("existing_session proposal persisted");
+    assert_eq!(persisted3["destination"], dest_existing);
+    assert_eq!(persisted3["target"], json!({ "machineId": "machine-p2d2" }));
+
+    // 4. Idempotent replay with same requestId returns identical proposal_id and preserves fields.
+    let out1_replay = runtime
+        .propose_schedule_with_options(
+            &caller,
+            &ws,
+            &invoking_session,
+            "req_new_1".to_string(),
+            "Daily Review".to_string(),
+            "Summarize open PRs".to_string(),
+            json!({ "kind": "daily", "hour": 9, "minute": 0, "timeZone": "UTC" }),
+            Some(json!({ "kind": "own_session" })),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out1_replay.proposal_id, out1.proposal_id);
+    let persisted1_after = hub
+        .flock_get_value(&ws, &registry_room, &["proposal", &out1.proposal_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted1_after["destination"], dest_new);
+    assert_eq!(persisted1_after["target"], target_full);
+}
