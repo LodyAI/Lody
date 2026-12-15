@@ -12,15 +12,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 pub(super) struct CloudSessionRuntime {
-    convex: RwLock<Arc<ConvexAsyncClient>>,
-    cfg: RwLock<CloudSessionConfig>,
+    convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
+    cfg: Arc<RwLock<CloudSessionConfig>>,
     env: Option<CloudEnvConfig>,
     fixed_profile: Option<ServerProfile>,
     data_dir: PathBuf,
-    reload_lock: Mutex<()>,
+    reload_lock: Arc<Mutex<()>>,
 }
 
 impl CloudSessionRuntime {
+    #[cfg(test)]
     pub(super) fn new(
         convex: Arc<ConvexAsyncClient>,
         cfg: CloudSessionConfig,
@@ -29,12 +30,30 @@ impl CloudSessionRuntime {
         data_dir: PathBuf,
     ) -> Self {
         Self {
-            convex: RwLock::new(convex),
-            cfg: RwLock::new(cfg),
+            convex: Arc::new(RwLock::new(convex)),
+            cfg: Arc::new(RwLock::new(cfg)),
             env,
             fixed_profile,
             data_dir,
-            reload_lock: Mutex::new(()),
+            reload_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(super) fn from_shared(
+        convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
+        cfg: Arc<RwLock<CloudSessionConfig>>,
+        reload_lock: Arc<Mutex<()>>,
+        env: Option<CloudEnvConfig>,
+        fixed_profile: Option<ServerProfile>,
+        data_dir: PathBuf,
+    ) -> Self {
+        Self {
+            convex,
+            cfg,
+            env,
+            fixed_profile,
+            data_dir,
+            reload_lock,
         }
     }
 
@@ -232,7 +251,8 @@ impl CloudCoordinator {
             .await
         {
             Ok(()) => Ok(()),
-            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+            Err(err) => {
+                let is_unauth = err.kind == PortErrorKind::Unauthorized;
                 match self.try_reload_bound_credentials(Some(workspace_id)) {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
                         match new_convex
@@ -252,13 +272,17 @@ impl CloudCoordinator {
                             Err(retry_err) => Err(retry_err),
                         }
                     }
-                    CredentialReloadOutcome::Rejected(binding_err) => Err(PortError::auth_revoked(
-                        format!("reloaded credentials rejected: {}", binding_err.message),
-                    )),
-                    CredentialReloadOutcome::Unchanged => Err(err),
+                    CredentialReloadOutcome::Rejected(binding_err) if is_unauth => {
+                        Err(PortError::auth_revoked(format!(
+                            "reloaded credentials rejected: {}",
+                            binding_err.message
+                        )))
+                    }
+                    CredentialReloadOutcome::Rejected(_) | CredentialReloadOutcome::Unchanged => {
+                        Err(err)
+                    }
                 }
             }
-            Err(err) => Err(err),
         }
     }
 

@@ -669,14 +669,19 @@ pub fn notify_live_daemon_cloud_recheck(data_dir: &Path) -> bool {
     let Some(meta) = probe_live_daemon(data_dir) else {
         return false;
     };
-    unix_http_status_checked(send_unix_http(
+    let Ok(body) = unix_http_status_checked(send_unix_http(
         Path::new(&meta.control_socket_path),
         "POST",
         "/cloud/recheck",
         meta.token.as_deref(),
         Some(&json!({})),
-    ))
-    .is_ok()
+    )) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("triggered").and_then(|t| t.as_bool()))
+        .unwrap_or(false)
 }
 
 pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {

@@ -20,6 +20,7 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
     ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
 };
+use parking_lot::RwLock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -157,7 +158,7 @@ pub fn discover_server_profile_blocking(
 /// [`PortErrorKind::CapabilityUnavailable`] when disabled in [`ServerProfile`].
 pub struct ConvexControlBackend {
     profile: ServerProfile,
-    convex: Arc<ConvexAsyncClient>,
+    convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
     clock: Arc<dyn ClockPort>,
     auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     scm_provider_kind: ScmProviderKind,
@@ -202,7 +203,7 @@ impl ConvexControlBackend {
         } else {
             ScmProviderKind::GenericGit
         };
-        let convex = Arc::new(ConvexAsyncClient::new(session)?);
+        let convex = Arc::new(RwLock::new(Arc::new(ConvexAsyncClient::new(session)?)));
         Ok(Self {
             profile,
             convex,
@@ -223,6 +224,20 @@ impl ConvexControlBackend {
         clock: Arc<dyn ClockPort>,
         auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> PortResult<Self> {
+        Self::from_profile_and_shared_client(
+            profile,
+            Arc::new(RwLock::new(convex)),
+            clock,
+            auth_revoked,
+        )
+    }
+
+    pub(crate) fn from_profile_and_shared_client(
+        profile: ServerProfile,
+        convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
+        clock: Arc<dyn ClockPort>,
+        auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> PortResult<Self> {
         profile.validate()?;
         let scm_provider_kind = if profile.server_id.is_official_cloud() {
             ScmProviderKind::GitHubCloud
@@ -230,6 +245,7 @@ impl ConvexControlBackend {
             ScmProviderKind::GenericGit
         };
         let default_machine_name = convex
+            .read()
             .config()
             .credentials
             .machine_name
@@ -255,8 +271,17 @@ impl ConvexControlBackend {
         clock: Arc<dyn ClockPort>,
         auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> PortResult<Self> {
+        Self::from_cloud_shared_client(session, Arc::new(RwLock::new(convex)), clock, auth_revoked)
+    }
+
+    pub(crate) fn from_cloud_shared_client(
+        session: &CloudSessionConfig,
+        convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
+        clock: Arc<dyn ClockPort>,
+        auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> PortResult<Self> {
         let profile = build_cloud_env_server_profile(session)?;
-        Self::from_profile_and_client(profile, convex, clock, auth_revoked)
+        Self::from_profile_and_shared_client(profile, convex, clock, auth_revoked)
     }
 
     /// Constructs a [`ConvexControlBackend`] strictly from [`ServerProfile`] endpoints
@@ -317,7 +342,11 @@ impl ConvexControlBackend {
         self
     }
 
-    fn optional_token(&self) -> Option<&str> {
+    fn current_convex(&self) -> Arc<ConvexAsyncClient> {
+        Arc::clone(&self.convex.read())
+    }
+
+    fn optional_token(&self) -> Option<String> {
         if self
             .auth_revoked
             .as_ref()
@@ -325,11 +354,12 @@ impl ConvexControlBackend {
         {
             return None;
         }
-        let trimmed = self.convex.config().credentials.token.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
+        let convex = self.current_convex();
+        let trimmed = convex.config().credentials.token.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
-    fn require_token(&self) -> PortResult<&str> {
+    fn require_token(&self) -> PortResult<String> {
         self.optional_token()
             .ok_or_else(|| PortError::auth_revoked("missing backend auth token"))
     }
@@ -343,11 +373,11 @@ impl ConvexControlBackend {
     ) -> PortResult<Resp> {
         let token = self.require_token()?;
         let url = format!("{}{}", base_url.trim_end_matches('/'), path);
-        let resp = self
-            .convex
+        let convex = self.current_convex();
+        let resp = convex
             .http_client()
             .post(&url)
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .json(body)
             .send()
             .await
@@ -373,13 +403,14 @@ impl ConvexControlBackend {
     }
 
     pub async fn verify_session_preview_control(&self, input: &Value) -> PortResult<Value> {
-        let auth_base = self.convex.config().auth_base_url.trim();
+        let convex = self.current_convex();
+        let auth_base = convex.config().auth_base_url.trim().to_string();
         if auth_base.is_empty() {
             return Err(PortError::capability_unavailable("remotePreview"));
         }
         let parsed: Value = self
             .post_service_json(
-                auth_base,
+                &auth_base,
                 "/api/session-preview/verify",
                 input,
                 "Preview authorization",
@@ -427,7 +458,7 @@ impl ConvexControlBackend {
             );
         }
         let val = self
-            .convex
+            .current_convex()
             .call_convex("query", "machines:canRequestMachineFromCliToken", args)
             .await?;
         let reply: ConvexCanRequestMachineReply = serde_json::from_value(val).map_err(|e| {
@@ -467,7 +498,7 @@ impl ConvexControlBackend {
             "activeFrom": request.active_from,
         });
         let val = self
-            .convex
+            .current_convex()
             .call_convex("mutation", "cloudMachines:upsertScheduleAlarmForCli", args)
             .await?;
         serde_json::from_value(val).map_err(|e| {
@@ -491,7 +522,7 @@ impl ConvexControlBackend {
             "scheduleId": request.schedule_id,
         });
         let val = self
-            .convex
+            .current_convex()
             .call_convex("mutation", "cloudMachines:deleteScheduleAlarmForCli", args)
             .await?;
         serde_json::from_value(val).map_err(|e| {
@@ -532,7 +563,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             );
         }
         let val = self
-            .convex
+            .current_convex()
             .call_convex("query", "machines:canUseMachineFromCliToken", args)
             .await?;
         decode_can_use_machine_reply("canUseMachineFromCliToken", val)
@@ -564,7 +595,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             );
         }
         match self
-            .convex
+            .current_convex()
             .call_convex("query", "machines:canDelegateMachineUseFromCliToken", args)
             .await
         {
@@ -595,7 +626,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             );
         }
         let val = self
-            .convex
+            .current_convex()
             .call_convex("query", "machines:canRequestMachineFromCliToken", req_args)
             .await?;
         let owner_reply: ConvexCanRequestMachineReply =
@@ -623,7 +654,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
         machine_id: &MachineId,
     ) -> PortResult<()> {
         self.require_token()?;
-        self.convex
+        self.current_convex()
             .upsert_machine_registration(
                 &workspace_id.0,
                 &machine_id.0,
@@ -639,7 +670,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             return Ok(None);
         };
         let val = self
-            .convex
+            .current_convex()
             .call_convex(
                 "query",
                 "deviceAuth:listMyWorkspacesForCliToken",
@@ -680,16 +711,16 @@ impl StreamsTokenPort for ConvexControlBackend {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
         self.require_token()?;
-        let machine_id = self
-            .convex
+        let convex = self.current_convex();
+        let machine_id = convex
             .config()
             .credentials
             .machine_id
             .as_deref()
-            .unwrap_or("");
-        let tok = self
-            .convex
-            .fetch_loro_streams_token(&workspace_id.0, machine_id)
+            .unwrap_or("")
+            .to_string();
+        let tok = convex
+            .fetch_loro_streams_token(&workspace_id.0, &machine_id)
             .await?;
         let sync_url = if tok.gateway_base_url.trim().is_empty() {
             self.profile
@@ -720,7 +751,8 @@ impl StreamsTokenPort for ConvexControlBackend {
         if trimmed.is_empty() {
             return Err(PortError::auth_revoked("host auth token is empty"));
         }
-        if trimmed == self.convex.config().credentials.token {
+        let convex = self.current_convex();
+        if trimmed == convex.config().credentials.token {
             return self.mint_streams_sync_token(workspace_id).await;
         }
         if !self.profile.supports(PlatformCapability::CloudSync)
@@ -728,12 +760,8 @@ impl StreamsTokenPort for ConvexControlBackend {
         {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
-        let url = format!(
-            "{}/api/loro-streams/token",
-            self.convex.config().auth_base_url
-        );
-        let resp = self
-            .convex
+        let url = format!("{}/api/loro-streams/token", convex.config().auth_base_url);
+        let resp = convex
             .http_client()
             .post(&url)
             .bearer_auth(trimmed)
@@ -771,7 +799,7 @@ impl StreamsTokenPort for ConvexControlBackend {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| self.profile.streams_sync_url().map(str::to_string))
-            .unwrap_or_else(|| self.convex.config().api_base_url.clone());
+            .unwrap_or_else(|| convex.config().api_base_url.clone());
         let expires_at_epoch_ms = self
             .clock
             .now_epoch_ms()
@@ -809,10 +837,10 @@ impl E2eeControlPort for ConvexControlBackend {
         if let Some(tok) = self.optional_token()
             && let Some(obj) = args.as_object_mut()
         {
-            obj.insert("cliToken".to_string(), Value::String(tok.to_string()));
+            obj.insert("cliToken".to_string(), Value::String(tok));
         }
         let val = self
-            .convex
+            .current_convex()
             .call_convex("action", "e2eeContent:contentStreamsToken", args)
             .await?;
         let reply: ConvexE2eeContentTokenReply = serde_json::from_value(val).map_err(|e| {
@@ -891,7 +919,7 @@ impl ScmControlPort for ConvexControlBackend {
         }
         let token = self.require_token()?;
         let val = self
-            .convex
+            .current_convex()
             .call_convex(
                 "action",
                 "github:getOperationAccessTokenByRepoNameForCli",
@@ -1064,7 +1092,7 @@ impl EntitlementControlPort for ConvexControlBackend {
         }
         let token = self.require_token()?;
         let val = self
-            .convex
+            .current_convex()
             .call_convex(
                 "query",
                 "deviceAuth:getWorkspaceBillingEntitlementForCliToken",
@@ -1377,9 +1405,11 @@ impl BackendPort for ControlBackendPortAdapter {
             .github
             .as_ref()
             .ok_or_else(|| PortError::capability_unavailable("githubRepositoryCatalog"))?;
+        let convex = control.current_convex();
+        let token = control.require_token()?;
         Self::run_sync(crate::github_catalog::list_github_repositories(
-            &control.convex,
-            control.require_token()?,
+            &convex,
+            &token,
             workspace_id,
             requester,
             query,

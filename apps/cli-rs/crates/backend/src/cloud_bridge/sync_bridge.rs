@@ -17,10 +17,14 @@ use tokio_util::sync::CancellationToken;
 
 pub struct CloudSyncBridge {
     env: CloudEnvConfig,
-    cfg: CloudSessionConfig,
+    cfg: Arc<RwLock<CloudSessionConfig>>,
+    reload_lock: Arc<Mutex<()>>,
+    api_base_url: String,
+    convex_base_url: String,
+    auth_base_url: String,
     fixed_profile: Option<lody_core::ServerProfile>,
     data_dir: PathBuf,
-    convex: Arc<ConvexAsyncClient>,
+    convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
     auth_revoked: Arc<AtomicBool>,
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
@@ -31,12 +35,19 @@ impl CloudSyncBridge {
     pub fn from_env_and_data_dir(env: CloudEnvConfig, data_dir: &Path) -> Option<Arc<Self>> {
         let cfg = CloudSessionConfig::resolve(&env, data_dir)?;
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).ok()?);
+        let api_base_url = cfg.api_base_url.clone();
+        let convex_base_url = cfg.convex_base_url.clone();
+        let auth_base_url = cfg.auth_base_url.clone();
         Some(Arc::new(Self {
             env,
-            cfg,
+            cfg: Arc::new(RwLock::new(cfg)),
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url,
+            convex_base_url,
+            auth_base_url,
             fixed_profile: None,
             data_dir: data_dir.to_path_buf(),
-            convex,
+            convex: Arc::new(RwLock::new(convex)),
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
@@ -56,12 +67,19 @@ impl CloudSyncBridge {
             return Ok(None);
         };
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
+        let api_base_url = cfg.api_base_url.clone();
+        let convex_base_url = cfg.convex_base_url.clone();
+        let auth_base_url = cfg.auth_base_url.clone();
         Ok(Some(Arc::new(Self {
             env: env.clone(),
-            cfg,
+            cfg: Arc::new(RwLock::new(cfg)),
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url,
+            convex_base_url,
+            auth_base_url,
             fixed_profile: Some(profile.clone()),
             data_dir: effective_data_dir.to_path_buf(),
-            convex,
+            convex: Arc::new(RwLock::new(convex)),
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
@@ -96,33 +114,61 @@ impl CloudSyncBridge {
     }
 
     fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
-        let expectation = self.cfg.binding_expectation(
+        let _guard = self.reload_lock.lock();
+        let active_cfg = self.cfg.read().clone();
+        let expectation = active_cfg.binding_expectation(
             self.fixed_profile.as_ref(),
-            self.cfg.credentials.user_id.as_deref(),
+            active_cfg.credentials.user_id.as_deref(),
             None,
             BTreeSet::new(),
         );
-        self.cfg.reload_bound_credentials(
+        let reloaded = active_cfg.reload_bound_credentials(
             data_dir,
             Some(&self.env),
             self.fixed_profile.as_ref(),
             &expectation,
-        )
+        )?;
+        if let Some(ref next_cfg) = reloaded
+            && next_cfg.credentials.token != active_cfg.credentials.token
+        {
+            let next_convex = Arc::new(ConvexAsyncClient::new(next_cfg.clone())?);
+            *self.cfg.write() = next_cfg.clone();
+            *self.convex.write() = next_convex;
+        }
+        Ok(reloaded)
     }
 
     /// Returns the configured API/server origin for this sync bridge.
     pub fn api_base_url(&self) -> &str {
-        &self.cfg.api_base_url
+        &self.api_base_url
     }
 
     /// Returns the configured Convex control-plane URL for this sync bridge.
     pub fn convex_base_url(&self) -> &str {
-        &self.cfg.convex_base_url
+        &self.convex_base_url
     }
 
     /// Returns the configured auth issuer URL for this sync bridge.
     pub fn auth_base_url(&self) -> &str {
-        &self.cfg.auth_base_url
+        &self.auth_base_url
+    }
+
+    /// Builds a [`crate::cloud_attachments::CloudAttachmentClient`] sharing this bridge's live
+    /// reloaded cloud credentials.
+    pub fn attachment_client(&self) -> PortResult<crate::cloud_attachments::CloudAttachmentClient> {
+        let cfg = self.cfg.read().clone();
+        let client = match &self.fixed_profile {
+            Some(profile) => crate::cloud_attachments::CloudAttachmentClient::from_profile(
+                profile,
+                Some(cfg.credentials.token),
+            )?,
+            None => crate::cloud_attachments::CloudAttachmentClient::new(
+                &cfg.api_base_url,
+                Some(cfg.credentials.token),
+                &cfg.network,
+            )?,
+        };
+        Ok(client.with_shared_convex(Arc::clone(&self.convex)))
     }
 
     /// Builds a [`lody_ports::BackendPort`] sharing this bridge's resolved cloud session,
@@ -132,18 +178,23 @@ impl CloudSyncBridge {
         clock: Arc<dyn lody_ports::ClockPort>,
     ) -> PortResult<Arc<dyn lody_ports::BackendPort>> {
         let control = match &self.fixed_profile {
-            Some(profile) => crate::control_backend::ConvexControlBackend::from_profile_and_client(
-                profile.clone(),
-                Arc::clone(&self.convex),
-                clock,
-                Some(Arc::clone(&self.auth_revoked)),
-            )?,
-            None => crate::control_backend::ConvexControlBackend::from_cloud_client(
-                &self.cfg,
-                Arc::clone(&self.convex),
-                clock,
-                Some(Arc::clone(&self.auth_revoked)),
-            )?,
+            Some(profile) => {
+                crate::control_backend::ConvexControlBackend::from_profile_and_shared_client(
+                    profile.clone(),
+                    Arc::clone(&self.convex),
+                    clock,
+                    Some(Arc::clone(&self.auth_revoked)),
+                )?
+            }
+            None => {
+                let cfg = self.cfg.read().clone();
+                crate::control_backend::ConvexControlBackend::from_cloud_shared_client(
+                    &cfg,
+                    Arc::clone(&self.convex),
+                    clock,
+                    Some(Arc::clone(&self.auth_revoked)),
+                )?
+            }
         };
         Ok(Arc::new(
             crate::control_backend::ControlBackendPortAdapter::new(Arc::new(control)),
@@ -180,10 +231,8 @@ impl RemoteSyncBridge for CloudSyncBridge {
                     .map(|ws| (ws.workspace_id.clone(), ws.role.clone()))
                     .collect();
                 let bootstrap = discovery.bootstrap;
-                if let Some(expected_user) = self
-                    .cfg
-                    .credentials
-                    .user_id
+                let expected_user_id = self.cfg.read().credentials.user_id.clone();
+                if let Some(expected_user) = expected_user_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -225,11 +274,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
                 format!("cloud bridge requires tokio runtime: {e}"),
             )
         })?;
-        let convex = if cfg.credentials.token == self.cfg.credentials.token {
-            Arc::clone(&self.convex)
-        } else {
-            Arc::new(ConvexAsyncClient::new(cfg.clone())?)
-        };
+        let convex = Arc::clone(&self.convex.read());
         let streams = StreamsHttpClient::new(&cfg.network)?;
         let root_cancel = CancellationToken::new();
         let monitor = CloudMachineMonitor::new(
@@ -262,9 +307,10 @@ impl RemoteSyncBridge for CloudSyncBridge {
             ctx.machine_id.clone(),
         )?);
         roost.set_e2ee_provider(self.e2ee_provider.read().clone());
-        let session = CloudSessionRuntime::new(
-            convex,
-            cfg,
+        let session = CloudSessionRuntime::from_shared(
+            Arc::clone(&self.convex),
+            Arc::clone(&self.cfg),
+            Arc::clone(&self.reload_lock),
             Some(self.env.clone()),
             self.fixed_profile.clone(),
             self.data_dir.clone(),

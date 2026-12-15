@@ -57,10 +57,13 @@ struct E2eFakeCloud {
     pairing_tokens: parking_lot::Mutex<BTreeMap<String, String>>,
     workspaces: parking_lot::Mutex<Vec<String>>,
     upsert_error_workspaces: parking_lot::Mutex<BTreeSet<String>>,
+    upsert_error_tokens: parking_lot::Mutex<BTreeSet<String>>,
     presence_error_workspaces: parking_lot::Mutex<BTreeSet<String>>,
     registered: parking_lot::Mutex<BTreeSet<(String, String)>>,
     presence_posts: parking_lot::Mutex<Vec<String>>,
     ds_gets: parking_lot::Mutex<Vec<String>>,
+    pending_rpc_requests: parking_lot::Mutex<BTreeMap<String, Vec<u8>>>,
+    rpc_responses: parking_lot::Mutex<Vec<Value>>,
     validate_delay_ms: AtomicU64,
 }
 
@@ -177,7 +180,9 @@ async fn e2e_mutation(State(st): State<Arc<E2eFakeCloud>>, Json(body): Json<Valu
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if st.upsert_error_workspaces.lock().contains(&ws) {
+        if st.upsert_error_workspaces.lock().contains(&ws)
+            || st.upsert_error_tokens.lock().contains(tok)
+        {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "status": "error", "errorMessage": "Server Error" })),
@@ -246,8 +251,39 @@ async fn e2e_streams_token(
 async fn e2e_ds_get(
     State(st): State<Arc<E2eFakeCloud>>,
     AxumPath(tail): AxumPath<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    st.ds_gets.lock().push(tail);
+    st.ds_gets.lock().push(tail.clone());
+    if tail.contains("rpc:req") {
+        let matched_key = st
+            .pending_rpc_requests
+            .lock()
+            .keys()
+            .find(|k| tail.contains(k.as_str()))
+            .cloned();
+        if let Some(key) = matched_key
+            && let Some(rpc_bytes) = st.pending_rpc_requests.lock().remove(&key)
+        {
+            return (
+                StatusCode::OK,
+                [("stream-next-offset", "1"), ("stream-up-to-date", "true")],
+                rpc_bytes,
+            )
+                .into_response();
+        }
+        if query
+            .as_deref()
+            .is_some_and(|q| q.contains("live=long-poll"))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            return (
+                StatusCode::NO_CONTENT,
+                [("stream-next-offset", "1")],
+                Vec::<u8>::new(),
+            )
+                .into_response();
+        }
+    }
     (
         StatusCode::OK,
         [("stream-next-offset", "0"), ("stream-up-to-date", "true")],
@@ -256,10 +292,15 @@ async fn e2e_ds_get(
         .into_response()
 }
 
+async fn e2e_ds_put() -> Response {
+    (StatusCode::CREATED, Vec::<u8>::new()).into_response()
+}
+
 async fn e2e_ds_post(
     State(st): State<Arc<E2eFakeCloud>>,
     AxumPath(tail): AxumPath<String>,
     RawQuery(query): RawQuery,
+    body: axum::body::Bytes,
 ) -> Response {
     if query
         .as_deref()
@@ -278,6 +319,10 @@ async fn e2e_ds_post(
                 .into_response();
         }
         st.presence_posts.lock().push(tail);
+    } else if tail.contains("rpc:res")
+        && let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+    {
+        st.rpc_responses.lock().push(parsed);
     }
     (StatusCode::NO_CONTENT, Vec::<u8>::new()).into_response()
 }
@@ -384,7 +429,10 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
             post(e2e_pairing_exchange),
         )
         .route("/api/loro-streams/token", post(e2e_streams_token))
-        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .route(
+            "/ds/{*tail}",
+            get(e2e_ds_get).put(e2e_ds_put).post(e2e_ds_post),
+        )
         .with_state(Arc::clone(&st));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -656,7 +704,10 @@ async fn daemon_start_preflight_allows_unreachable_or_slow_timeout_cold_start_an
         .route("/api/query", post(e2e_query))
         .route("/api/mutation", post(e2e_mutation))
         .route("/api/loro-streams/token", post(e2e_streams_token))
-        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .route(
+            "/ds/{*tail}",
+            get(e2e_ds_get).put(e2e_ds_put).post(e2e_ds_post),
+        )
         .with_state(Arc::clone(&st));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -738,7 +789,10 @@ async fn daemon_start_preflight_allows_unreachable_or_slow_timeout_cold_start_an
         .route("/api/query", post(e2e_query))
         .route("/api/mutation", post(e2e_mutation))
         .route("/api/loro-streams/token", post(e2e_streams_token))
-        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .route(
+            "/ds/{*tail}",
+            get(e2e_ds_get).put(e2e_ds_put).post(e2e_ds_post),
+        )
         .with_state(Arc::clone(&st));
     tokio::spawn(async move {
         drop(axum::serve(listener2, app2).await);
@@ -819,7 +873,10 @@ async fn doctor_never_reports_online_on_initial_presence_failure_marks_sustained
         .route("/api/query", post(e2e_query))
         .route("/api/mutation", post(e2e_mutation))
         .route("/api/loro-streams/token", post(e2e_streams_token))
-        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .route(
+            "/ds/{*tail}",
+            get(e2e_ds_get).put(e2e_ds_put).post(e2e_ds_post),
+        )
         .with_state(Arc::clone(&st));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -1043,7 +1100,10 @@ async fn dual_domain_site_auth_and_convex_registration_with_selfhost_compatibili
                 }
             }),
         )
-        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .route(
+            "/ds/{*tail}",
+            get(e2e_ds_get).put(e2e_ds_put).post(e2e_ds_post),
+        )
         .with_state(Arc::clone(&st));
     let convex_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind convex");
     let convex_url = format!("http://{}", convex_listener.local_addr().unwrap());
@@ -1424,4 +1484,439 @@ async fn dual_domain_site_auth_and_convex_registration_with_selfhost_compatibili
     );
     let self_json: Value = serde_json::from_slice(&self_out.stdout).expect("selfhost login json");
     assert_eq!(self_json["userId"], "u_self_e2e");
+}
+
+struct DaemonStopGuard {
+    home: PathBuf,
+    data_dir: PathBuf,
+    locks_dir: PathBuf,
+    base_url: String,
+    active: bool,
+}
+
+impl Drop for DaemonStopGuard {
+    fn drop(&mut self) {
+        if self.active {
+            drop(lody_cmd(
+                &self.home,
+                &self.data_dir,
+                &self.locks_dir,
+                &self.base_url,
+                &["daemon", "stop"],
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_unbound_credential_500_recovers_via_same_machine_id_pairing_preserving_projects_agents_and_remote_rpc()
+ {
+    let home = TempDirGuard::new("home-repro");
+    let data_dir = TempDirGuard::new("data-repro");
+    let locks_dir = TempDirGuard::new("locks-repro");
+    let project_dir = TempDirGuard::new("project-repro");
+
+    let old_token = "lody_old_unbound_key_1";
+    let pairing_token = "lody_pair_repro_live";
+    let new_token = "lody_api_key_repro_new";
+    let user_id = "u_repro_dual_ws";
+    let initial_machine_id = "01955555-5555-7555-8555-555555555555";
+
+    let st = Arc::new(E2eFakeCloud::default());
+    *st.user_id.lock() = user_id.to_string();
+    st.valid_tokens.lock().insert(old_token.to_string());
+    st.upsert_error_tokens.lock().insert(old_token.to_string());
+    *st.workspaces.lock() = vec!["ws_alpha".to_string(), "ws_beta".to_string()];
+
+    let app = Router::new()
+        .route("/api/query", post(e2e_query))
+        .route("/api/mutation", post(e2e_mutation))
+        .route(
+            "/api/cli/machine-pairing/exchange",
+            post(e2e_pairing_exchange),
+        )
+        .route("/api/loro-streams/token", post(e2e_streams_token))
+        .route(
+            "/ds/{*tail}",
+            get(e2e_ds_get).put(e2e_ds_put).post(e2e_ds_post),
+        )
+        .with_state(Arc::clone(&st));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    let base_url = format!("http://{addr}");
+
+    // 1. Restore fixed machineId + pre-existing ordinary-cloud credential.
+    let restore_out = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["machine", "restore-id", initial_machine_id, "--json"],
+    );
+    assert!(
+        restore_out.status.success(),
+        "machine restore-id failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    std::fs::write(
+        data_dir.path.join("credentials.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "token": old_token,
+            "user": { "id": user_id },
+            "machine": { "machineId": initial_machine_id, "machineName": "RealBox" }
+        }))
+        .expect("serialize old credentials"),
+    )
+    .expect("write old credentials");
+
+    // 2. Start daemon with the old credential.
+    let start_out = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["daemon", "start"],
+    );
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let mut daemon_guard = DaemonStopGuard {
+        home: home.path.clone(),
+        data_dir: data_dir.path.clone(),
+        locks_dir: locks_dir.path.clone(),
+        base_url: base_url.clone(),
+        active: true,
+    };
+
+    // 3. Observe exact reproduction of the real-machine failure:
+    // validateCliToken passes, upsert returns 500, canUse returns machine_not_registered, online == false,
+    // and zero presence heartbeats are emitted.
+    let mut broken_status = Value::Null;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let st_out = lody_cmd(
+                &home.path,
+                &data_dir.path,
+                &locks_dir.path,
+                &base_url,
+                &["status", "--json"],
+            );
+            if st_out.status.success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&st_out.stdout)
+                && val
+                    .pointer("/cloud/workspaces")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.len() == 2
+                            && arr
+                                .iter()
+                                .all(|w| w["state"] == "not_registered" && w["online"] == false)
+                    })
+            {
+                broken_status = val;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for dual-workspace not_registered diagnostics");
+    assert!(
+        st.presence_posts.lock().is_empty(),
+        "unregistered workspaces must never post online presence: {:?}",
+        *st.presence_posts.lock()
+    );
+    assert_eq!(broken_status["machineId"], initial_machine_id);
+
+    // Seed an existing local project and an existing custom Agent BEFORE recovery to prove
+    // safe re-pairing preserves both projects and agents on the same machineId.
+    let proj_str = project_dir.path.to_str().expect("project utf8 path");
+    let add_proj_out = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &[
+            "project",
+            "add",
+            "--workspace",
+            "ws_alpha",
+            proj_str,
+            "--json",
+        ],
+    );
+    assert!(
+        add_proj_out.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&add_proj_out.stderr)
+    );
+    let add_proj_json: Value = serde_json::from_slice(&add_proj_out.stdout).expect("project json");
+    assert_eq!(add_proj_json["ok"], true);
+    let saved_project_id = add_proj_json["result"]["localProjectId"]
+        .as_str()
+        .expect("localProjectId")
+        .to_string();
+
+    let meta_before = lody_entry::probe_live_daemon(&data_dir.path).expect("probe live daemon");
+    let (save_agent_code, save_agent_body) = lody_entry::send_unix_http(
+        Path::new(&meta_before.control_socket_path),
+        "POST",
+        "/machine-rpc",
+        meta_before.token.as_deref(),
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": initial_machine_id,
+            "workspaceId": "ws_alpha",
+            "params": {
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000201",
+                "expectedRevision": null,
+                "config": {
+                    "id": "cfg-repro-agent",
+                    "machineId": initial_machine_id,
+                    "name": "Existing Custom Agent",
+                    "description": "Must survive re-pairing",
+                    "cliType": "custom",
+                    "agentType": "custom-repro-test",
+                    "customAcp": { "command": "/opt/synthetic/repro-acp", "args": ["--stdio"] },
+                    "env": {}
+                }
+            }
+        })),
+    )
+    .expect("save agent config over unix http");
+    assert_eq!(save_agent_code, 200, "{save_agent_body}");
+    let save_agent_json: Value =
+        serde_json::from_str(&save_agent_body).expect("save agent response json");
+    assert_eq!(save_agent_json["result"]["outcome"]["ok"], true);
+    assert_eq!(save_agent_json["result"]["outcome"]["revision"], 1);
+
+    let broken_doctor_out = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["doctor", "--daemon", "--json"],
+    );
+    assert!(broken_doctor_out.status.success());
+    let broken_doctor: Value =
+        serde_json::from_slice(&broken_doctor_out.stdout).expect("doctor json");
+    let broken_doctor_text = broken_doctor.to_string();
+    assert!(
+        broken_doctor_text.contains("machine_not_registered"),
+        "doctor should surface machine_not_registered: {broken_doctor_text}"
+    );
+
+    // 4. Operator mints a new pairing token on web/Cloud and runs `lody login --auth-stdin --json`
+    // WITHOUT touching machineId or restarting the daemon; fake cloud revokes old_token.
+    st.valid_tokens.lock().remove(old_token);
+    st.valid_tokens.lock().insert(new_token.to_string());
+    st.pairing_tokens
+        .lock()
+        .insert(pairing_token.to_string(), new_token.to_string());
+
+    let relogin_out = lody_cmd_with_stdin(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &[
+            "login",
+            "--auth-stdin",
+            "--machine-name",
+            "RealBox",
+            "--json",
+        ],
+        Some(&format!("{pairing_token}\n")),
+    );
+    assert!(
+        relogin_out.status.success(),
+        "relogin failed: {}",
+        String::from_utf8_lossy(&relogin_out.stderr)
+    );
+    let relogin_json: Value = serde_json::from_slice(&relogin_out.stdout).expect("relogin json");
+    assert_eq!(relogin_json["machineId"], initial_machine_id);
+    assert_eq!(relogin_json["notifiedLiveDaemon"], true);
+
+    // 5. Wait for BOTH workspaces to recover online presence with the exact same machineId.
+    let mut recovered_status = Value::Null;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let st_out = lody_cmd(
+                &home.path,
+                &data_dir.path,
+                &locks_dir.path,
+                &base_url,
+                &["status", "--json"],
+            );
+            let posts = st.presence_posts.lock().clone();
+            if st_out.status.success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&st_out.stdout)
+                && val
+                    .pointer("/cloud/connectionState")
+                    .and_then(Value::as_str)
+                    == Some("connected")
+                && val
+                    .pointer("/cloud/workspaces")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.len() == 2
+                            && arr
+                                .iter()
+                                .all(|w| w["state"] == "registered" && w["online"] == true)
+                    })
+                && posts.iter().any(|p| p.contains("ws_alpha"))
+                && posts.iter().any(|p| p.contains("ws_beta"))
+            {
+                recovered_status = val;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for dual-workspace registration + presence recovery");
+    assert_eq!(recovered_status["machineId"], initial_machine_id);
+    assert!(
+        st.registered
+            .lock()
+            .contains(&("ws_alpha".to_string(), initial_machine_id.to_string()))
+    );
+    assert!(
+        st.registered
+            .lock()
+            .contains(&("ws_beta".to_string(), initial_machine_id.to_string()))
+    );
+
+    // 6. Execute real remote RPCs (`machine/status`) over Loro Streams in both recovered workspaces.
+    let now_ms =
+        lody_ports::ClockPort::now_epoch_ms(&lody_runtime::SystemClock::default()).as_u64();
+    for ws in ["ws_alpha", "ws_beta"] {
+        let req_id = format!("rpc-repro-{ws}");
+        let req_bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "rpcVersion": "1",
+            "id": req_id,
+            "method": "machine/status",
+            "workspaceId": ws,
+            "machineId": initial_machine_id,
+            "expiresAt": now_ms + 60_000,
+            "replyTo": format!("{ws}:rpc:res")
+        }))
+        .expect("serialize rpc req");
+        st.pending_rpc_requests
+            .lock()
+            .insert(format!("{ws}:rpc:req:{initial_machine_id}"), req_bytes);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let both_ok = {
+                let resps = st.rpc_responses.lock();
+                let alpha_ok = resps.iter().any(|v| {
+                    v["id"] == "rpc-repro-ws_alpha"
+                        && v["result"]["success"] == true
+                        && v["result"]["machineId"] == initial_machine_id
+                });
+                let beta_ok = resps.iter().any(|v| {
+                    v["id"] == "rpc-repro-ws_beta"
+                        && v["result"]["success"] == true
+                        && v["result"]["machineId"] == initial_machine_id
+                });
+                alpha_ok && beta_ok
+            };
+            if both_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for remote machine/status RPC responses on both workspaces");
+
+    // 7. Verify existing local project & existing saved agent survived intact with same machineId.
+    let list_proj_out = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["project", "list", "--workspace", "ws_alpha", "--json"],
+    );
+    assert!(
+        list_proj_out.status.success(),
+        "project list failed: {}",
+        String::from_utf8_lossy(&list_proj_out.stderr)
+    );
+    let list_proj_json: Value =
+        serde_json::from_slice(&list_proj_out.stdout).expect("project list json");
+    let projects_arr = list_proj_json
+        .pointer("/result/workspaces/0/projects")
+        .and_then(Value::as_array)
+        .expect("projects array under result.workspaces[0].projects");
+    assert!(
+        projects_arr
+            .iter()
+            .any(|p| p["localProjectId"] == saved_project_id),
+        "saved project missing after recovery: {list_proj_json}"
+    );
+
+    let meta_after =
+        lody_entry::probe_live_daemon(&data_dir.path).expect("probe live daemon after");
+    let (list_agent_code, list_agent_body) = lody_entry::send_unix_http(
+        Path::new(&meta_after.control_socket_path),
+        "POST",
+        "/machine-rpc",
+        meta_after.token.as_deref(),
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": initial_machine_id,
+            "workspaceId": "ws_alpha",
+            "params": { "action": "list" }
+        })),
+    )
+    .expect("list agent configs after recovery");
+    assert_eq!(list_agent_code, 200, "{list_agent_body}");
+    let list_agent_json: Value = serde_json::from_str(&list_agent_body).expect("agent list json");
+    let configs = list_agent_json["result"]["outcome"]["configs"]
+        .as_array()
+        .expect("agent configs array");
+    assert!(
+        configs
+            .iter()
+            .any(|c| c["id"] == "cfg-repro-agent" && c["revision"] == 1),
+        "saved agent missing after recovery: {list_agent_json}"
+    );
+
+    let stop_out = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["daemon", "stop"],
+    );
+    assert!(stop_out.status.success());
+    daemon_guard.active = false;
+
+    let relogin_stdout = String::from_utf8_lossy(&relogin_out.stdout);
+    let relogin_stderr = String::from_utf8_lossy(&relogin_out.stderr);
+    let doctor_text = broken_doctor.to_string();
+    let broken_status_text = broken_status.to_string();
+    let recovered_status_text = recovered_status.to_string();
+    assert_secrets_absent_in_logs_and_text(
+        &data_dir.path,
+        &[
+            &relogin_stdout,
+            &relogin_stderr,
+            &doctor_text,
+            &broken_status_text,
+            &recovered_status_text,
+            &list_agent_body,
+        ],
+        &[old_token, pairing_token, new_token],
+    );
 }
