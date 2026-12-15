@@ -74,6 +74,43 @@ const productStyles: Plugin = stylex.vite({
     /(^|\/)(?:index|global)(?:-[^/]+)?\.css$/.test(fileName),
 });
 
+// One optional snapshot for both prerender and hydration. Never pin an installer
+// to an old build here: only availability and the display fields are embedded.
+async function releaseSnapshot() {
+  try {
+    const response = await fetch('https://updates.lody.ai/production/version.json', {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!response.ok) return {};
+    const { version, releaseDate, downloads } = await response.json();
+    if (
+      typeof version !== 'string' ||
+      !/^\d+\.\d+\.\d+$/u.test(version) ||
+      typeof releaseDate !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}$/u.test(releaseDate)
+    )
+      return {};
+    const files = [
+      'Lody-latest-arm64.AppImage',
+      'Lody-latest-arm64.deb',
+      'Lody-latest-x64.deb',
+      'Lody-latest-x64.AppImage',
+    ];
+    return {
+      version,
+      releaseDate,
+      downloads: Object.fromEntries(
+        files
+          .filter((file) => typeof downloads?.[file] === 'string' && downloads[file])
+          .map((file) => [file, file])
+      ),
+    };
+  } catch {
+    // Offline builds keep working stable aliases and load the version in the browser.
+    return {};
+  }
+}
+
 export default defineConfig({
   define: {
     'import.meta.env.LODY_INSTALL_URL': JSON.stringify(
@@ -101,6 +138,13 @@ export default defineConfig({
     tsconfigPaths: true,
   },
   plugins: [
+    {
+      name: 'lody-release-snapshot',
+      async config(_, { command }) {
+        const release = command === 'build' ? await releaseSnapshot() : {};
+        return { define: { 'import.meta.env.LODY_STABLE_RELEASE': JSON.stringify(release) } };
+      },
+    },
     {
       ...productStyles,
       applyToEnvironment({ name }) {

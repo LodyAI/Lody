@@ -21,6 +21,7 @@ import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy
 import { LandingDownloads } from './landing-hero-download';
 import { CopyCommand, FeatureRail, ThemedCapture } from './landing-interactions';
 import { canUseRichEffects } from '@site/lib/site-effects';
+import { WaterControls } from './landing-water';
 import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
 import { LandingPromoBanner } from './promo-banner';
@@ -37,44 +38,47 @@ function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: Lan
   return (
     <div className="landing-workspace">
       <div className="landing-window">
-        {['dark', 'light'].map((theme) => {
-          const key = theme === 'light' ? `${language}-light` : language;
-          const desktop = `/landing/workspace-${key}`;
-          return (
-            <picture key={theme} data-theme={theme}>
-              {theme === 'light' && (
+        <div className="landing-screen">
+          {['dark', 'light'].map((theme) => {
+            const key = theme === 'light' ? `${language}-light` : language;
+            const desktop = `/landing/workspace-${key}`;
+            return (
+              <picture key={theme} data-theme={theme}>
+                {theme === 'light' && (
+                  <source
+                    media="(scripting: none)"
+                    srcSet="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"
+                  />
+                )}
                 <source
-                  media="(scripting: none)"
-                  srcSet="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"
+                  media="(max-width: 620px)"
+                  type="image/avif"
+                  srcSet={`/landing/phone-sm-${key}.avif 688w, /landing/phone-${key}.avif 804w`}
+                  sizes="(max-width: 444px) calc(85vw - 10px), 368px"
+                  width={402}
+                  height={874}
                 />
-              )}
-              <source
-                media="(max-width: 620px)"
-                type="image/avif"
-                srcSet={`/landing/phone-sm-${key}.avif 688w, /landing/phone-${key}.avif 804w`}
-                sizes="(max-width: 444px) calc(85vw - 10px), 368px"
-                width={402}
-                height={874}
-              />
-              <source
-                media="(max-width: 620px)"
-                srcSet={`/landing/phone-${key}.webp`}
-                width={402}
-                height={874}
-              />
-              <img
-                src={`${desktop}.webp`}
-                srcSet={`${desktop}.webp 1260w, ${desktop}@2x.webp 2520w`}
-                sizes={sizes}
-                width={1260}
-                height={844}
-                loading="lazy"
-                fetchPriority="high"
-                alt={copy.workspace}
-              />
-            </picture>
-          );
-        })}
+                <source
+                  media="(max-width: 620px)"
+                  srcSet={`/landing/phone-${key}.webp`}
+                  width={402}
+                  height={874}
+                />
+                <img
+                  src={`${desktop}.webp`}
+                  srcSet={`${desktop}.webp 1260w, ${desktop}@2x.webp 2520w`}
+                  sizes={sizes}
+                  width={1260}
+                  height={926}
+                  loading="lazy"
+                  fetchPriority="high"
+                  alt={copy.workspace}
+                />
+              </picture>
+            );
+          })}
+          <WaterControls language={language} />
+        </div>
       </div>
       <span
         className="landing-handset"
@@ -430,7 +434,7 @@ function AgentWorkflow({ locale }: { locale: SiteLocale }) {
   const entries = [
     [t.worktrees, BranchDiagram],
     [t.roles, RoleDiagram],
-    [t.github, ChecksDiagram],
+    [t.checks, ChecksDiagram],
   ] as const;
   return (
     <ul className="landing-flow">
@@ -461,6 +465,11 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
       </OptionalEnhancement>
       <main id="main-content">
         <section className="landing-hero">
+          <div className="landing-hero__backdrop" aria-hidden="true">
+            <div className="landing-hero__water">
+              <LightRibbon hero />
+            </div>
+          </div>
           <div className="landing-hero__intro">
             <h1 className="landing-hero__title">
               {t.title[0]} <br />
@@ -472,8 +481,6 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
                 : t.lead}
             </p>
             <LandingDownloads locale={locale} hero />
-            {/* Anchor the light only once the HTML above it has established the intro height. */}
-            <LightRibbon hero />
           </div>
           <Workspace language={language} copy={t} />
         </section>
@@ -524,7 +531,6 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <AgentWorkflow locale={locale} />
         </div>
         <section className="landing-close">
-          <LightRibbon />
           <img
             src="/landing/icon-transparent.png"
             alt=""

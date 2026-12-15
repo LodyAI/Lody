@@ -11,10 +11,10 @@ import {
   type SiteLocale,
 } from '@site/src/site-pages/shared';
 
-import { useLocation, useNavigate } from '@tanstack/react-router';
+import { useLocation } from '@tanstack/react-router';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import { canUseRichEffects } from '@site/lib/site-effects';
-import { type MouseEvent, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 
 type SiteNavProps = {
   locale: SiteLocale;
@@ -287,27 +287,6 @@ function ThemeToggle({ ariaLabel }: { ariaLabel: string }) {
   );
 }
 
-/**
- * Navigate within the site without a full document reload.
- * The `href` stays on the anchor so middle-click, cmd-click, "copy link" and
- * crawlers all behave normally; only an unmodified primary click is intercepted.
- */
-function useRouteLink() {
-  const navigate = useNavigate();
-  return useCallback(
-    (href: string, onNavigate?: () => void) => (event: MouseEvent<HTMLAnchorElement>) => {
-      if (event.defaultPrevented || event.button !== 0) return;
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      onNavigate?.();
-      // `as never` matches site-root-provider: these paths are real routes, but the
-      // typed router cannot narrow a value computed from the locale table.
-      void navigate({ to: href as never });
-    },
-    [navigate]
-  );
-}
-
 export function docsLabel(locale: SiteLocale) {
   return copy[locale].docs;
 }
@@ -329,7 +308,6 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
     setOpen(menuRef.current?.open ?? false);
     setLangOpen(langRef.current?.open ?? false);
   }, []);
-  const routeLink = useRouteLink();
 
   const homeHref = localizeSitePath('/', locale);
   const navItems = [
@@ -401,7 +379,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
     <>
       <header className="site-nav" data-open={open} data-glass={glass || undefined}>
         <div className="site-nav__inner">
-          <SiteAnchor className="site-nav__brand" href={homeHref} onClick={routeLink(homeHref)}>
+          <SiteAnchor className="site-nav__brand" href={homeHref}>
             <img alt="" decoding="async" height={24} src="/landing/mark.webp" width={24} />
             <span>Lody</span>
           </SiteAnchor>
@@ -413,7 +391,6 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
                   className="site-nav__link"
                   href={item.href}
                   key={item.href}
-                  onClick={routeLink(item.href)}
                 >
                   {item.label}
                 </SiteAnchor>
@@ -452,7 +429,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
                         hrefLang={SITE_LOCALE_META[item.locale].htmlLang}
                         key={item.locale}
                         lang={SITE_LOCALE_META[item.locale].htmlLang}
-                        onClick={routeLink(item.href, () => setLangOpen(false))}
+                        onClick={() => setLangOpen(false)}
                       >
                         <span>{item.label}</span>
                         {isCurrent ? <CheckIcon /> : null}
@@ -487,7 +464,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
                         className="site-nav__menu-link"
                         href={item.href}
                         key={item.href}
-                        onClick={routeLink(item.href, () => setOpen(false))}
+                        onClick={() => setOpen(false)}
                       >
                         {item.label}
                       </SiteAnchor>
@@ -512,7 +489,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
                               hrefLang={SITE_LOCALE_META[item.locale].htmlLang}
                               key={item.locale}
                               lang={SITE_LOCALE_META[item.locale].htmlLang}
-                              onClick={routeLink(item.href, () => setOpen(false))}
+                              onClick={() => setOpen(false)}
                             >
                               <span>{item.label}</span>
                               {isCurrent ? <CheckIcon /> : null}

@@ -301,51 +301,73 @@ function formatDate(value: string, locale: DownloadLocale) {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
+      timeZone: 'UTC',
     });
   } catch {
     return '';
   }
 }
 
+// Reuse in-flight reads and recent results across route changes. A failed refresh
+// keeps the last usable version and retries on the next visit.
+function manifest<T>(url: string, parse: (value: unknown) => T, initial: T) {
+  let current = initial;
+  let updated = 0;
+  let pending: Promise<T> | undefined;
+  return {
+    read: () => current,
+    refresh() {
+      if (Date.now() - updated < 60_000) return Promise.resolve(current);
+      pending ??= fetch(url)
+        .then(async (response) => {
+          if (!response.ok) return current;
+          const next = parse(await response.json());
+          current = next;
+          updated = Date.now();
+          return current;
+        })
+        .catch(() => current)
+        .finally(() => {
+          pending = undefined;
+        });
+      return pending;
+    },
+  };
+}
+const desktopRelease = manifest<VersionMetadata>(
+  `${DOWNLOAD_BASE}/version.json`,
+  (value) => {
+    const data = parseVersionMetadata(value);
+    if (!data.version || !data.releaseDate) throw new Error('Missing release information');
+    return data;
+  },
+  parseVersionMetadata(import.meta.env.LODY_STABLE_RELEASE)
+);
+const androidRelease = manifest(
+  `${MOBILE_ANDROID_DOWNLOAD_BASE}/version.json`,
+  (value) => {
+    const data = parseAndroidReleaseMetadata(value);
+    return (
+      data.versionDownloadUrl?.trim() ||
+      data.downloadUrl?.trim() ||
+      MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
+    );
+  },
+  MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
+);
+const emptyDownloads: Record<string, string> = {};
+
 export function DownloadPage({ locale }: { locale: DownloadLocale }) {
   const t = copy[locale];
-  const [version, setVersion] = useState('');
-  const [releaseDate, setReleaseDate] = useState('');
-  const [downloads, setDownloads] = useState<Record<string, string>>({});
-  const [detected, setDetected] = useState<PlatformKey | ''>('');
-  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(
-    MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
+  const [{ version, releaseDate, downloads = emptyDownloads }, setDesktop] = useState(
+    desktopRelease.read
   );
-
+  const [detected, setDetected] = useState<PlatformKey | ''>('');
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(androidRelease.read);
   useEffect(() => {
     setDetected(detectPlatform(window.navigator.userAgent));
-
-    async function loadReleaseMetadata() {
-      try {
-        const response = await fetch(`${DOWNLOAD_BASE}/version.json`);
-        if (response.ok) {
-          const metadata = parseVersionMetadata(await response.json());
-          setVersion(metadata.version ?? '');
-          setReleaseDate(metadata.releaseDate ?? '');
-          if (metadata.downloads) setDownloads(metadata.downloads);
-        }
-      } catch {
-        // Version metadata is optional; the download links remain valid without it.
-      }
-
-      try {
-        const response = await fetch(`${MOBILE_ANDROID_DOWNLOAD_BASE}/version.json`);
-        if (response.ok) {
-          const metadata = parseAndroidReleaseMetadata(await response.json());
-          const downloadUrl = metadata.versionDownloadUrl?.trim() || metadata.downloadUrl?.trim();
-          if (downloadUrl) setAndroidDownloadUrl(downloadUrl);
-        }
-      } catch {
-        // Keep the stable latest APK fallback when release metadata is unavailable.
-      }
-    }
-
-    void loadReleaseMetadata();
+    void desktopRelease.refresh().then(setDesktop);
+    void androidRelease.refresh().then(setAndroidDownloadUrl);
   }, []);
 
   const platformGroups = useMemo<Platform[][]>(() => {
@@ -459,24 +481,22 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
     <SitePage locale={locale}>
       <main className="download-page">
         <SiteHeading title={t.title} lead={t.subtitle}>
-          {version || releaseDate ? (
-            <div className="download-meta">
-              {version ? (
-                <span className="download-meta__version">
-                  <b>v{version}</b>
-                  <span className="download-meta__label">{t.versionPrefix}</span>
-                </span>
-              ) : null}
-              {version && releaseDate ? (
-                <span className="download-meta__dot" aria-hidden="true" />
-              ) : null}
-              {releaseDate ? (
-                <span className="download-meta__date">
-                  {t.datePrefix} {formatDate(releaseDate, locale)}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
+          <div className="download-meta">
+            {version ? (
+              <span className="download-meta__version">
+                <b>v{version}</b>
+                <span className="download-meta__label">{t.versionPrefix}</span>
+              </span>
+            ) : null}
+            {version && releaseDate ? (
+              <span className="download-meta__dot" aria-hidden="true" />
+            ) : null}
+            {releaseDate ? (
+              <span className="download-meta__date">
+                {t.datePrefix} {formatDate(releaseDate, locale)}
+              </span>
+            ) : null}
+          </div>
         </SiteHeading>
         <section className="download-content">
           {platformGroups.map((group, index) => (
@@ -499,7 +519,7 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
                         <p>{platform.description}</p>
                       </div>
                     </div>
-                    <div className="download-card__actions">
+                    <div className="download-card__actions" data-platform={platform.key}>
                       {platform.downloads.map((item) => {
                         const isOpen = item.action === 'open';
                         const target = item.target ?? (isOpen ? '_blank' : undefined);

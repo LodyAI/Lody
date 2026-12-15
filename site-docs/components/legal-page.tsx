@@ -9,7 +9,7 @@ export async function preloadLegalPageContent(locale: PageLocale, docPath: strin
 
 export function LegalPage({ entry, locale }: { entry: LegalPageEntry; locale: PageLocale }) {
   return (
-    <SitePage locale={locale} reading>
+    <SitePage locale={locale} water="short">
       <main className="legal-page">
         <article className="legal-page__article max-w-3xl">
           <header className="legal-page__header">

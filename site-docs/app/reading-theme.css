@@ -52,9 +52,15 @@ html.dark {
   border-radius: 16px;
   border-color: var(--page-rule);
 }
-#nd-sidebar a[data-active='true'] {
-  background: var(--control-hover);
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active='true'] {
+  --selection: hsl(var(--landing-primary) / 0.11);
+  background: var(--selection);
   color: hsl(var(--landing-ink));
+}
+/* Nested rows keep Fumadocs' inset-s-2.5 marker and full click target. */
+:is(#nd-sidebar, #nd-sidebar-mobile) [data-open] a[data-active='true'] {
+  --rail: calc(2.5 * var(--spacing));
+  background: linear-gradient(to right, transparent var(--rail), var(--selection) var(--rail));
 }
 #nd-sidebar a,
 #nd-toc a {

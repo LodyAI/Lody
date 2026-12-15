@@ -8,19 +8,20 @@ import { SiteNav } from './site-nav';
 type SitePageProps = {
   locale: SiteLocale;
   localeFallbacks?: Partial<Record<SiteLocale, string>>;
-  reading?: boolean;
+  water?: 'full' | 'short' | 'none';
   children: ReactNode;
 };
 
-/** All subpages use the still frame. Long reads get a shorter fade. */
-export function SitePage({ locale, localeFallbacks, reading, children }: SitePageProps) {
+export function SitePage({ locale, localeFallbacks, water = 'full', children }: SitePageProps) {
   // Discover the first visible image before the hydration scripts. Browsers
   // without AVIF support skip this hint and use the picture's WebP fallback.
-  preload('/landing/current.avif', { as: 'image', type: 'image/avif', fetchPriority: 'high' });
+  if (water !== 'none') {
+    preload('/landing/current.avif', { as: 'image', type: 'image/avif', fetchPriority: 'high' });
+  }
   return (
-    <div className="site-frame site-page" data-locale={locale} data-reading={reading}>
+    <div className="site-frame site-page" data-locale={locale} data-water={water}>
       <SiteNav locale={locale} localeFallbacks={localeFallbacks} />
-      <LightRibbon eager />
+      {water !== 'none' && <LightRibbon />}
       {children}
       <SiteFooter locale={locale} />
     </div>

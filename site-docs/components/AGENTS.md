@@ -12,7 +12,8 @@ Screenshot notes live in
 
 ## Links off this site
 
-- `site-root-provider.tsx` overrides the Fumadocs Tanstack `Link`: hrefs in
+- `site-root-provider.tsx` uses `SiteAnchor` for Fumadocs links. Internal
+  routes use the router with intent preloading. URLs in
   `APP_OWNED_PATHS` (`/login`) stay plain anchors with `rel="nofollow"` (shared with
   `SiteAnchor`), because the client router owns no such route and crawlers should not
   follow auth entrypoints. Register new web-app paths in `lib/site-url.mjs` rather
@@ -51,7 +52,8 @@ Screenshot notes live in
 
 ## Subpages
 
-- SitePage owns the subpage navigation, static water background and footer.
+- SitePage owns navigation, the optional water header and footer. Use
+  water="none" on Docs and Blog to skip both the image preload and animation.
   Docs keeps Fumadocs search and navigation. Theme and locale live in SiteNav.
   Avoid a second set of controls in the sidebar and table of contents.
 - Render the changelog index from metadata. Keep direct links and native

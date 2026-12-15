@@ -42,16 +42,15 @@ export function ThemedCapture({
 }
 
 const tools = [
-  'inbox',
-  'genui',
+  'mcp',
+  'repositories',
+  'usage',
   'automation',
   'mobile',
   'schedule',
   'today',
-  'repositories',
-  'mcp',
   'switching',
-  'usage',
+  'genui',
 ] as const;
 
 export function FeatureRail({

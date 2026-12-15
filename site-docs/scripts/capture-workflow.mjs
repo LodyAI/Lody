@@ -27,7 +27,6 @@ const annotationLanguages = [
 const scenes = [
   ['machines', 'site-workflows--machines', 600, 520],
   ['annotation', 'sessions-browser-preview-states--annotate-chart', 486, 304],
-  ['inbox', 'sidebar-status-view--default', 760, 820],
   ['genui', 'ai-gui-genui-surface--interactive', 350, 200],
   ['automation', 'sessions-sessionautodelivery--automation-menu-on', 430, 540],
   ['mobile', 'sessions-ios-simulator-panel--previewing-local', 460, 728],
@@ -40,26 +39,6 @@ const scenes = [
 
 // Several stories ship English-only examples, independent of the Storybook locale.
 const examples = {
-  inbox: [
-    [
-      'Refactor sidebar Status view',
-      '测试 Windows 上的草稿恢复',
-      '測試 Windows 上的草稿復原',
-      'Test draft recovery on Windows',
-    ],
-    [
-      'Approve prod DB migration plan',
-      '批准在 Mac 上运行测试',
-      '核准在 Mac 上執行測試',
-      'Approve tests on Mac',
-    ],
-    [
-      'Fix OAuth refresh race condition',
-      '检查 Linux 上的保存耗时',
-      '檢查 Linux 上的儲存耗時',
-      'Check save time on Linux',
-    ],
-  ],
   genui: [
     ['Progress', '自动保存间隔（秒）', '自動儲存間隔（秒）', 'Autosave interval (seconds)'],
     ['On', '已开启', '已開啟'],
@@ -94,9 +73,9 @@ async function prepare(page, name, language, variant) {
   }
   if (name === 'mobile') {
     const phone = readFileSync(
-      new URL('../phone-' + languages[language][0] + variant + '.webp', out)
+      new URL('../handset-' + languages[language][0] + variant + '.webp', out)
     );
-    // The simulator story has a blank test stream. Supply the site's native iOS capture.
+    // The narrow hero reserves a gap for the live water controls. Use the full chat here.
     const viewer = page.frameLocator('iframe').locator('body');
     await viewer.getByText('9:41').waitFor();
     await viewer.evaluate(async (body, data) => {
@@ -197,7 +176,6 @@ try {
         }[name];
         if (panel) await panel.waitFor();
         const clip = {
-          inbox: { x: 0, y: 300, width: 300, height: 190 },
           genui: { x: 0, y: 8, width: 350, height: 158 },
           automation: name === 'automation' ? await deliveryClip(page) : undefined,
           switching: { x: 92, y: 54, width: 256, height: 172 },

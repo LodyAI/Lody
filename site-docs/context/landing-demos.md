@@ -33,8 +33,7 @@ Both themes use the same [sample avatars](../../packages/components/src/stories/
 Use the dog for the writer and the cat for the reviewer in Storybook and
 the native iPhone session. Sunday Studio uses the sunrise logo.
 For release-specific captures, apply the stories to that release.
-The native iOS captures use the [mobile source](../../apps/mobile/ios) at
-`2a66196f22106978c47ec614cb372146cccdd1fc`.
+Use the [native iOS session](../../apps/mobile/ios) for both phone layouts.
 The site never imports a product runtime.
 
 Use an existing local Storybook or start one with
@@ -53,10 +52,17 @@ off-origin requests. A narrow touch profile captures the two web review
 details. The native iPhone images come from a separate step.
 
 For each locale, capture a full iPhone 17 Pro simulator screen at 1206 × 2622
-pixels using a native session with the synthetic draft example. Capture the
-conversation showing the recovery tests as `phone-<locale>.png`, and the
-follow-up with the offline label selected in the native Questions sheet as
-`handset-<locale>.png`. Repeat in light mode with `-light` before `.png`.
+pixels with an offline LodyKit session. Set the member names and avatar URLs
+before loading the entries. Give each user message the corresponding member ID.
+Use the same two people, Office Mac and `feat/caustics` branch as on desktop.
+
+- `handset-<locale>.png` shows the writer asking about the light and the reviewer
+  asking about battery life. Include the agent replies and the native composer.
+- `phone-<locale>.png` uses a shorter reply inviting the user to adjust the
+  speed. Leave x=16–386 and y=297–513 clear in screen points so the live
+  controls fit between the reply and its action icons.
+
+Wait for both avatars and the branch to load. Repeat in light mode with `-light` before `.png`.
 Use `en`, `zh` and `zh-hant` for all twelve PNGs. Other site languages use
 the English images. Run the native capture step on macOS with `sips`,
 `avifenc` (libavif 1.x) and `cwebp`. Browsers pick the 688 or 804 pixel AVIF
@@ -72,7 +78,7 @@ pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs --ios /path/
 | `workspace-*`              | Desktop conversation                 | 1260 × 844 at 1× and 2×       |
 | `og-*.jpg`                 | Localized homepage link preview      | 1200 × 630                    |
 | `phone-*`                  | Native iOS conversation              | 688 or 804 pixels wide        |
-| `handset-*`                | Native iOS question                  | 402 × 874 at 1×               |
+| `handset-*`                | Native iOS conversation and composer | 402 × 874 at 1×               |
 | `review-*` and `reply-*`   | File list and teammate reply         | 370 × 164 and 352 × 116 at 2× |
 | `today-*`                  | Today / With conversations / Landing | 466 × 250 at 2×               |
 
@@ -96,7 +102,7 @@ product panels with fictional data in English, Simplified Chinese and Traditiona
 Chinese. Except for `annotation`, other site locales use the English images.
 The workflow script captures both themes by default. Append `--light` to
 refresh only light mode. The simulator viewer displays the matching native
-`phone-*.webp` fixture in place of its test clock.
+`handset-*.webp` fixture in place of its test clock.
 Refresh the mobile scene whenever the native screenshots change. The Today
 card uses the separate `capture-landing.mjs --notes` capture above.
 

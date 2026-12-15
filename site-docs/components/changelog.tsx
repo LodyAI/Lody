@@ -285,7 +285,7 @@ export function ChangelogDetailPage({
   const changelogHref = localizeSitePath('/changelog', locale);
 
   return (
-    <SitePage locale={locale} localeFallbacks={localeFallbacks} reading>
+    <SitePage locale={locale} localeFallbacks={localeFallbacks} water="short">
       <main>
         <article className="cl-detail">
           <SiteAnchor className="cl-back" href={changelogHref}>

@@ -9,10 +9,9 @@ Capture settings and visual checks live in `site-docs/context/landing-demos.md`.
 
 ## Shared appearance and rendering cost
 
-SitePage reuses the homepage navigation, static water image and footer.
-The background ends near the top of the page. Article pages use a shorter
-fade to keep the text readable. Light and dark themes share this layout.
-Large panels use tinted fills. Only the small navigation bar on capable
+SitePage reuses the homepage navigation and footer. Docs and Blog skip the
+water header and its preload in both themes. Release details and legal pages
+use a shorter fade. Plan and platform cards use static glass highlights. Only the small navigation bar on capable
 desktops can use backdrop blur.
 
 The previous fixed water field sampled and blended textures even while a
@@ -22,8 +21,10 @@ Earlier releases are grouped by month with native disclosures. Every release
 has a normal link and only opening it loads the full article. The article
 compiler adds dimensions and lazy loading to inline screenshots.
 
-The static version is the default on touch devices, with data saving enabled,
-and on machines reporting at most four logical processors or 4 GiB of memory.
+Subpages animate the water image and glint only when visible, once on touch
+devices. The homepage keeps its still background on touch. Both stay still
+with reduced motion or data saving enabled and on machines reporting at
+most four logical processors or 4 GiB of memory.
 To check for regressions, profile a fresh page on mobile with normal motion
 settings, scroll to the end and check idle frames after scrolling stops.
 Opening a subpage should never create a WebGL context.
@@ -38,20 +39,24 @@ hydration. The machine picker uses transparent Storybook captures with
 sample data in both themes. A parent chat dispatches three
 sub-conversations to Codex, Claude Code and DeepSeek Harness on separate
 machines, flags a Windows startup regression and marks them settled.
-The scrollable feature list starts with Inbox, GenUI and Automation and
-works without JavaScript. The team section pairs screenshots of a shared
+The scrollable feature list starts with MCP integrations, GitHub and GitLab
+repositories, and team usage. GenUI comes last. The list works without
+JavaScript. The team section pairs screenshots of a shared
 conversation with a localized Browser preview of a teammate annotating a chart.
-Three inline diagrams show worktrees, roles and PR checks.
+Three inline diagrams show worktrees, custom agents and Git checks.
 The closing download links
 lead to the platform downloads and plan comparison. Each tool links to
 a lazy-loaded product screenshot. After hydration, the arrows page through the
 list and the links open a native dialog with keyboard navigation.
 
-The hero and closing section reuse a compressed first frame. After load and
-idle, the hero can run `landing-light.ts` at up to 30 fps. The stationary
-grain sits on a separate CSS layer. The renderer pauses offscreen and in
-background tabs. Reduced motion, data saving and WebGL failure all keep the
-poster.
+On capable desktops the hero loads one WebGL canvas after load and idle.
+`landing-light.ts` builds a repeating slope texture once and filters fine
+reflections at the canvas resolution. The renderer follows the GenUI controls,
+targets 30 fps and pauses when both views are offscreen or the tab is hidden.
+Keep the compressed first frame in sync with the shader. Reduced motion, data
+saving and constrained hardware keep it still. Only the top of the page has
+a water surface. The feature sections and footer share one solid background.
+The closing logo has a small, local glow.
 
 The previous homepage used a full-screen three.js point cloud, a terrain worker
 and scripted previews after the hero. Deferring those imports reduced contention

@@ -104,7 +104,7 @@ html.light .site-frame {
     hsl(var(--landing-surface-1));
   box-shadow: 0 8px 28px #050a1514;
 }
-@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) and (not (prefers-reduced-transparency: reduce)) {
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .site-frame .site-nav[data-glass] {
       background-color: hsl(var(--landing-surface-1) / 0.52);
@@ -180,8 +180,13 @@ html.light .site-frame {
   padding-top: calc(var(--landing-intro-top) + 42px);
 }
 
+.landing-home,
+.site-page[data-water='none'] {
+  --landing-bg: 220 8.57% 6.86%;
+}
+
 .landing-hero {
-  --landing-intro-top: clamp(132px, 17vh, 170px);
+  --landing-intro-top: clamp(82px, 40vh - 268px, 150px);
   position: relative;
   isolation: isolate;
   text-align: center;
@@ -189,7 +194,7 @@ html.light .site-frame {
 
 .landing-hero__intro {
   position: relative;
-  padding: var(--landing-intro-top) 20px clamp(32px, 4vh, 42px);
+  padding: var(--landing-intro-top) 20px clamp(24px, 3vh, 40px);
 }
 
 .landing-ribbon {
@@ -197,8 +202,8 @@ html.light .site-frame {
   z-index: -1;
   /* Keep the grain blended into light while the poster decodes. */
   background:
-    radial-gradient(ellipse 48% 82% at 7% 28%, #08233a, transparent),
-    radial-gradient(ellipse 36% 75% at 95% 21%, #092d34, transparent), #000;
+    radial-gradient(ellipse 48% 82% at 7% 28%, #092042, transparent),
+    radial-gradient(ellipse 36% 75% at 95% 21%, #0c2842, transparent), #000;
   mix-blend-mode: screen;
   pointer-events: none;
 }
@@ -235,7 +240,7 @@ html.light .site-frame {
   opacity: 0.42;
 }
 
-:is(.landing-hero__intro, .site-page) > .landing-ribbon {
+:is(.landing-hero__water, .site-page) > .landing-ribbon {
   /* Avoid stretching the shallow ripples vertically on portrait screens. */
   inset: 0 0 auto;
   height: min(100% + 320px, 70vw + 260px);
@@ -248,41 +253,35 @@ html.light .landing-hero {
   --landing-ink-muted: 207 43% 22%;
 }
 
-html.light :is(.landing-hero__intro, .site-page) > .landing-ribbon {
+html.light :is(.landing-hero__water, .site-page) > .landing-ribbon {
   mix-blend-mode: normal;
   opacity: 1;
 }
 
 /* Use the poster and WebGL as the same light source over shallow blue water. */
-html.light :is(.landing-hero__intro, .site-page) > .landing-ribbon :is(picture, canvas) {
+html.light :is(.landing-hero__water, .site-page) > .landing-ribbon :is(picture, canvas) {
   filter: grayscale(1) brightness(1.93) contrast(1.42);
 }
 
-html.light :is(.landing-hero__intro, .site-page) > .landing-ribbon::before {
+html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::before {
   content: '';
   position: absolute;
   inset: 0;
   z-index: 1;
   background:
-    radial-gradient(ellipse 55% 60% at 50% 38%, #effdff 17%, transparent),
-    linear-gradient(165deg, #007c9e, #32a6c6 27%, #67b2de 55%, #92bfe4 85%);
+    radial-gradient(ellipse 55% 60% at 50% 38%, #f0faff 17%, transparent),
+    linear-gradient(165deg, #1374b6, #419fdd 27%, #71ade9 55%, #96bde8 85%);
   mix-blend-mode: screen;
 }
 
-html.light :is(.landing-hero__intro, .site-page) > .landing-ribbon::after {
+html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::after {
   z-index: 2;
   opacity: 0.19;
 }
 
-html.light .landing-close .landing-ribbon {
-  filter: invert(1) hue-rotate(180deg) brightness(1.15) saturate(1.1) blur(5px);
-  mix-blend-mode: multiply;
-  opacity: 0.4;
-}
-
 .landing-hero__title {
   margin: 20px auto 0;
-  font-size: clamp(48px, 5.27vw, 80px);
+  font-size: clamp(48px, 5.1vw, 77px);
   font-weight: 600;
   line-height: 1.045;
   letter-spacing: -0.032em;
@@ -291,7 +290,7 @@ html.light .landing-close .landing-ribbon {
 }
 
 .landing-home:is([data-locale^='zh'], [data-locale='ko'], [data-locale='ja']) .landing-hero__title {
-  font-size: clamp(44px, 5.1vw, 76px);
+  font-size: clamp(44px, 4.55vw, 70px);
   letter-spacing: -0.045em;
   line-height: 1.16;
   word-break: keep-all;
@@ -389,11 +388,11 @@ html.light .landing-close .landing-ribbon {
 
 @media (max-width: 620px) {
   /* Keep the bright ripples in the crop on narrow screens. */
-  :is(.landing-hero__intro, .site-page) > .landing-ribbon img {
+  :is(.landing-hero__water, .site-page) > .landing-ribbon img {
     object-position: left top;
   }
 
-  :is(.landing-hero__intro, .site-page) > .landing-ribbon {
+  :is(.landing-hero__water, .site-page) > .landing-ribbon {
     opacity: 0.76;
   }
 
@@ -490,14 +489,14 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 .landing-workspace img {
   width: 100%;
   height: auto;
-  aspect-ratio: 1260 / 844;
+  aspect-ratio: 1360 / 1000;
 }
 
 /* The desktop layout reserves this space for the native macOS window controls. */
 .landing-workspace picture::after {
   content: '';
   position: absolute;
-  top: 2.45%;
+  top: 1.88%;
   left: 1.12%;
   width: 0.95%;
   aspect-ratio: 1;
@@ -510,12 +509,12 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 
 @media (max-height: 800px) and (min-width: 769px) {
   .landing-hero {
-    --landing-intro-top: 130px;
+    --landing-intro-top: 88px;
   }
 
   .landing-hero__title {
     margin-top: 18px;
-    font-size: min(5.4vw, 72px);
+    font-size: min(5.4vw, 60px);
   }
 
   .landing-hero__lead {
@@ -562,7 +561,7 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   }
 
   .landing-hero {
-    --landing-intro-top: 122px;
+    --landing-intro-top: 83px;
   }
 
   .landing-downloads {
@@ -571,7 +570,7 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 
   .landing-home .landing-hero__title {
     font-size: min(9.05vw, 50px);
-    margin-top: 21px;
+    margin-top: 13px;
   }
 
   .landing-home[data-locale='en'] .landing-hero__title br {
@@ -602,7 +601,7 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 
 @media (max-width: 620px) {
   .landing-hero__intro {
-    padding-bottom: 32px;
+    padding-bottom: 21px;
     padding-inline: 16px;
   }
 
@@ -620,6 +619,15 @@ html:not(.light) .landing-window picture[data-theme='light'] {
     font-size: clamp(14px, 4.05vw, 16px);
   }
 
+  .landing-hero .landing-downloads {
+    margin-top: 18px;
+  }
+  .landing-hero .landing-button {
+    height: 44px;
+  }
+  .landing-hero .landing-downloads__more {
+    margin-top: 10px;
+  }
   .landing-button {
     min-width: 12.5em;
     max-width: 100%;
@@ -656,7 +664,7 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 
 @media (max-width: 375px) {
   .landing-hero {
-    --landing-intro-top: 104px;
+    --landing-intro-top: 76px;
   }
 
   .landing-button {
@@ -671,8 +679,295 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   }
 }
 
+/* WebKit can treat both an unknown media feature and its negation as false. */
 @media (prefers-reduced-transparency: reduce) {
   .site-frame {
     --landing-grain: none;
+  }
+  .site-frame .site-nav[data-glass],
+  html.light .site-frame .site-nav[data-glass] {
+    background-color: hsl(var(--landing-surface-1));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* Keep the light visible beside the demo controls but inside the hero. */
+.landing-hero__backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+.landing-hero__water {
+  position: sticky;
+  top: 0;
+  height: min(100%, 78vh, clamp(385px, 41vw, 560px));
+}
+.landing-hero__water > .landing-ribbon {
+  height: 100%;
+  opacity: var(--water-strength, 0.71);
+  mask-image:
+    radial-gradient(ellipse 48% 90% at 11% -4%, #000 12%, transparent 100%),
+    radial-gradient(ellipse 40% 75% at 100% -5%, #000b 10%, transparent);
+}
+@media (min-width: 900px) {
+  .landing-hero__water .landing-ribbon img {
+    object-fit: fill;
+  }
+}
+.landing-hero__water .landing-ribbon picture {
+  position: relative;
+}
+.landing-hero__water .landing-ribbon picture::after,
+.landing-water__scene::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  opacity: var(--water-rays, 1);
+  background: radial-gradient(
+    ellipse 32% 74% at var(--water-focus, 33.2%) 0%,
+    #73ddff44,
+    transparent
+  );
+  mix-blend-mode: screen;
+}
+.landing-hero__water::after {
+  position: absolute;
+  content: '';
+  inset: 0;
+  background:
+    radial-gradient(ellipse 48% 82% at 31% 2%, #94d3ff21, transparent),
+    radial-gradient(ellipse 65% 100% at 69% -12%, #7392cb28, transparent);
+}
+html.light .landing-hero__water::after {
+  background: radial-gradient(ellipse 65% 90% at 51% -10%, #ffffff55, transparent);
+}
+.landing-screen {
+  position: relative;
+  container-type: inline-size;
+  text-align: left;
+}
+.landing-screen img {
+  display: block;
+}
+.landing-running {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.landing-running > [data-row] {
+  position: absolute;
+  aspect-ratio: 1;
+  display: grid;
+  grid-template: repeat(3, 26.78575%)/repeat(3, 26.78575%);
+  gap: 8.33332%;
+  place-content: center;
+  color: rgb(124 196 232);
+}
+html.light .landing-running > [data-row] {
+  grid-template: repeat(3, 28.92858%)/repeat(3, 28.92858%);
+  gap: 6.1905%;
+  color: rgb(91 141 239);
+}
+.landing-running > [data-row] > span > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 40%;
+  background: currentColor;
+}
+.landing-water {
+  position: absolute;
+  left: 32.5%;
+  top: 26.7%;
+  width: 55.88235%;
+  height: 21%;
+  border-radius: 0.85cqw;
+  border: 1px solid #ffffff21;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #1b1c1f;
+  color: #f2f5f8;
+  --pop: #79d6ff;
+  --node: #0a1018;
+  --range: #45474a;
+  --muted: #a8adb6;
+}
+html.light .landing-water {
+  color: #151719;
+  background: #f2f3f5;
+  border-color: #122d4126;
+  --pop: #087fb4;
+  --node: white;
+  --range: #cfd7dc;
+  --muted: #586167;
+}
+.landing-water__scene {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+  isolation: isolate;
+  background:
+    linear-gradient(125deg, #96ecff20, #04203c29 55%, #4984c037),
+    url('/landing/ripples.webp') var(--water-focus, 33.2%) 6%/cover;
+}
+.landing-water__scene::before {
+  position: absolute;
+  content: '';
+  inset: 0;
+  background: #01182983;
+  opacity: calc(1 - var(--water-rays, 1));
+}
+.landing-water__scene canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  mix-blend-mode: screen;
+  opacity: 0.66;
+}
+.landing-hero:has(.landing-ribbon canvas[data-ready]) .landing-water__scene::after {
+  display: none;
+}
+.landing-water__controls {
+  display: flex;
+  align-items: center;
+  gap: 1em;
+  padding: 0 1.28em;
+  font-size: calc(100cqw * 14 / 1360);
+  font-weight: 400;
+  height: max(28px, 3.6em);
+  white-space: nowrap;
+  --thumb: 1.05em;
+  --rail: 0.29em;
+  --ring: 0.32em;
+}
+.landing-water input {
+  margin: 0;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  vertical-align: middle;
+}
+#water-speed {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+  height: 100%;
+  background: transparent;
+  touch-action: pan-y;
+  border-radius: 6px;
+  --track: linear-gradient(90deg, var(--pop) var(--position), var(--range) var(--position));
+}
+#water-speed::-webkit-slider-runnable-track {
+  height: var(--rail);
+  background: var(--track);
+  border-radius: 9px;
+}
+#water-speed::-moz-range-track {
+  height: var(--rail);
+  background: var(--track);
+  border-radius: 9px;
+}
+#water-speed::-webkit-slider-thumb {
+  appearance: none;
+  margin-top: calc((var(--rail) - var(--thumb)) / 2);
+  width: var(--thumb);
+  height: var(--thumb);
+  border-radius: 50%;
+  background: var(--pop);
+  box-shadow: 0 1px 3px #0004;
+}
+#water-speed::-moz-range-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  border: 0;
+  border-radius: 50%;
+  background: var(--pop);
+}
+#water-speed:is(:hover, :active)::-webkit-slider-thumb {
+  box-shadow: 0 0 0 var(--ring) color-mix(in srgb, var(--pop) 20%, transparent);
+}
+.landing-water output {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 3.4em;
+}
+.landing-water__toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.62em;
+  height: 100%;
+  cursor: pointer;
+}
+#water-rays {
+  width: 2.4em;
+  height: 1.36em;
+  font: inherit;
+  background: var(--range);
+  border-radius: 20px;
+  padding: 0.18em;
+  display: grid;
+}
+#water-rays:checked {
+  background: var(--pop);
+}
+#water-rays:before {
+  content: '';
+  border-radius: 50%;
+  height: 1em;
+  width: 1em;
+  background: var(--node);
+}
+#water-rays:checked:before {
+  justify-self: end;
+}
+
+.landing-water__controls label:first-child::first-letter {
+  text-transform: uppercase;
+}
+.landing-water input:focus-visible {
+  outline: 2px solid var(--pop);
+  outline-offset: -2px;
+}
+@media (max-width: 620px) {
+  .landing-running {
+    display: none;
+  }
+  .landing-water {
+    left: 3.9801%;
+    top: 33.98169%;
+    width: 92.0398%;
+    height: 24.71396%;
+    border-radius: 3.4cqw;
+  }
+  .landing-water__controls {
+    padding: 0 2.5cqw;
+    gap: 1.9cqw;
+    font-size: clamp(11px, 3.53cqw, 14px);
+    height: 46px;
+    font-weight: 510;
+    --thumb: 15px;
+    --rail: 5px;
+    --ring: 5px;
+  }
+  .landing-water__toggle,
+  #water-speed {
+    min-height: 44px;
+  }
+  #water-rays {
+    font-size: 13px;
+  }
+  .landing-water output {
+    min-width: 3em;
+  }
+  .landing-water__controls label:first-child span {
+    display: none;
+  }
+  .landing-water__controls label:first-child {
+    text-transform: capitalize;
   }
 }

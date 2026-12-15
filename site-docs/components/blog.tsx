@@ -221,7 +221,11 @@ function authorItem(entry: BlogEntry, linked = true): ReactNode {
 }
 
 function tagItem(entry: BlogEntry): ReactNode {
-  return hasText(entry.tag) ? <span key="tag">{entry.tag}</span> : null;
+  return hasText(entry.tag) ? (
+    <span key="tag" className="blog-tag">
+      {entry.tag}
+    </span>
+  ) : null;
 }
 
 function readTimeItem(entry: BlogEntry, locale: BlogLocale): ReactNode {
@@ -294,7 +298,7 @@ export function BlogIndexPage({ entries, locale }: { entries: BlogEntry[]; local
   const [featured, ...rest] = entries;
 
   return (
-    <SitePage locale={locale}>
+    <SitePage locale={locale} water="none">
       <main className="blog-container">
         <SiteHeading title={text.title} lead={text.dek} />
         {featured ? (
@@ -372,7 +376,7 @@ export function BlogPostPage({
   const indexHref = localizeSitePath('/blog', locale);
 
   return (
-    <SitePage locale={locale} reading>
+    <SitePage locale={locale} water="none">
       <main>
         <article className="blog-article">
           <SiteAnchor className="blog-back" href={indexHref}>

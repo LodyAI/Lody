@@ -191,9 +191,6 @@
   --feature-glass:
     linear-gradient(125deg, #44cad31a, transparent 48%, #5498ef1a), var(--landing-glass),
     hsl(var(--landing-surface-1) / 0.54);
-  --feature-light:
-    radial-gradient(ellipse 50% 54% at 31% 49%, #1bb5bd1c, transparent),
-    radial-gradient(ellipse 48% 53% at 69% 52%, #327bd722, transparent);
   width: var(--site-content-width);
   max-width: 1080px;
   margin-inline: auto;
@@ -330,16 +327,6 @@
   position: relative;
   min-width: 0;
   isolation: isolate;
-}
-
-.landing-feature__visual::before {
-  content: '';
-  position: absolute;
-  z-index: -1;
-  inset: -18% -12%;
-  mask-image: radial-gradient(ellipse closest-side, black 53%, transparent);
-  background: var(--feature-light);
-  pointer-events: none;
 }
 
 .landing-capture {
@@ -916,14 +903,6 @@ html.light .landing-dispatch {
   aspect-ratio: 1.58;
   margin-bottom: 36px;
 }
-.landing-handoff__scene::before {
-  content: '';
-  position: absolute;
-  inset: -16% -20%;
-  z-index: -1;
-  mask-image: radial-gradient(ellipse closest-side, black 50%, transparent);
-  background: var(--feature-light);
-}
 .landing-handoff__scene .landing-capture {
   width: min(100%, 464px);
   padding: 2px;
@@ -1003,9 +982,8 @@ html.light .flow-diagram {
   position: absolute;
   inset: -5% 0;
   z-index: -1;
-  background:
-    radial-gradient(hsl(var(--landing-ink) / 0.2) 0.7px, transparent 1px) center / 13px 13px,
-    var(--feature-light);
+  background: radial-gradient(hsl(var(--landing-ink) / 0.2) 0.7px, transparent 1px) center / 13px
+    13px;
   mask-image: radial-gradient(ellipse closest-side, #000 52%, transparent);
 }
 .flow-diagram .lucide {
@@ -1373,8 +1351,6 @@ html:has(.tool-dialog[open]) {
   }
 }
 .landing-close {
-  position: relative;
-  isolation: isolate;
   padding: clamp(90px, 10vw, 160px) 16px;
   text-align: center;
 }
@@ -1386,13 +1362,8 @@ html:has(.tool-dialog[open]) {
   overflow-wrap: anywhere;
 }
 
-.landing-close .landing-ribbon {
-  inset: 0 -5%;
-  mask-image: linear-gradient(transparent, black 40%, black 68%, transparent);
-  opacity: 0.34;
-}
-
 .landing-close > img {
+  filter: drop-shadow(0 4px 18px #3897bb40);
   width: clamp(54px, 6.5vw, 68px);
   margin: 0 auto 20px;
 }
@@ -1541,18 +1512,6 @@ html:has(.tool-dialog[open]) {
 /* Native scrolling throughout. Engines without view timelines get the final frame. */
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: view()) and (animation-range: entry 0% cover 35%) {
-    .landing-home:has(.site-nav[data-glass]) .landing-hero .landing-ribbon {
-      animation: landing-current linear both;
-      animation-timeline: scroll(root);
-      animation-range: 0 700px;
-    }
-
-    @keyframes landing-current {
-      to {
-        transform: translateY(105px);
-      }
-    }
-
     .landing-home:has(.site-nav[data-glass]) .landing-feature__visual {
       animation: landing-rise linear both;
       animation-timeline: view();

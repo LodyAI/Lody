@@ -2,6 +2,7 @@ import { makeGlass } from './landing-dispatch-glass';
 
 // Run one story, then leave the report readable until the visitor replays it.
 const duration = 8.9;
+const playbackRate = 1.6;
 const finish = [3.67, 4.26, 4.87];
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 function ease(t: number, start: number, end: number) {
@@ -146,7 +147,10 @@ export function mountDispatch(host: HTMLDivElement) {
       frame = requestAnimationFrame(render);
       return;
     }
-    if (last) seconds = Math.min(duration, seconds + Math.min(100, now - last) / 1000);
+    if (last) {
+      const elapsed = Math.min(100, now - last) / 1000;
+      seconds = Math.min(duration, seconds + elapsed * playbackRate);
+    }
     last = now;
     draw(seconds);
     if (seconds < duration) frame = requestAnimationFrame(render);

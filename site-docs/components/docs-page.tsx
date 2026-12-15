@@ -21,7 +21,7 @@ export function DocsRoutePage({ locale, data }: { locale: SiteLocale; data: Docs
   const titleId = titleAnchor ? decodeURIComponent(titleAnchor.slice(1)) : undefined;
 
   return (
-    <SitePage locale={locale} reading>
+    <SitePage locale={locale} water="none">
       <main className="docs-content">
         <DocsLayout
           {...baseOptions(locale, docsLabel(locale))}

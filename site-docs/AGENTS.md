@@ -21,12 +21,13 @@ visual checks are in [`README.md`](README.md).
 
 ## Public pages
 
-- The homepage and SitePage share navigation, footer, the two theme palettes
-  and the first frame of the water background. Subpages always show a static
-  image at the top and fade out before long reads. They allocate no WebGL
-  context. The homepage can enhance the hero and two panels on capable
-  desktops. Keep the static version on touch, reduced motion, data saving and
-  constrained hardware. Avoid full-screen blur on scroll.
+- The homepage and SitePage share navigation, footer and both theme palettes.
+  Docs and Blog omit water imagery and preloads. Other subpages animate the
+  image only while visible, once on touch screens, without WebGL. The homepage
+  can enhance the hero and two panels on capable desktops. Respect reduced
+  motion, data saving and constrained hardware. Avoid full-screen blur on scroll.
+- The download route embeds stable version metadata at build time when
+  available. Reserve space even when offline and revalidate in the background.
 - The changelog index uses localized frontmatter summaries. Link every
   older release under a native month disclosure. Load the matching article
   body only on its detail route. Preserve links without JavaScript.

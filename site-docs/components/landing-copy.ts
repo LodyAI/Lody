@@ -44,8 +44,7 @@ export type LandingCopy = {
     dismiss: string;
     worktrees: [string, string];
     roles: [string, string];
-    github: [string, string];
-    inbox: [string, string];
+    checks: [string, string];
     genui: [string, string];
     automation: [string, string];
     mobile: [string, string];
@@ -71,8 +70,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['One workspace', 'for all your coding agents'],
     lead: 'Keep using your existing Codex, Claude\u00a0Code or Antigravity subscription.\nWork across your devices and share live sessions with your team.',
     acp: 'ACP agents',
-    workspace:
-      'A teammate asks for a save indicator after a Lody agent adds autosave and tests draft recovery.',
+    workspace: 'Adjust the homepage ripples and light rays in a Lody conversation.',
     agents: 'Bring your own subscription or API key',
     billing: 'Lody adds no markup to token costs',
     devices: {
@@ -100,8 +98,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: 'How session handoff works',
-      title: 'Start by sharing a conversation',
-      body: 'Want a second opinion? Send a read-only link so a teammate can see how you and your agent tracked down a bug',
+      title: 'Collaborate with your team',
+      body: 'Share a read-only link or invite a teammate to keep working in the same session',
       session: 'Pick up the same session',
       diff: 'With edit access, a teammate can review the diff on their phone and ask the agent to make changes',
       preview: {
@@ -117,15 +115,17 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Tools for everyday development',
+      title: 'More features',
       previous: 'Previous features',
       next: 'Next features',
       inspect: 'Enlarge screenshot',
       dismiss: 'Close preview',
       worktrees: ['Parallel worktrees', 'Isolate tasks or share a worktree for review'],
-      roles: ['Call in a reviewer', 'Use @reviewer to apply your team’s checklist'],
-      github: ['GitHub checks', 'Ask an agent to fix a failing PR check'],
-      inbox: ['Inbox', 'See what’s running and what needs your approval'],
+      roles: [
+        'Mention any custom agent',
+        'Ask @reviewer to check code against your team’s guidelines',
+      ],
+      checks: ['Git checks', 'Have an agent fix failing CI checks'],
       genui: ['GenUI', 'Adjust the autosave interval with a slider the agent builds in chat'],
       automation: [
         'Lody Automation',
@@ -135,7 +135,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       schedule: ['Schedule reviews', 'Have an agent review commits every morning'],
       today: ['Turn notes into tasks', 'Send a checklist item from Today to an agent'],
       mcp: ['Connect your tools', 'Link Linear and Sentry through MCP'],
-      repositories: ['Work across repositories', 'Update the frontend and API in one session'],
+      repositories: ['GitHub and GitLab', 'Work across repositories in one session'],
       switching: ['Try another agent', 'Switch mid-chat or fork from an earlier turn'],
       usage: ['Track team usage', 'Compare token usage by member and model'],
     },
@@ -164,8 +164,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       '随时与队友共享会话、接力开发',
     ],
     acp: 'ACP Agent',
-    workspace:
-      'Lody 中，Agent 实现了草稿自动保存，测试了断网和刷新后的恢复，队友接着建议加上保存提示。',
+    workspace: '在 Lody 对话里调整首页的波纹速度和光束',
     agents: '沿用你的订阅或 API Key',
     billing: 'Lody 不对 Token 加价',
     devices: {
@@ -192,8 +191,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: '了解如何交接会话',
-      title: '从分享一段对话开始',
-      body: '想听听队友的意见？发个只读链接，让对方看看你和 Agent 是怎么排查问题的',
+      title: '支持多人协作',
+      body: '分享只读链接，或邀请队友在同一会话里接着开发',
       session: '在同一个会话里接着做',
       diff: '有编辑权限的队友可以在手机上查看改动，直接告诉 Agent 哪里还要改',
       preview: {
@@ -209,22 +208,21 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '日常开发工具',
+      title: '更多功能',
       previous: '上一组功能',
       next: '下一组功能',
       inspect: '放大截图',
       dismiss: '关闭预览',
       worktrees: ['并行开发', '每个任务独享工作树，审查时可共享'],
-      roles: ['随时叫来审查员', '提及 @reviewer，按团队规范审查代码'],
-      github: ['GitHub 检查', 'PR 检查失败时，让 Agent 修复'],
-      inbox: ['Inbox', '集中查看进行中的任务和等你批准的请求'],
+      roles: ['@ 任意自定义 Agent', '比如让 @reviewer 按团队规范审查代码'],
+      checks: ['Git 检查', 'CI 检查失败时，让 Agent 修复'],
       genui: ['GenUI', '让 Agent 在对话里生成滑块，直接调整自动保存间隔'],
       automation: ['Lody Automation', '让 Agent 自动修复失败的 CI 检查，解决合并冲突'],
       mobile: ['测试移动应用', '在对话旁操作 iOS 或 Android 模拟器'],
       schedule: ['定时审查', '让 Agent 每天早上检查新提交'],
       today: ['把笔记变成任务', '从每日笔记里选一条待办交给 Agent'],
       mcp: ['接入常用工具', '通过 MCP 连接 Linear 和 Sentry'],
-      repositories: ['跨仓库开发', '在同一会话里改前端和 API'],
+      repositories: ['GitHub 和 GitLab', '在同一会话里同时修改多个仓库'],
       switching: ['换个 Agent 试试', '在对话中切换，或从之前某一轮分叉'],
       usage: ['查看团队用量', '按成员和模型查看 Token 消耗'],
     },
@@ -253,8 +251,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       '隨時與隊友共享工作階段、接手工作',
     ],
     acp: 'ACP Agent',
-    workspace:
-      '在 Lody 中，Agent 完成草稿自動儲存並測試離線與重新整理後的還原，隊友接著建議加上儲存提示。',
+    workspace: '在 Lody 對話中調整首頁的波紋速度和光束',
     agents: '沿用你的訂閱或 API 金鑰',
     billing: 'Lody 不加收 Token 費用',
     devices: {
@@ -281,8 +278,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: '瞭解如何交接工作階段',
-      title: '從分享一段對話開始',
-      body: '想聽聽隊友的意見？傳個唯讀連結，讓對方看看你和 Agent 是怎麼找出問題的',
+      title: '支援多人協作',
+      body: '分享唯讀連結，或邀請隊友在同一個對話中接手開發',
       session: '接手同一個工作階段',
       diff: '有編輯權限的隊友可以在手機上檢視變更，直接告訴 Agent 哪裡還要改',
       preview: {
@@ -298,22 +295,21 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '日常開發工具',
+      title: '更多功能',
       previous: '上一組功能',
       next: '下一組功能',
       inspect: '放大截圖',
       dismiss: '關閉預覽',
       worktrees: ['平行開發', '各項任務使用獨立工作樹，審查時也能共用'],
-      roles: ['叫來審查員', '提及 @reviewer，依團隊規範審查程式碼'],
-      github: ['GitHub 檢查', 'PR 檢查失敗時，交給 Agent 修復'],
-      inbox: ['Inbox', '集中查看進行中的任務和等你核准的請求'],
+      roles: ['@ 任意自訂 Agent', '例如請 @reviewer 依團隊規範審查程式碼'],
+      checks: ['Git 檢查', 'CI 檢查失敗時，交給 Agent 修復'],
       genui: ['GenUI', '讓 Agent 在對話中產生滑桿，直接調整自動儲存間隔'],
       automation: ['Lody Automation', '讓 Agent 自動修復失敗的 CI 檢查並解決合併衝突'],
       mobile: ['測試行動應用程式', '在對話旁操作 iOS 或 Android 模擬器'],
       schedule: ['排程審查', '讓 Agent 每天早上檢查新提交'],
       today: ['將筆記轉成任務', '從每日筆記選一項待辦交給 Agent'],
       mcp: ['連接常用工具', '透過 MCP 連接 Linear 和 Sentry'],
-      repositories: ['跨儲存庫開發', '在同一對話中修改前端和 API'],
+      repositories: ['GitHub 和 GitLab', '在同一個對話中修改多個儲存庫'],
       switching: ['換個 Agent 試試', '在對話中切換，或從先前的回合分支'],
       usage: ['查看團隊用量', '依成員和模型查看 Token 用量'],
     },
@@ -337,8 +333,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['コーディングエージェントを', 'ひとつのワークスペースに'],
     lead: 'Codex、Claude\u00a0Code、Antigravity の契約はそのまま。端末を切り替えて作業を続けたり、進行中のセッションをチームで共有したりできます',
     acp: 'ACP 対応',
-    workspace:
-      'Lody でエージェントが下書きの自動保存を実装し、復元を検証。チームメイトが保存済みの表示を提案しています。',
+    workspace: 'Lody の会話でトップページの波紋の速さと光の筋を調整',
     agents: 'お使いのサブスクリプションや API キーをそのまま利用',
     billing: 'Lody はトークン料金に上乗せしません',
     devices: {
@@ -366,8 +361,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: 'セッションを引き継ぐ方法',
-      title: 'まずは会話を共有',
-      body: '誰かの意見を聞きたいときは、閲覧専用リンクでエージェントと一緒にバグの原因を探った過程を共有できます',
+      title: 'チームで共同開発',
+      body: '閲覧専用リンクを共有したり、同じセッションにチームメンバーを招いて作業を引き継いだりできます',
       session: '同じセッションで作業を引き継ぐ',
       diff: '編集権限があれば、スマホで差分を確認し、その場でエージェントに修正を依頼できます',
       preview: {
@@ -383,22 +378,24 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '日々の開発に役立つツール',
+      title: 'その他の機能',
       previous: '前の機能',
       next: '次の機能',
       inspect: '画像を拡大',
       dismiss: 'プレビューを閉じる',
       worktrees: ['並行開発', 'タスクごとに作業ツリーを分け、レビュー時は共有'],
-      roles: ['レビュー担当を呼ぶ', '@reviewer でチームの基準に沿って確認'],
-      github: ['GitHub チェック', 'PR のチェックが失敗したら修正を依頼'],
-      inbox: ['Inbox', '進行中の作業と承認待ちの依頼をまとめて確認'],
+      roles: [
+        'カスタムエージェントをメンション',
+        'たとえば @reviewer にチームの基準でコードレビューを依頼',
+      ],
+      checks: ['Git チェック', 'CI の失敗をエージェントに修正してもらえます'],
       genui: ['GenUI', 'エージェントが会話内に作ったスライダーで自動保存の間隔を調整'],
       automation: ['Lody Automation', 'CI の失敗やマージの競合をエージェントが自動で修正'],
       mobile: ['モバイルの動作確認', '会話の横で iOS や Android をシミュレート'],
       schedule: ['レビューを予約', '毎朝、新しいコミットの確認を依頼'],
       today: ['メモをタスクに', 'Today の項目をエージェントに依頼'],
       mcp: ['ツール連携', 'MCP 経由で Linear と Sentry に接続'],
-      repositories: ['複数リポジトリの開発', 'ひとつの会話でフロントエンドと API を変更'],
+      repositories: ['GitHub と GitLab', '1 つのセッションで複数のリポジトリを編集'],
       switching: ['別のエージェントを試す', '会話の途中で切り替えたり、過去の発言から分岐'],
       usage: ['チームの使用量', 'メンバー別、モデル別にトークン数を比較'],
     },
@@ -422,8 +419,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['모든 코딩 에이전트를', '한 작업 공간에서'],
     lead: 'Codex, Claude\u00a0Code, Antigravity 구독을 그대로 사용하세요. 기기를 옮겨 가며 작업하고 진행 중인 세션을 팀원과 공유할 수 있어요',
     acp: 'ACP 에이전트',
-    workspace:
-      'Lody에서 에이전트가 초안 자동 저장과 복원 테스트를 마치자 팀원이 저장 상태 표시를 제안합니다.',
+    workspace: 'Lody 대화에서 홈페이지의 물결 속도와 빛줄기를 조절하는 모습',
     agents: '기존 구독이나 API 키를 그대로 사용하세요',
     billing: 'Lody는 토큰 요금에 수수료를 더하지 않습니다',
     devices: {
@@ -450,8 +446,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: '세션 인계 방법',
-      title: '대화 공유부터 시작하세요',
-      body: '동료의 의견이 필요할 때 읽기 전용 링크를 보내세요. 에이전트와 함께 버그의 원인을 찾은 과정을 보여 줄 수 있어요',
+      title: '팀과 함께 개발하기',
+      body: '읽기 전용 링크를 공유하거나 팀원을 초대해 같은 세션에서 작업을 이어 가세요',
       session: '같은 세션에서 작업 이어받기',
       diff: '편집 권한이 있는 팀원은 휴대폰에서 변경 사항을 확인하고 에이전트에게 수정을 요청할 수 있어요',
       preview: {
@@ -467,22 +463,21 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '매일 쓰는 개발 도구',
+      title: '더 많은 기능',
       previous: '이전 기능',
       next: '다음 기능',
       inspect: '스크린샷 확대',
       dismiss: '미리보기 닫기',
       worktrees: ['병렬 개발', '작업별로 트리를 나누고 검토할 때는 공유하세요'],
-      roles: ['리뷰어 호출', '@reviewer로 팀 기준에 따라 코드를 검토하세요'],
-      github: ['GitHub 검사', 'PR 검사가 실패하면 에이전트에게 수정을 맡기세요'],
-      inbox: ['Inbox', '진행 중인 작업과 승인이 필요한 요청을 한눈에 확인하세요'],
+      roles: ['맞춤 에이전트 멘션', '@reviewer에게 팀 기준에 맞춰 코드 검토를 맡겨 보세요'],
+      checks: ['Git 검사', 'CI 검사가 실패하면 에이전트에게 수정을 맡기세요'],
       genui: ['GenUI', '에이전트가 대화에 만든 슬라이더로 자동 저장 간격을 조정하세요'],
       automation: ['Lody Automation', 'CI 검사 실패와 병합 충돌을 에이전트가 자동으로 해결합니다'],
       mobile: ['모바일 테스트', '대화 옆에서 iOS와 Android 앱을 테스트하세요'],
       schedule: ['검토 예약', '매일 아침 새 커밋 검토를 맡기세요'],
       today: ['메모를 작업으로', 'Today에서 할 일을 골라 에이전트에게 맡기세요'],
       mcp: ['도구 연결', 'MCP로 Linear와 Sentry를 연결하세요'],
-      repositories: ['여러 저장소에서 개발', '한 세션에서 프런트엔드와 API를 수정하세요'],
+      repositories: ['GitHub 및 GitLab', '한 세션에서 여러 저장소를 수정하세요'],
       switching: ['다른 에이전트 사용', '대화 도중 전환하거나 이전 턴에서 분기하세요'],
       usage: ['팀 사용량', '멤버와 모델별 토큰 사용량을 비교하세요'],
     },
@@ -507,7 +502,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     lead: 'Sigue usando tu suscripción a Codex, Claude\u00a0Code o Antigravity. Cambia de dispositivo y comparte sesiones en curso con tu equipo.',
     acp: 'agentes ACP',
     workspace:
-      'En Lody, un agente añade el guardado automático y prueba la recuperación de borradores. Una compañera pide un indicador de guardado.',
+      'Ajusta la velocidad de las ondas y los rayos de luz de la portada desde una conversación de Lody.',
     agents: 'Usa tu suscripción o tu clave de API',
     billing: 'Lody no añade recargos al precio de los tokens',
     devices: {
@@ -535,8 +530,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: 'Cómo pasar el relevo',
-      title: 'Empieza por compartir una conversación',
-      body: '¿Quieres una segunda opinión? Envía un enlace de solo lectura para mostrar cómo diste con el error junto a tu agente',
+      title: 'Colabora en equipo',
+      body: 'Comparte un enlace de solo lectura o invita a alguien del equipo a continuar en la misma sesión',
       session: 'Retoma la misma sesión',
       diff: 'Con permiso de edición, un compañero puede revisar los cambios desde el móvil y pedirle ajustes al agente',
       preview: {
@@ -552,7 +547,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Herramientas para el día a día',
+      title: 'Más funciones',
       previous: 'Funciones anteriores',
       next: 'Funciones siguientes',
       inspect: 'Ampliar captura',
@@ -561,9 +556,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Trabajo en paralelo',
         'Separa los árboles de trabajo o comparte uno para revisar',
       ],
-      roles: ['Llama a un revisor', 'Usa @reviewer para aplicar las reglas del equipo'],
-      github: ['Controles de GitHub', 'Pide al agente que corrija los fallos del PR'],
-      inbox: ['Inbox', 'Consulta las tareas en curso y las solicitudes de aprobación'],
+      roles: [
+        'Menciona a cualquier agente personalizado',
+        'Pide a @reviewer que revise el código según las reglas del equipo',
+      ],
+      checks: ['Comprobaciones de Git', 'Pide al agente que corrija los fallos de CI'],
       genui: [
         'GenUI',
         'Ajusta el intervalo de guardado con un control que el agente crea en el chat',
@@ -576,7 +573,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       schedule: ['Revisiones programadas', 'Encarga la revisión de cambios cada mañana'],
       today: ['De notas a tareas', 'Asigna al agente una tarea de Today'],
       mcp: ['Conecta tus herramientas', 'Conecta Linear y Sentry por MCP'],
-      repositories: ['Varios repositorios', 'Edita el frontend y la API en una sesión'],
+      repositories: ['GitHub y GitLab', 'Edita varios repositorios en una sesión'],
       switching: [
         'Prueba otro agente',
         'Cambia de agente o bifurca el chat desde un turno anterior',
@@ -604,7 +601,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     lead: 'Gardez votre abonnement à Codex, Claude\u00a0Code ou Antigravity. Passez d’un appareil à l’autre et partagez vos sessions en cours avec votre équipe.',
     acp: 'agents ACP',
     workspace:
-      'Dans Lody, l’agent ajoute la sauvegarde automatique des brouillons et teste leur restauration. Une collègue propose un indicateur de sauvegarde.',
+      'Réglez la vitesse des ondulations et les rayons de lumière de la page d’accueil dans une conversation Lody.',
     agents: 'Utilisez votre abonnement ou votre clé API',
     billing: 'Lody ne majore pas le prix des tokens',
     devices: {
@@ -632,8 +629,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: 'Comment passer le relais',
-      title: 'Commencez par partager une conversation',
-      body: 'Besoin d’un autre avis ? Envoyez un lien en lecture seule pour montrer à un collègue comment vous avez trouvé le bug avec votre agent',
+      title: 'Collaborez en équipe',
+      body: 'Partagez un lien en lecture seule ou invitez un collègue à poursuivre le travail dans la même session',
       session: 'Reprenez la même session',
       diff: 'Avec les droits de modification, un collègue peut relire les changements sur son téléphone et demander des corrections à l’agent',
       preview: {
@@ -649,7 +646,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Vos outils de développement au quotidien',
+      title: 'Autres fonctionnalités',
       previous: 'Fonctions précédentes',
       next: 'Fonctions suivantes',
       inspect: 'Agrandir la capture',
@@ -658,9 +655,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Travail en parallèle',
         'Isolez les tâches ou partagez un arbre de travail pour la revue',
       ],
-      roles: ['Appelez un relecteur', 'Avec @reviewer, appliquez les critères de l’équipe'],
-      github: ['Vérifications GitHub', 'Demandez à l’agent de corriger les échecs de CI'],
-      inbox: ['Inbox', 'Retrouvez les tâches en cours et les demandes à approuver'],
+      roles: [
+        'Mentionnez un agent personnalisé',
+        'Demandez à @reviewer de vérifier le code selon les règles de l’équipe',
+      ],
+      checks: ['Vérifications Git', 'Confiez à un agent la correction des erreurs de CI'],
       genui: [
         'GenUI',
         'Réglez la fréquence des sauvegardes avec un curseur créé par l’agent dans le chat',
@@ -673,7 +672,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       schedule: ['Revues planifiées', 'Faites relire les commits chaque matin'],
       today: ['Des notes aux tâches', 'Confiez une tâche de Today à un agent'],
       mcp: ['Connectez vos outils', 'Reliez Linear et Sentry via MCP'],
-      repositories: ['Plusieurs dépôts', 'Modifiez le frontend et l’API dans une session'],
+      repositories: ['GitHub et GitLab', 'Modifiez plusieurs dépôts dans une même session'],
       switching: ['Essayez un autre agent', 'Changez d’agent ou repartez d’un échange précédent'],
       usage: ['Consommation de l’équipe', 'Comparez les tokens par membre et par modèle'],
     },
@@ -697,8 +696,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['Все агенты для кода', 'в одном пространстве'],
     lead: 'Используйте свою подписку на Codex, Claude\u00a0Code или Antigravity. Работайте на разных устройствах и делитесь активными сеансами с командой.',
     acp: 'агенты ACP',
-    workspace:
-      'В Lody агент добавил автосохранение и проверил восстановление черновика. Коллега предлагает показывать статус сохранения.',
+    workspace: 'Настройка скорости волн и лучей света на главной странице в чате Lody.',
     agents: 'Используйте свою подписку или API-ключ',
     billing: 'Lody не делает наценку на токены',
     devices: {
@@ -725,8 +723,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     },
     team: {
       link: 'Как передать сеанс коллеге',
-      title: 'Поделитесь разговором с агентом',
-      body: 'Нужен взгляд со стороны? Отправьте коллеге ссылку только для чтения, чтобы показать, как вы с агентом нашли ошибку',
+      title: 'Совместная работа',
+      body: 'Отправьте ссылку для чтения или пригласите коллегу продолжить работу в том же сеансе',
       session: 'Продолжайте в том же сеансе',
       diff: 'С правами на редактирование коллега может проверить изменения на телефоне и попросить агента внести правки',
       preview: {
@@ -742,7 +740,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Инструменты для повседневной разработки',
+      title: 'Другие возможности',
       previous: 'Предыдущие функции',
       next: 'Следующие функции',
       inspect: 'Увеличить снимок',
@@ -751,9 +749,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Параллельная работа',
         'У каждой задачи своё дерево, для ревью можно взять общее',
       ],
-      roles: ['Вызов ревьюера', 'Упомяните @reviewer для проверки по правилам команды'],
-      github: ['Проверки GitHub', 'Поручите агенту исправить ошибки CI в PR'],
-      inbox: ['Inbox', 'Следите за активными задачами и запросами на одобрение'],
+      roles: ['Упомяните своего агента', 'Попросите @reviewer проверить код по правилам команды'],
+      checks: ['Проверки Git', 'Поручите агенту исправить ошибки CI'],
       genui: [
         'GenUI',
         'Настройте интервал автосохранения с помощью ползунка, который агент создаст в чате',
@@ -766,7 +763,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       schedule: ['Ревью по расписанию', 'Поручите агенту проверять коммиты каждое утро'],
       today: ['От заметок к задачам', 'Передайте агенту задачу из Today'],
       mcp: ['Подключение сервисов', 'Подключите Linear и Sentry через MCP'],
-      repositories: ['Несколько репозиториев', 'Меняйте интерфейс и API в одном сеансе'],
+      repositories: ['GitHub и GitLab', 'Меняйте несколько репозиториев в одном сеансе'],
       switching: ['Другой агент', 'Смените агента или создайте ветку с прошлого хода'],
       usage: ['Расход токенов', 'Сравните расход по участникам и моделям'],
     },

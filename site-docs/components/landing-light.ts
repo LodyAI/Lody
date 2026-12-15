@@ -13,81 +13,113 @@ const fragment = `#version 300 es
 precision highp float;
 in vec2 uv;
 uniform float time;
+uniform vec2 pixelSize;
 out vec4 color;
-// Refract a narrow band of skylight into a fan of soft shafts. Samples along
-// the same ray meet the same point on the surface, even as the waves move.
-float shafts(float x, float t) {
-  float wave = x + .045*sin(7.*x + t) + .012*sin(19.*x - t);
-  float a = sin(29.*wave + .7*t) + .55*sin(52.*wave - .8*t);
-  float b = sin(81.*wave - .4*t + .4*sin(165.*x + t));
-  return .55 + .2*a + .13*b;
-}
+uniform sampler2D ripples;
+uniform float rays;
+uniform float focus;
 
-// Foreshorten the distant water, then bend the surface at successively
-// smaller scales. Each pair of waves travels in different directions.
-vec2 surface(vec2 pos, float t) {
-  vec2 p = vec2((pos.x - .38)*9.9, pos.y*21.5) / (1. + 1.64*pos.y);
-  p += .165*sin(mat2(3.87, 1.63, -2.1, 4.65)*p + vec2(.73, -.91)*t);
-  p += .075*sin(mat2(5.71, 8.21, 6.54, -4.52)*p + vec2(-.7, 1.)*t);
-  p += .022*cos(mat2(14.3, -11.6, 9.32, 18.32)*p + vec2(1.7, .68)*t);
-  p += .011*sin(mat2(28., 18., -21., 37.)*p + vec2(.95, -1.5)*t);
-  return p + vec2(1.1, 1.18);
-}
-
-float caustics(vec2 p, float t) {
-  vec3 phase = vec3(dot(p, vec2(4.6, 1.7)), dot(p, vec2(-1.5, 4.6)), dot(p, vec2(3.19, -3.5)));
-  vec3 swell = sin(phase + vec3(.88*t + 2., -.74*t, .9*t));
-  vec3 waves = swell + .27*cos(phase.yzx*1.83 - vec3(.66, .97, -1.)*t);
-
-  // The gap between the two highest waves vanishes along branching folds.
-  // Give each fold a narrow core and a softer halo that fades in the troughs.
-  float high = max(waves.x, max(waves.y, waves.z));
-  float low = min(waves.x, min(waves.y, waves.z));
-  float gap = max(0., 2.*high + low - (waves.x + waves.y + waves.z));
-  float energy = .18 + .82*smoothstep(-.32, .66, dot(swell, vec3(.44, .29, .31)));
-  return energy * (.60*exp2(-gap/.085) + .31*exp2(-2.6*gap));
+// Sample a continuous slope field. Reuse it at different scales and speeds
+// so the fine ripples can move independently of the underlying swell.
+vec2 slopes(vec2 p, float lod) {
+  return textureLod(ripples, p / 128., lod).rg - .5;
 }
 
 void main() {
-  float depth = uv.y;
-  float t = time * .13;
-  float ray = (uv.x + .36*depth) / (1. + .40*depth);
-  float sun = exp2(-32.*(ray-.16)*(ray-.16));
-  float blue = exp2(-21.*(ray-.91)*(ray-.91));
-  float beam = shafts(ray, t);
-  float falloff = exp2(-2.9*depth);
-  vec3 c = vec3(.018,.090,.15) * falloff;
-  c += vec3(.035,.36,.41) * sun * (.24 + beam) * falloff;
-  c += vec3(.03,.17,.34) * blue * (.48 + .62*beam) * falloff;
-  // Below the surface only the soft shafts remain.
-  if (depth < .39) {
-    vec2 p = surface(uv, t);
-    float scatter = .72 + .22*cos(5.4*p.x + 1.7*p.y + t) + .16*sin(8.2*p.y - 3.4*p.x - .52*t);
-    float light = (sun + .55*blue) * (.50 + .62*beam) * scatter;
-    float fade = exp2(-7.6*depth) * (1. - smoothstep(.18, .39, depth));
-    c += vec3(.38,.72,.76) * caustics(p, t) * light * fade;
-  }
-  color = vec4(c,1.);
-}
-`;
+  float y = uv.y;
+  float t = time * .44;
+  float ray = (uv.x - focus + .15*y) / (1. + 1.2*y);
+  float sun = exp2(-48.*ray*ray);
+  float blue = exp2(-23.*(uv.x-.87)*(uv.x-.87));
 
-// A single full-screen triangle. No mesh, textures, or per-frame allocation.
-export function mountLight(host: HTMLElement) {
-  const canvas = document.createElement('canvas');
-  const gl = canvas.getContext('webgl2', {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    stencil: false,
-    powerPreference: 'low-power',
-    failIfMajorPerformanceCaveat: true,
-  });
-  if (!gl) return;
+  // Project two scales of occlusion away from the light source.
+  vec2 broad = slopes(vec2(62.*ray, 22.) + vec2(t*.98, t*.51), 0.);
+  vec2 narrow = slopes(vec2(290.*ray, 38.) - vec2(t*1.6, t*.67), 0.);
+  float beam = smoothstep(-.24, .3, broad.x + .59*narrow.x + .22*narrow.y);
+  vec3 c = vec3(.008, .048, .105)*exp2(-2.6*y);
+  c += (vec3(.020, .13, .256) + vec3(.029, .109, .223)*blue)*exp2(-5.*y);
+  c += vec3(.046, .168, .31)*sun*exp2(-4.*y);
+  c += vec3(.31, .518, .665)*rays*sun*(.21+.44*beam)*exp2(-3.8*y);
+  c += vec3(.12, .20, .29)*rays*blue*(.32+.43*beam)*exp2(-5.*y);
+
+  // Let the reflection break up at the edges of the light, leaving
+  // open space over the title instead of a continuous waterline.
+  float reach = .18 + .15*sun + .14*blue;
+  if (y < reach) {
+    float scale = 1. / (1. + 1.65*y);
+    vec2 p = vec2((uv.x-.41)*72., y*148.)*scale + vec2(10., 39.);
+    vec2 drift = vec2(t, .48*t);
+    vec2 low = slopes(p*.54 + drift*.42, 0.);
+    vec2 small = p;
+    p.y += 2.2*low.x + 1.55*sin(p.x*.72 + .16*p.y + .43*t)
+                     + .87*sin(.39*p.x - .52*p.y - .36*t);
+    small.y += .58*(p.y-small.y);
+    vec2 swell = slopes(p + drift, 0.);
+    vec2 chop = slopes(mat2(1.8, 1.1, -1.2, 1.9)*p - drift*.87, 0.);
+
+    // Filter the small ripples by their projected footprint before lighting.
+    float lod = max(0., log2(10.*max(72.*pixelSize.x*scale, 148.*pixelSize.y*scale*scale)));
+    vec2 crest = slopes(small*4.6 + drift*1.7, max(0., lod-1.3));
+    vec2 capillary = slopes(small*10. - drift*1.1, lod);
+    vec2 n = swell + .56*chop + .40*crest + .32*capillary;
+
+    // Only a fraction of the tilted facets catch direct sunlight.
+    float tilt = n.y + .45*n.x - y*.34;
+    float sky = smoothstep(.01, .28, tilt);
+    vec2 offset = n - vec2(-ray*1.13, .26);
+    float flash = exp2(-130.*dot(offset, offset));
+    float rim = exp2(-570.*(tilt-.17)*(tilt-.17));
+    float veil = (1.-smoothstep(.045, reach, y))*exp2(-2.7*y);
+    c *= 1. + .54*n.y*veil;
+    c += vec3(.037, .122, .216)*sky*veil;
+    c += vec3(.74, .93, 1.)*(.21+sun*.78+blue*.29)*(flash*.56+rim*.28)*(.95+crest.x)*veil;
+    float glitter = smoothstep(.13, .40, crest.x+.83*capillary.x)*smoothstep(.06, .26, tilt);
+    c += vec3(.79, .89, .94)*(.15+.91*sun+.29*blue)*glitter*veil;
+    c += vec3(.47, .55, .61)*exp2(-175.*ray*ray)*exp2(-9.*y)*(.26+.39*sky)*veil;
+  }
+  color = vec4(c, 1.);
+}`;
+
+// Build a small seamless slope field once. Filtering its mip levels keeps
+// subpixel ripples from flickering as they recede into the distance.
+function createRipples(gl: WebGL2RenderingContext) {
+  const texture = gl.createTexture();
+  if (!texture) return;
+  const size = 128;
+  let seed = 17;
+  let values = new Float32Array(size * size * 2);
+  let filtered = new Float32Array(values.length);
+  for (let i = 0; i < values.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    values[i] = seed / 4294967296 - 0.5;
+  }
+  // Two separable smoothing passes. Each texel holds two components,
+  // so wrap horizontally within one row and vertically across the tile.
+  const row = 2 * size;
+  for (const step of [2, row, 2, row]) {
+    const mask = (step === 2 ? row : values.length) - 1;
+    for (let i = 0; i < values.length; i++) {
+      const a = (i & ~mask) | ((i - step) & mask);
+      const b = (i & ~mask) | ((i + step) & mask);
+      filtered[i] = (values[a] + 2 * values[i] + values[b]) * 0.25;
+    }
+    [values, filtered] = [filtered, values];
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  const data = new Uint8Array(values.length);
+  for (let i = 0; i < data.length; i++) data[i] = Math.min(255, Math.max(0, 128 + values[i] * 430));
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  return texture;
+}
+
+function link(gl: WebGL2RenderingContext, vert: string, frag: string) {
   const program = gl.createProgram();
   if (!program) return;
   for (const [type, source] of [
-    [gl.VERTEX_SHADER, vertex],
-    [gl.FRAGMENT_SHADER, fragment],
+    [gl.VERTEX_SHADER, vert],
+    [gl.FRAGMENT_SHADER, frag],
   ] as const) {
     const shader = gl.createShader(type);
     if (!shader) {
@@ -100,67 +132,126 @@ export function mountLight(host: HTMLElement) {
     gl.deleteShader(shader);
   }
   gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+  if (gl.getProgramParameter(program, gl.LINK_STATUS)) return program;
+  gl.deleteProgram(program);
+}
+
+// Keep the poster in place until the first frame is ready.
+export function mountLight(host: HTMLElement) {
+  const hero = host.closest<HTMLElement>('.landing-hero');
+  const slider = hero?.querySelector<HTMLInputElement>('#water-speed');
+  const toggle = hero?.querySelector<HTMLInputElement>('#water-rays');
+  const scene = hero?.querySelector<HTMLCanvasElement>('.landing-water__scene canvas');
+  if (!hero || !slider || !toggle || !scene) return;
+  const mini = scene.getContext('2d');
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'low-power',
+    failIfMajorPerformanceCaveat: true,
+  });
+  if (!gl) return;
+  const program = link(gl, vertex, fragment);
+  if (!program) return;
+  const texture = createRipples(gl);
+  if (!texture) {
     gl.deleteProgram(program);
     return;
   }
   gl.useProgram(program);
   const time = gl.getUniformLocation(program, 'time');
+  const pixelSize = gl.getUniformLocation(program, 'pixelSize');
+  const focusUniform = gl.getUniformLocation(program, 'focus');
+  const raysUniform = gl.getUniformLocation(program, 'rays');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  const visible = new Set<Element>();
+  let speed = slider.valueAsNumber;
+  let focus = Number(slider.dataset.focus);
   let frame = 0;
   let previous = 0;
   let seconds = 0;
-  let visible = false;
   let resize = true;
 
   const render = (now: number) => {
-    frame = requestAnimationFrame(render);
-    // A slow drift needs at most 30 updates per second. Pause the clock offscreen.
-    if (!resize && now - previous < 1000 / 30 - 1) return;
+    frame = speed > 0 ? requestAnimationFrame(render) : 0;
+    if (previous && !resize && now - previous < 1000 / 30 - 1) return;
     if (resize) {
       const { clientWidth: w, clientHeight: h } = host;
-      const ratio = Math.min(window.devicePixelRatio, 1.5, Math.sqrt(1_200_000 / (w * h)));
+      const ratio = Math.min(window.devicePixelRatio, 1.5, Math.sqrt(850_000 / (w * h)));
       canvas.width = Math.max(1, Math.round(w * ratio));
       canvas.height = Math.max(1, Math.round(h * ratio));
       gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform2f(pixelSize, 1 / canvas.width, 1 / canvas.height);
       resize = false;
     }
-    if (previous) seconds += Math.min(100, now - previous) / 1000;
+    if (previous) seconds += (speed * Math.min(50, now - previous)) / 1000;
     previous = now;
     gl.uniform1f(time, seconds);
+    gl.uniform1f(focusUniform, focus);
+    gl.uniform1f(raysUniform, Number(toggle.checked));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (!canvas.isConnected) {
+    if (visible.has(scene))
+      mini?.drawImage(
+        canvas,
+        0,
+        0,
+        canvas.width,
+        canvas.height * 0.75,
+        0,
+        0,
+        scene.width,
+        scene.height
+      );
+    if (!canvas.parentElement) {
       host.append(canvas);
       canvas.dataset.ready = '';
     }
   };
-
   const sync = () => {
     cancelAnimationFrame(frame);
     previous = 0;
-    if (visible && !document.hidden && !motion.matches) frame = requestAnimationFrame(render);
+    if (document.hidden || motion.matches) return;
+    if (!visible.has(host) && !visible.has(scene)) return;
+    frame = requestAnimationFrame(render);
   };
-  const view = new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
+  const onInput = () => {
+    speed = slider.valueAsNumber;
+    focus = Number(slider.dataset.focus);
+    sync();
+  };
+  const view = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) visible.add(entry.target);
+      else visible.delete(entry.target);
+    }
     sync();
   });
   const size = new ResizeObserver(() => {
     resize = true;
+    sync();
   });
+  view.observe(scene);
   view.observe(host);
   size.observe(host);
+  hero.addEventListener('waterchange', onInput);
   document.addEventListener('visibilitychange', sync);
   motion.addEventListener('change', sync);
   canvas.addEventListener('webglcontextlost', dispose);
   function dispose() {
     cancelAnimationFrame(frame);
+    hero?.removeEventListener('waterchange', onInput);
+    mini?.clearRect(0, 0, scene!.width, scene!.height);
     view.disconnect();
     size.disconnect();
     document.removeEventListener('visibilitychange', sync);
     motion.removeEventListener('change', sync);
     canvas.removeEventListener('webglcontextlost', dispose);
     canvas.remove();
-    gl?.deleteProgram(program);
+    gl?.deleteTexture(texture ?? null);
+    gl?.deleteProgram(program ?? null);
   }
   return dispose;
 }

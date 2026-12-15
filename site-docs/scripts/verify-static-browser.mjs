@@ -660,12 +660,12 @@ async function navigation() {
           await context.addInitScript(() => localStorage.setItem('theme', 'light'));
           const page = await context.newPage();
           const captures = new Set();
-          const inbox = new Set();
+          const gallery = new Set();
           page.on('request', (request) => {
             const { pathname } = new URL(request.url());
             if (/^\/landing\/(?:workspace|phone|handset|workflow\/machines)-/u.test(pathname))
               captures.add(pathname);
-            if (pathname.startsWith('/landing/workflow/inbox-')) inbox.add(pathname);
+            if (pathname.startsWith('/landing/')) gallery.add(pathname);
           });
           await page.goto(origin);
           await settled(page);
@@ -687,12 +687,12 @@ async function navigation() {
           const enlarged = page.getByRole('dialog').getByRole('img');
           await enlarged.evaluate((image) => image.decode());
           const href = await card.getAttribute('href');
-          assert.deepEqual(
-            [...inbox],
-            [href],
+          assert.match(href, /-light\.webp$/u);
+          assert.ok(gallery.has(href));
+          assert.ok(
+            !gallery.has(href.replace(/-light\.webp$/u, '.webp')),
             'Avoid fetching the opposite theme before hydration'
           );
-          assert.match(href, /-light\.webp$/u);
           assert.equal(await enlarged.getAttribute('src'), href);
           await page.keyboard.press('Escape');
           await page.getByRole('button', { name: 'Toggle color theme' }).click();

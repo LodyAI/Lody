@@ -6,7 +6,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - `app/` is CSS-only. Do not add route logic here; framework boundary files live under
   `src/` (see [`../src/AGENTS.md`](../src/AGENTS.md)).
 - The site-frame class supplies the homepage palette and typography. Subpages
-  use marketing-shell.css for their static water header, surfaces and reading
+  use marketing-shell.css for their water header, surfaces and reading
   widths. Avoid backdrop filters on large panels or touch devices.
 - reading-theme.css maps the shared palette onto Fumadocs. Keep the desktop
   sidebar and table of contents below the site navigation. On mobile, search,

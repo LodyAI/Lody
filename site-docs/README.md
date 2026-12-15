@@ -50,8 +50,8 @@ builds to `site-docs/out/client`. Binding rules live in
   goals, quota, usage, and notification chrome. They use pure `@lody/views`
   in `SiteViewsPreviewScope` alongside the remaining site-owned primitives.
   They accept synthetic data and a locale and never import the app runtime.
-- components/site-page.tsx shares the homepage navigation, footer and static
-  waterline across the site. app/marketing-shell.css styles shared surfaces
+- components/site-page.tsx shares navigation and the footer across the site.
+  Docs and Blog skip the water header. app/marketing-shell.css styles shared surfaces
   and typography. app/reading-theme.css adapts the Docs layout.
 - components/changelog.tsx renders six recent summaries and a monthly archive
   of direct links. Release details and posts use the same reading width.
