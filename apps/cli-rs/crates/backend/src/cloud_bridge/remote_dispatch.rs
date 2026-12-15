@@ -109,8 +109,8 @@ impl CloudCoordinator {
             let active_link = self
                 .workspace_link_for(workspace_id)
                 .is_some_and(|link| !link.cancel.is_cancelled() && !link.auth.is_revoked());
-            let registered = self.registration.is_workspace_registered(workspace_id);
-            return if active_link && registered {
+            let online = self.registration.is_workspace_online(workspace_id);
+            return if active_link && online {
                 RemoteMachinePresence::Online
             } else {
                 RemoteMachinePresence::Offline

@@ -9,6 +9,7 @@ use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::ConvexAsyncClient;
 use crate::loro_streams::StreamsHttpClient;
 use crate::roost_transport::RoostTransportCoordinator;
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -94,6 +95,14 @@ impl DataPlaneSyncPort for TrackingSyncPort {
     ) -> PortResult<Option<String>> {
         Ok(Some("cHJlc2VuY2U=".to_string()))
     }
+
+    fn control_machine_agents(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _operation: Value,
+    ) -> PortResult<Value> {
+        Ok(json!({ "ok": true, "agents": [] }))
+    }
 }
 
 struct NoopPushSink;
@@ -118,11 +127,20 @@ struct FakeCloudState {
     upsert_server_error_workspaces: Mutex<BTreeSet<String>>,
     /// Workspaces whose `upsertMachineRegistrationFromCliToken` currently returns HTTP 403 `Forbidden`.
     upsert_forbidden_workspaces: Mutex<BTreeSet<String>>,
+    /// Workspaces whose `/api/loro-streams/token` returns HTTP 500 `Server Error`.
+    streams_token_error_workspaces: Mutex<BTreeSet<String>>,
+    /// Override `expiresInSecs` for `/api/loro-streams/token` when set.
+    streams_token_expires_in_secs: Mutex<Option<u64>>,
+    /// Workspaces whose `?ephemeral=presence` POST returns HTTP 500 `Server Error`.
+    presence_error_workspaces: Mutex<BTreeSet<String>>,
     /// Registered `(workspace_id, machine_id)` pairs stored in the fake backend.
     registered: Mutex<BTreeSet<(String, String)>>,
+    presence_attempts: Mutex<Vec<String>>,
     presence_posts: Mutex<Vec<String>>,
     ds_gets: Mutex<Vec<String>>,
     ds_posts: Mutex<Vec<String>>,
+    pending_rpc_requests: Mutex<BTreeMap<String, Vec<u8>>>,
+    rpc_responses: Mutex<Vec<Value>>,
     today_payloads: Mutex<BTreeMap<String, Vec<u8>>>,
     validate_unavailable: AtomicBool,
     exchange_requests: Mutex<Vec<Value>>,
@@ -308,10 +326,18 @@ async fn fake_streams_token(
         .get("workspaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if st.streams_token_error_workspaces.lock().contains(ws) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "streams token error" })),
+        )
+            .into_response();
+    }
+    let expires_in = st.streams_token_expires_in_secs.lock().unwrap_or(300);
     Json(json!({
         "token": format!("streams_tok_{ws}"),
         "gatewayBaseUrl": format!("http://{host}"),
-        "expiresInSecs": 300
+        "expiresIn": expires_in
     }))
     .into_response()
 }
@@ -319,8 +345,39 @@ async fn fake_streams_token(
 async fn fake_ds_get(
     State(st): State<Arc<FakeCloudState>>,
     AxumPath(tail): AxumPath<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     st.ds_gets.lock().push(tail.clone());
+    if tail.contains("rpc:req") {
+        let matched_key = st
+            .pending_rpc_requests
+            .lock()
+            .keys()
+            .find(|k| tail.contains(k.as_str()))
+            .cloned();
+        if let Some(key) = matched_key
+            && let Some(rpc_bytes) = st.pending_rpc_requests.lock().remove(&key)
+        {
+            return (
+                StatusCode::OK,
+                [("stream-next-offset", "1"), ("stream-up-to-date", "true")],
+                rpc_bytes,
+            )
+                .into_response();
+        }
+        if query
+            .as_deref()
+            .is_some_and(|q| q.contains("live=long-poll"))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            return (
+                StatusCode::NO_CONTENT,
+                [("stream-next-offset", "1")],
+                Vec::<u8>::new(),
+            )
+                .into_response();
+        }
+    }
     let body = st
         .today_payloads
         .lock()
@@ -336,17 +393,40 @@ async fn fake_ds_get(
         .into_response()
 }
 
+async fn fake_ds_put() -> Response {
+    (StatusCode::CREATED, Vec::<u8>::new()).into_response()
+}
+
 async fn fake_ds_post(
     State(st): State<Arc<FakeCloudState>>,
     AxumPath(tail): AxumPath<String>,
     RawQuery(query): RawQuery,
+    body: Bytes,
 ) -> Response {
     if query
         .as_deref()
         .is_some_and(|q| q.contains("ephemeral=presence"))
     {
+        st.presence_attempts.lock().push(tail.clone());
+        if st
+            .presence_error_workspaces
+            .lock()
+            .iter()
+            .any(|ws| tail.contains(ws.as_str()))
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                b"presence Server Error".to_vec(),
+            )
+                .into_response();
+        }
         st.presence_posts.lock().push(tail);
     } else {
+        if tail.contains("rpc:res")
+            && let Ok(val) = serde_json::from_slice::<Value>(&body)
+        {
+            st.rpc_responses.lock().push(val);
+        }
         st.ds_posts.lock().push(tail);
     }
     (StatusCode::NO_CONTENT, Vec::<u8>::new()).into_response()
@@ -361,7 +441,10 @@ async fn spawn_fake_cloud(state: Arc<FakeCloudState>) -> String {
             post(fake_pairing_exchange),
         )
         .route("/api/loro-streams/token", post(fake_streams_token))
-        .route("/ds/{*tail}", get(fake_ds_get).post(fake_ds_post))
+        .route(
+            "/ds/{*tail}",
+            get(fake_ds_get).put(fake_ds_put).post(fake_ds_post),
+        )
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -377,6 +460,18 @@ fn make_coordinator(
     token: &str,
     workspaces: &[&str],
     sync_port: Arc<TrackingSyncPort>,
+) -> (Arc<CloudCoordinator>, Arc<CloudSyncHandle>) {
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    make_coordinator_with_clock(base_url, data_dir, token, workspaces, sync_port, clock)
+}
+
+fn make_coordinator_with_clock(
+    base_url: &str,
+    data_dir: &Path,
+    token: &str,
+    workspaces: &[&str],
+    sync_port: Arc<TrackingSyncPort>,
+    clock: Arc<VirtualClock>,
 ) -> (Arc<CloudCoordinator>, Arc<CloudSyncHandle>) {
     let env = CloudEnvConfig {
         is_cloud_platform: true,
@@ -402,7 +497,7 @@ fn make_coordinator(
     };
     let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
     let streams = StreamsHttpClient::new(&cfg.network).unwrap();
-    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let clock: Arc<dyn ClockPort> = clock;
     let root_cancel = CancellationToken::new();
     let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
     let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
@@ -1087,4 +1182,261 @@ async fn standalone_pairing_exchange_and_preflight_preserve_machine_id_and_secre
         "error message leaked pairing secret: {}",
         err.message
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presence_initial_failure_degraded_retry_recovery_and_sustained_failure_preserve_link_rpc_and_today()
+ {
+    let st = Arc::new(FakeCloudState::default());
+    *st.user_id.lock() = "u_reg".to_string();
+    st.valid_tokens.lock().insert("tok_pres".to_string());
+    *st.workspaces.lock() = vec!["ws_pres".to_string()];
+    st.presence_error_workspaces
+        .lock()
+        .insert("ws_pres".to_string());
+    st.today_payloads
+        .lock()
+        .insert("ws_pres:td:u_reg:2026-12-16".to_string(), vec![1_u8, 2, 3]);
+    let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let (coord, handle) = make_coordinator(
+        &base_url,
+        tmp.path(),
+        "tok_pres",
+        &["ws_pres"],
+        Arc::clone(&sync_port),
+    );
+
+    // 1. Registration succeeds, while initial presence POST returns 500 -> must NOT report online!
+    assert!(coord.try_bootstrap_workspace_once("ws_pres").await.unwrap());
+    let diag_initial = handle.cloud_diagnostics().unwrap();
+    assert!(diag_initial.backend_reachable);
+    assert_eq!(diag_initial.connection_state, "degraded");
+    let ws_initial = &diag_initial.workspaces[0];
+    assert_eq!(ws_initial.state, RemoteRegistrationState::Registered);
+    assert!(
+        !ws_initial.online,
+        "initial presence POST failure must never report online"
+    );
+    assert!(ws_initial.recoverable);
+    assert!(ws_initial.attempt >= 1);
+    assert_eq!(
+        ws_initial.error_code.as_deref(),
+        Some("presence_publish_failed")
+    );
+    assert_eq!(
+        handle.machine_presence("ws_pres", "m_reg"),
+        RemoteMachinePresence::Offline
+    );
+    assert!(
+        coord.workspace_link_for("ws_pres").is_some(),
+        "transient presence POST failure must preserve active workspace link"
+    );
+    assert!(
+        sync_port
+            .registered_machines
+            .lock()
+            .iter()
+            .any(|(ws, mid)| ws == "ws_pres" && mid == "m_reg"),
+        "Meta local machine registration must still succeed"
+    );
+
+    // 2. Sustained failure: wait for automatic background heartbeat retry >= 2 failures while
+    //    Today sync and authorized inbound machine RPC remain operational.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.connection_state == "degraded"
+                && d.workspaces[0].attempt >= 2
+                && !d.workspaces[0].online
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("expected sustained heartbeat retry attempts while degraded");
+
+    let today_handle = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        today_handle.authorize_today_write("ws_pres").unwrap();
+        today_handle
+            .refresh_today_doc("ws_pres", "today-u_reg-2026-12-16")
+            .unwrap();
+        today_handle
+            .flush_today_doc("ws_pres", "today-u_reg-2026-12-16")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(
+        st.ds_gets
+            .lock()
+            .iter()
+            .any(|p| p.contains("ws_pres:td:u_reg:2026-12-16"))
+    );
+    assert!(
+        st.ds_posts
+            .lock()
+            .iter()
+            .any(|p| p.contains("ws_pres:td:u_reg:2026-12-16"))
+    );
+
+    let rpc_req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "rpcVersion": "1",
+        "id": "rpc-pres-1",
+        "method": "machine/status",
+        "workspaceId": "ws_pres",
+        "machineId": "m_reg",
+        "expiresAt": 1_760_000_060_000_u64,
+        "replyTo": "ws_pres:rpc:res"
+    }))
+    .unwrap();
+    st.pending_rpc_requests
+        .lock()
+        .insert("ws_pres:rpc:req:m_reg".to_string(), rpc_req);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if st
+                .rpc_responses
+                .lock()
+                .iter()
+                .any(|v| v["id"] == "rpc-pres-1" && v.get("result").is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("authorized inbound RPC must still execute while presence heartbeat is degraded");
+
+    // 3. Clear presence error without manual re-login -> automatic heartbeat recovery turns online.
+    st.presence_error_workspaces.lock().remove("ws_pres");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.connection_state == "connected"
+                && d.workspaces[0].state == RemoteRegistrationState::Registered
+                && d.workspaces[0].online
+                && d.workspaces[0].attempt == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("subsequent heartbeat recovery should transition workspace online");
+
+    assert_eq!(
+        handle.machine_presence("ws_pres", "m_reg"),
+        RemoteMachinePresence::Online
+    );
+    assert!(
+        st.presence_posts
+            .lock()
+            .iter()
+            .any(|p| p.contains("ws_pres"))
+    );
+
+    // 4. Subsequent sustained heartbeat failures after already online -> transition back to degraded
+    //    without tearing down the link, then recover cleanly again.
+    st.presence_error_workspaces
+        .lock()
+        .insert("ws_pres".to_string());
+    assert!(handle.trigger_cloud_recheck());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.connection_state == "degraded"
+                && !d.workspaces[0].online
+                && d.workspaces[0].attempt >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("continuous heartbeat failures after being online must mark degraded");
+    assert!(coord.workspace_link_for("ws_pres").is_some());
+
+    st.presence_error_workspaces.lock().remove("ws_pres");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.connection_state == "connected" && d.workspaces[0].online {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("heartbeat recovery after degraded outage should return to connected");
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presence_token_refresh_failure_marks_degraded_without_closing_link() {
+    let st = Arc::new(FakeCloudState::default());
+    *st.user_id.lock() = "u_reg".to_string();
+    st.valid_tokens.lock().insert("tok_pres_ref".to_string());
+    *st.workspaces.lock() = vec!["ws_ref".to_string()];
+    // Token expires in 30s (within the 60s proactive refresh window), so presence publish refreshes.
+    *st.streams_token_expires_in_secs.lock() = Some(30);
+    let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (coord, handle) = make_coordinator_with_clock(
+        &base_url,
+        tmp.path(),
+        "tok_pres_ref",
+        &["ws_ref"],
+        Arc::clone(&sync_port),
+        Arc::clone(&clock),
+    );
+
+    // Initial bootstrap succeeds, then token expires and refresh fails before presence publish.
+    assert!(coord.try_bootstrap_workspace_once("ws_ref").await.unwrap());
+    st.streams_token_error_workspaces
+        .lock()
+        .insert("ws_ref".to_string());
+    clock.advance_ms(35_000);
+    let link = coord.workspace_link_for("ws_ref").unwrap();
+    coord.publish_machine_presence_once(&link).await;
+
+    let diag = handle.cloud_diagnostics().unwrap();
+    assert_eq!(
+        diag.connection_state,
+        "degraded",
+        "expected degraded diag after refresh failure; snap={:?}, now={}, diag={diag:?}",
+        link.auth.current(),
+        clock.now_epoch_ms().as_u64()
+    );
+    assert_eq!(
+        diag.workspaces[0].state,
+        RemoteRegistrationState::Registered
+    );
+    assert!(!diag.workspaces[0].online);
+    assert_eq!(
+        diag.workspaces[0].error_code.as_deref(),
+        Some("presence_publish_failed")
+    );
+    assert!(coord.workspace_link_for("ws_ref").is_some());
+
+    // Once streams token refresh recovers and cooldown elapses, heartbeat publish promotes back to Online.
+    st.streams_token_error_workspaces.lock().remove("ws_ref");
+    clock.advance_ms(6_000);
+    coord.publish_machine_presence_once(&link).await;
+    let diag_ok = handle.cloud_diagnostics().unwrap();
+    assert_eq!(diag_ok.connection_state, "connected");
+    assert!(diag_ok.workspaces[0].online);
+    handle.shutdown();
 }

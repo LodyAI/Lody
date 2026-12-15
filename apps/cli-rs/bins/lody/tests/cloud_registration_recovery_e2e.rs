@@ -57,6 +57,7 @@ struct E2eFakeCloud {
     pairing_tokens: parking_lot::Mutex<BTreeMap<String, String>>,
     workspaces: parking_lot::Mutex<Vec<String>>,
     upsert_error_workspaces: parking_lot::Mutex<BTreeSet<String>>,
+    presence_error_workspaces: parking_lot::Mutex<BTreeSet<String>>,
     registered: parking_lot::Mutex<BTreeSet<(String, String)>>,
     presence_posts: parking_lot::Mutex<Vec<String>>,
     ds_gets: parking_lot::Mutex<Vec<String>>,
@@ -263,6 +264,18 @@ async fn e2e_ds_post(
         .as_deref()
         .is_some_and(|q| q.contains("ephemeral=presence"))
     {
+        if st
+            .presence_error_workspaces
+            .lock()
+            .iter()
+            .any(|ws| tail.contains(ws.as_str()))
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                b"presence Server Error".to_vec(),
+            )
+                .into_response();
+        }
         st.presence_posts.lock().push(tail);
     }
     (StatusCode::NO_CONTENT, Vec::<u8>::new()).into_response()
@@ -785,5 +798,186 @@ async fn daemon_start_preflight_allows_unreachable_or_slow_timeout_cold_start_an
         &data_dir.path,
         &[&stderr_offline, &stderr_timeout, &stderr_rej],
         &["lody_api_pre_1"],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_never_reports_online_on_initial_presence_failure_marks_sustained_degraded_and_recovers()
+ {
+    let st = Arc::new(E2eFakeCloud::default());
+    *st.user_id.lock() = "u_pres_e2e".to_string();
+    st.valid_tokens
+        .lock()
+        .insert("lody_api_key_pres_e2e".to_string());
+    *st.workspaces.lock() = vec!["ws_pres_e2e".to_string()];
+    st.presence_error_workspaces
+        .lock()
+        .insert("ws_pres_e2e".to_string());
+
+    let app = Router::new()
+        .route("/api/query", post(e2e_query))
+        .route("/api/mutation", post(e2e_mutation))
+        .route("/api/loro-streams/token", post(e2e_streams_token))
+        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
+        .with_state(Arc::clone(&st));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    let base_url = format!("http://{addr}");
+
+    let home = TempDirGuard::new("home");
+    let data_dir = TempDirGuard::new("data");
+    let locks_dir = TempDirGuard::new("locks");
+
+    let login_out = lody_cmd_with_stdin(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["login", "--auth-stdin", "--json"],
+        Some("lody_api_key_pres_e2e\n"),
+    );
+    assert!(login_out.status.success());
+
+    let mut daemon_cmd = Command::new(env!("CARGO_BIN_EXE_lody"));
+    daemon_cmd
+        .env_clear()
+        .env("HOME", &home.path)
+        .env("USERPROFILE", &home.path)
+        .env("USER", "lody-e2e")
+        .env("PATH", "/usr/bin:/bin")
+        .env("LODY_PLATFORM", "cloud")
+        .env("LODY_DATA_DIR", &data_dir.path)
+        .env("LODY_LOCKS_DIR", &locks_dir.path)
+        .env("LODY_AUTH_URL", &base_url)
+        .env("LODY_AUTH_SITE_URL", &base_url)
+        .env("LODY_SERVER_URL", &base_url)
+        .env("LODY_MCP_HTTP_DISABLED", "1")
+        .env("LODY_LOG_LEVEL", "debug")
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _daemon = ChildGuard {
+        child: daemon_cmd.spawn().expect("spawn isolated daemon"),
+    };
+
+    // Wait for registration to succeed while continuous presence POST failures stay >= 2 attempts.
+    let doc_degraded: Value = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let out = lody_cmd(
+                &home.path,
+                &data_dir.path,
+                &locks_dir.path,
+                &base_url,
+                &["doctor", "--daemon", "--json"],
+            );
+            if out.status.success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+                && let Some(ws) = val
+                    .pointer("/cloud/workspaces")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find(|w| w["workspaceId"] == "ws_pres_e2e"))
+                && ws["state"] == "registered"
+                && ws["attempt"].as_u64().unwrap_or(0) >= 2
+            {
+                break val;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for degraded presence doctor report");
+
+    assert_eq!(doc_degraded["cloud"]["backendReachable"], true);
+    assert_eq!(doc_degraded["cloud"]["connectionState"], "degraded");
+    let ws_diag = &doc_degraded["cloud"]["workspaces"][0];
+    assert_eq!(ws_diag["state"], "registered");
+    assert_eq!(ws_diag["online"], false);
+    assert_eq!(ws_diag["errorCode"], "presence_publish_failed");
+    assert!(
+        doc_degraded["workspaces"]["warnings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|w| {
+                w["code"] == "presence_publish_failed" && w["workspaceId"] == "ws_pres_e2e"
+            })),
+        "doctor warnings missing presence_publish_failed: {}",
+        doc_degraded["workspaces"]
+    );
+
+    let doc_human = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["doctor", "--daemon"],
+    );
+    assert!(doc_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&doc_human.stdout);
+    assert!(
+        human_stdout.contains("Cloud: state=degraded")
+            && human_stdout.contains("ws_pres_e2e: state=registered online=false"),
+        "doctor text output must not show online while presence fails: {human_stdout}"
+    );
+    assert!(
+        st.presence_posts.lock().is_empty(),
+        "failed presence endpoint must not have succeeded yet"
+    );
+
+    // Clear presence error and let background heartbeat retry recover automatically.
+    st.presence_error_workspaces.lock().remove("ws_pres_e2e");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let out = lody_cmd(
+                &home.path,
+                &data_dir.path,
+                &locks_dir.path,
+                &base_url,
+                &["doctor", "--daemon", "--json"],
+            );
+            if out.status.success()
+                && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+                && val
+                    .pointer("/cloud/connectionState")
+                    .and_then(Value::as_str)
+                    == Some("connected")
+                && let Some(ws) = val
+                    .pointer("/cloud/workspaces")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find(|w| w["workspaceId"] == "ws_pres_e2e"))
+                && ws["state"] == "registered"
+                && ws["online"] == true
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for automatic heartbeat recovery in doctor");
+
+    assert!(
+        st.presence_posts
+            .lock()
+            .iter()
+            .any(|p| p.contains("ws_pres_e2e"))
+    );
+    assert!(
+        lody_cmd(
+            &home.path,
+            &data_dir.path,
+            &locks_dir.path,
+            &base_url,
+            &["daemon", "stop"],
+        )
+        .status
+        .success()
+    );
+    assert_secrets_absent_in_logs_and_text(
+        &data_dir.path,
+        &[&human_stdout],
+        &["lody_api_key_pres_e2e"],
     );
 }

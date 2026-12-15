@@ -368,6 +368,22 @@ fn summarize_workspaces(
                             "message": format!("Workspace {ws_id}: authorization rejected or forbidden: {detail}"),
                         }));
                     }
+                    Some("registered") => {
+                        let ws_online = ws.get("online").and_then(Value::as_bool).unwrap_or(false);
+                        if !ws_online {
+                            let code = ws
+                                .get("errorCode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("presence_publish_pending");
+                            let detail =
+                                ws.get("lastError").and_then(Value::as_str).unwrap_or(code);
+                            warnings.push(json!({
+                                "code": code,
+                                "workspaceId": ws_id,
+                                "message": format!("Workspace {ws_id}: machine is registered, but cloud presence is NOT online: {detail}"),
+                            }));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1225,7 +1241,7 @@ fn print_human_report(report: &Value) {
                     let ws_id = ws.get("workspaceId").and_then(Value::as_str).unwrap_or("-");
                     let ws_state = ws.get("state").and_then(Value::as_str).unwrap_or("-");
                     let ws_online = ws.get("online").and_then(Value::as_bool).unwrap_or(false);
-                    if ws_state != "registered" {
+                    if ws_state != "registered" || !ws_online {
                         let code = ws.get("errorCode").and_then(Value::as_str).unwrap_or("-");
                         println!("  - {ws_id}: state={ws_state} online={ws_online} code={code}");
                     }

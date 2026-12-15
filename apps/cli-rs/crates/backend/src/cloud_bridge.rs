@@ -2111,29 +2111,56 @@ impl CloudCoordinator {
         {
             return;
         }
-        self.post_machine_presence_internal(link).await;
+        self.publish_machine_presence_once(link).await;
     }
 
-    pub(super) async fn post_machine_presence_internal(&self, link: &WorkspaceCloudLink) {
-        let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
-            return;
-        };
+    pub(super) async fn publish_machine_presence_once(&self, link: &WorkspaceCloudLink) {
+        match self.post_machine_presence_internal(link).await {
+            Ok(()) => {
+                if !link.cancel.is_cancelled() && !link.auth.is_revoked() {
+                    self.record_presence_publish_success(&link.workspace_id);
+                }
+            }
+            Err(err) => {
+                if !link.cancel.is_cancelled() {
+                    self.record_presence_publish_failure(&link.workspace_id, &err);
+                }
+            }
+        }
+    }
+
+    pub(super) async fn post_machine_presence_internal(
+        &self,
+        link: &WorkspaceCloudLink,
+    ) -> PortResult<()> {
+        let snap = link.auth.current_or_proactive_refresh(self).await?;
         let workspace_id = link.workspace_id.as_str();
         let presence_url = presence_stream_url(&snap.gateway_base_url, workspace_id);
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
         let resources = self.machine_resources().await;
-        if let Ok(Some(b64)) = self.ctx.sync_port.encode_cloud_machine_presence(
+        if let Some(b64) = self.ctx.sync_port.encode_cloud_machine_presence(
             &self.ctx.machine_id,
             &self.presence_instance_id,
             now_ms,
             resources.as_ref().and_then(|v| v.get("r")),
-        ) && let Ok(raw) = STANDARD.decode(&b64)
-            && self
-                .post_with_auth_retry(link, &presence_url, raw)
-                .await
-                .warn_on_err("cloud_bridge.post_machine_presence")
-                .is_some()
-        {
+        )? {
+            let raw = STANDARD.decode(&b64).map_err(|err| {
+                PortError::from_source(
+                    PortErrorKind::Internal,
+                    format!("decode cloud machine presence: {err}"),
+                    err,
+                )
+            })?;
+            if let Err(err) = self.post_with_auth_retry(link, &presence_url, raw).await {
+                lody_telemetry::tracing::warn!(
+                    op = "cloud_bridge.post_machine_presence",
+                    workspace_id = workspace_id,
+                    error_code = err.code.as_str(),
+                    error = %err,
+                    "failed to publish machine presence heartbeat"
+                );
+                return Err(err);
+            }
             emit_parity_event(&ParityTraceEvent::PresencePublished {
                 workspace_id: workspace_id.to_string(),
                 machine_id: self.ctx.machine_id.clone(),
@@ -2161,6 +2188,7 @@ impl CloudCoordinator {
                     .log_warn_if_err("cloud_bridge.post_session_presence");
             }
         }
+        Ok(())
     }
 
     fn spawn_presence_tasks(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
@@ -2301,18 +2329,43 @@ impl CloudCoordinator {
         let hb_coord = Arc::clone(self);
         let hb_link = Arc::clone(&link);
         link.spawn(async move {
-            let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
-            ticker.tick().await;
+            let seed = StreamBackoff::seed_for(
+                0x5052_4553_4842_5431,
+                &[&hb_coord.ctx.machine_id, &hb_link.workspace_id],
+            );
+            let max_backoff_ms = u64::try_from(PRESENCE_HEARTBEAT_INTERVAL.as_millis())
+                .unwrap_or(15_000)
+                .max(300);
+            let mut backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
+            let mut reg_rx = hb_coord.registration_wakeup_tx.subscribe();
             loop {
+                let delay = if !hb_coord
+                    .registration
+                    .is_workspace_registered(&hb_link.workspace_id)
+                    || hb_coord
+                        .registration
+                        .is_workspace_online(&hb_link.workspace_id)
+                {
+                    backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
+                    PRESENCE_HEARTBEAT_INTERVAL
+                } else {
+                    let now_mono = hb_coord.ctx.clock.now_monotonic_ms().as_u64();
+                    backoff.on_connection_closed(None, now_mono, None)
+                };
                 tokio::select! {
                     _ = hb_link.cancel.cancelled() => return,
-                    _ = ticker.tick() => {
-                        if hb_link.auth.is_revoked() {
+                    _ = tokio::time::sleep(delay) => {}
+                    changed = reg_rx.changed() => {
+                        if changed.is_err() {
                             return;
                         }
-                        hb_coord.post_machine_presence(&hb_link).await;
+                        backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
                     }
                 }
+                if hb_link.cancel.is_cancelled() || hb_link.auth.is_revoked() {
+                    return;
+                }
+                hb_coord.post_machine_presence(&hb_link).await;
             }
         });
     }

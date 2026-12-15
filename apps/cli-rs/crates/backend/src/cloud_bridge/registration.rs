@@ -28,10 +28,20 @@ pub(super) struct CatalogFailureRecord {
     pub(super) message: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct WorkspacePresenceState {
+    pub(super) published: bool,
+    pub(super) consecutive_failures: u32,
+    pub(super) error_code: Option<String>,
+    pub(super) last_error: Option<String>,
+    pub(super) updated_at_ms: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct CloudRegistrationTracker {
     catalog_failure: Mutex<Option<CatalogFailureRecord>>,
     workspaces: Mutex<BTreeMap<String, WorkspaceRegistrationRecord>>,
+    presence: Mutex<BTreeMap<String, WorkspacePresenceState>>,
     activated_links: Mutex<BTreeMap<String, u64>>,
     spawned_links: Mutex<BTreeSet<u64>>,
     deferred_remote_names: Mutex<BTreeMap<String, Option<String>>>,
@@ -188,6 +198,51 @@ impl CloudRegistrationTracker {
         );
     }
 
+    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) {
+        self.presence.lock().insert(
+            workspace_id.to_string(),
+            WorkspacePresenceState {
+                published: true,
+                consecutive_failures: 0,
+                error_code: None,
+                last_error: None,
+                updated_at_ms: Some(now_ms),
+            },
+        );
+    }
+
+    pub(super) fn record_presence_failure(
+        &self,
+        workspace_id: &str,
+        err: &PortError,
+        now_ms: u64,
+        token: &str,
+    ) {
+        let code = if err.kind == PortErrorKind::Unauthorized
+            || err.kind == PortErrorKind::Forbidden
+            || err.disposition.is_auth_revoked()
+        {
+            "cloud_auth_rejected"
+        } else {
+            "presence_publish_failed"
+        };
+        let sanitized = sanitize_error_text(&err.message, token);
+        let mut guard = self.presence.lock();
+        let next_failures = guard
+            .get(workspace_id)
+            .map_or(1, |prev| prev.consecutive_failures.saturating_add(1));
+        guard.insert(
+            workspace_id.to_string(),
+            WorkspacePresenceState {
+                published: false,
+                consecutive_failures: next_failures,
+                error_code: Some(code.to_string()),
+                last_error: Some(sanitized),
+                updated_at_ms: Some(now_ms),
+            },
+        );
+    }
+
     pub(super) fn remove_workspace(&self, workspace_id: &str) {
         self.workspaces.lock().remove(workspace_id);
         self.on_workspace_removed(workspace_id);
@@ -197,6 +252,7 @@ impl CloudRegistrationTracker {
         if let Some(link_id) = self.activated_links.lock().remove(workspace_id) {
             self.spawned_links.lock().remove(&link_id);
         }
+        self.presence.lock().remove(workspace_id);
         self.deferred_remote_names.lock().remove(workspace_id);
         self.retry_inflight
             .lock()
@@ -212,6 +268,15 @@ impl CloudRegistrationTracker {
             .lock()
             .get(workspace_id)
             .is_some_and(|r| r.state == RemoteRegistrationState::Registered)
+    }
+
+    pub(super) fn is_workspace_online(&self, workspace_id: &str) -> bool {
+        self.is_workspace_registered(workspace_id)
+            && self
+                .presence
+                .lock()
+                .get(workspace_id)
+                .is_some_and(|p| p.published)
     }
 
     pub(super) fn set_deferred_remote_name(&self, workspace_id: &str, name: Option<String>) {
@@ -258,6 +323,7 @@ impl CloudRegistrationTracker {
             .collect();
         let mut all_ws: BTreeSet<String> = known.into_iter().collect();
         let records = self.workspaces.lock().clone();
+        let presence_records = self.presence.lock().clone();
         all_ws.extend(records.keys().cloned());
         let catalog_failure = self.catalog_failure.lock().clone();
         let auth_revoked = coord.auth_revoked.load(Ordering::SeqCst);
@@ -268,6 +334,7 @@ impl CloudRegistrationTracker {
         let mut any_network_unreachable = false;
         let mut any_auth_rejected = false;
         let mut any_pending = false;
+        let mut any_presence_degraded = false;
 
         for ws_id in all_ws {
             let live_link = coord
@@ -278,18 +345,53 @@ impl CloudRegistrationTracker {
                 .is_some_and(|r| r.state == RemoteRegistrationState::Registered);
             if live_link && record_registered {
                 any_registered = true;
-                let updated_at_ms = records.get(&ws_id).and_then(|r| r.updated_at_ms);
-                workspaces.push(RemoteWorkspaceDiagnostic {
-                    workspace_id: ws_id,
-                    state: RemoteRegistrationState::Registered,
-                    online: true,
-                    recoverable: false,
-                    attempt: 0,
-                    error_code: None,
-                    last_error: None,
-                    hint: None,
-                    updated_at_ms,
-                });
+                let reg_updated_at_ms = records.get(&ws_id).and_then(|r| r.updated_at_ms);
+                let pres = presence_records.get(&ws_id);
+                if pres.is_some_and(|p| p.published) {
+                    workspaces.push(RemoteWorkspaceDiagnostic {
+                        workspace_id: ws_id,
+                        state: RemoteRegistrationState::Registered,
+                        online: true,
+                        recoverable: false,
+                        attempt: 0,
+                        error_code: None,
+                        last_error: None,
+                        hint: None,
+                        updated_at_ms: pres.and_then(|p| p.updated_at_ms).or(reg_updated_at_ms),
+                    });
+                } else if let Some(p) = pres.filter(|p| p.consecutive_failures > 0) {
+                    any_presence_degraded = true;
+                    workspaces.push(RemoteWorkspaceDiagnostic {
+                        workspace_id: ws_id,
+                        state: RemoteRegistrationState::Registered,
+                        online: false,
+                        recoverable: true,
+                        attempt: p.consecutive_failures,
+                        error_code: p
+                            .error_code
+                            .clone()
+                            .or_else(|| Some("presence_publish_failed".to_string())),
+                        last_error: p.last_error.clone(),
+                        hint: Some(
+                            "Machine is registered, but cloud presence heartbeat publish failed; retrying in background while local sync and authorized RPCs remain active."
+                                .to_string(),
+                        ),
+                        updated_at_ms: p.updated_at_ms.or(reg_updated_at_ms),
+                    });
+                } else {
+                    any_pending = true;
+                    workspaces.push(RemoteWorkspaceDiagnostic {
+                        workspace_id: ws_id,
+                        state: RemoteRegistrationState::Registered,
+                        online: false,
+                        recoverable: true,
+                        attempt: 0,
+                        error_code: None,
+                        last_error: None,
+                        hint: None,
+                        updated_at_ms: reg_updated_at_ms,
+                    });
+                }
                 continue;
             }
             if let Some(rec) = records.get(&ws_id) {
@@ -357,7 +459,7 @@ impl CloudRegistrationTracker {
             } else {
                 "machine_not_registered"
             }
-        } else if any_auth_rejected {
+        } else if any_presence_degraded || any_auth_rejected {
             "degraded"
         } else if any_pending {
             "connecting"
@@ -452,6 +554,13 @@ impl CloudCoordinator {
             .mark_link_activated(workspace_id, link.link_id)
         {
             self.record_registration_success(workspace_id);
+            if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
+                if !self.registration.is_workspace_online(workspace_id) {
+                    self.publish_machine_presence_once(link).await;
+                }
+            } else {
+                self.record_presence_publish_success(workspace_id);
+            }
             return;
         }
 
@@ -521,15 +630,18 @@ impl CloudCoordinator {
             self.monitor
                 .spawn_workspace_sse(Arc::clone(link), refresher);
         }
+        // Record backend registration success separately from presence heartbeat publication so
+        // an initial heartbeat failure leaves the link, Today sync, and authorized RPCs intact
+        // without falsely reporting online to `doctor`.
+        self.record_registration_success(workspace_id);
         if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
-            self.post_machine_presence_internal(link).await;
-            self.record_registration_success(workspace_id);
+            self.publish_machine_presence_once(link).await;
             if should_spawn {
                 self.spawn_presence_tasks(Arc::clone(link));
                 self.spawn_agent_rpc(Arc::clone(link));
             }
         } else {
-            self.record_registration_success(workspace_id);
+            self.record_presence_publish_success(workspace_id);
         }
     }
 
@@ -598,6 +710,12 @@ impl CloudCoordinator {
                                 .await;
                         } else {
                             coord.record_registration_success(&ws_owned);
+                            if coord.workspace_stream_mode(&ws_owned)
+                                == WorkspaceStreamMode::Plaintext
+                                && !coord.registration.is_workspace_online(&ws_owned)
+                            {
+                                coord.publish_machine_presence_once(&link_task).await;
+                            }
                         }
                         return;
                     }
@@ -614,6 +732,12 @@ impl CloudCoordinator {
                                         .await;
                                 } else {
                                     coord.record_registration_success(&ws_owned);
+                                    if coord.workspace_stream_mode(&ws_owned)
+                                        == WorkspaceStreamMode::Plaintext
+                                        && !coord.registration.is_workspace_online(&ws_owned)
+                                    {
+                                        coord.publish_machine_presence_once(&link_task).await;
+                                    }
                                 }
                             }
                             Err(probe_err) if is_auth_error(&probe_err) => {
@@ -708,6 +832,19 @@ impl CloudCoordinator {
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
         self.registration
             .record_workspace_registered(workspace_id, now_ms);
+    }
+
+    pub(super) fn record_presence_publish_success(&self, workspace_id: &str) {
+        let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
+        self.registration
+            .record_presence_success(workspace_id, now_ms);
+    }
+
+    pub(super) fn record_presence_publish_failure(&self, workspace_id: &str, err: &PortError) {
+        let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
+        let token = self.session.current_config().credentials.token;
+        self.registration
+            .record_presence_failure(workspace_id, err, now_ms, &token);
     }
 
     pub(super) fn record_catalog_refresh_ok(&self) {

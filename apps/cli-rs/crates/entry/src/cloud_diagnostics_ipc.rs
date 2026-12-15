@@ -138,7 +138,22 @@ pub(crate) fn append_cloud_state_diagnostics(
                     ws.workspace_id
                 ),
             ),
-            RemoteRegistrationState::Pending | RemoteRegistrationState::Registered => continue,
+            RemoteRegistrationState::Registered => {
+                if ws.online || (ws.attempt == 0 && ws.error_code.is_none()) {
+                    continue;
+                }
+                (
+                    ws.error_code
+                        .as_deref()
+                        .unwrap_or("presence_publish_failed"),
+                    "warning",
+                    format!(
+                        "Machine is registered for workspace '{}', but cloud presence heartbeat failed (not online).",
+                        ws.workspace_id
+                    ),
+                )
+            }
+            RemoteRegistrationState::Pending => continue,
         };
         let msg = match (&ws.last_error, &ws.hint) {
             (Some(err), Some(hint)) => format!("{default_msg} ({err}) {hint}"),
