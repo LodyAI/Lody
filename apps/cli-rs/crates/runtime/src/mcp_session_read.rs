@@ -522,7 +522,42 @@ impl DaemonRuntime {
         .await
         .unwrap_or(0);
 
-        let mut queued_turn_count = doc_queued.max(live.queued_inputs).max(pending_inbox_count);
+        let pending_history_count = entries
+            .iter()
+            .filter(|e| {
+                if e.get("role").and_then(Value::as_str) != Some("user") {
+                    return false;
+                }
+                let status = e.get("status").and_then(Value::as_str).unwrap_or("");
+                if !matches!(status, "pending" | "pending_apply" | "seen") {
+                    return false;
+                }
+                if e.pointer("/inputConfig/_lodyDeliveryKind")
+                    .and_then(Value::as_str)
+                    == Some("steer")
+                {
+                    return false;
+                }
+                let Some(tid) = e
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                !(meta.processing_user_msg_id.as_deref() == Some(tid)
+                    || active_turn_id.as_deref() == Some(tid)
+                    || active_turn_id
+                        .as_deref()
+                        .and_then(|aid| aid.strip_prefix("assistant-"))
+                        == Some(tid))
+            })
+            .count();
+
+        let mut queued_turn_count = (doc_queued + pending_history_count)
+            .max(live.queued_inputs)
+            .max(pending_inbox_count);
         if queued_turn_count == 0
             && has_pending_user_turn_activation(meta)
             && active_turn_id.is_none()
@@ -1579,20 +1614,30 @@ impl DaemonRuntime {
         }
 
         let all = self.load_workspace_session_metas(&workspace_id).await?;
-        let delegated_ops = if !caller_sid.0.is_empty() {
+        let (unread_items, delegated_ops) = if !caller_sid.0.is_empty() {
             let deps_d = Arc::clone(&self.deps);
             let ws_d = workspace_id.clone();
             let caller_sid_d = caller_sid.clone();
+            let req_uid_d = requester_user_id.clone();
             tokio::task::spawn_blocking(move || {
-                deps_d
+                let unread = deps_d
                     .inbox
-                    .list_delegated_results(&ws_d, Some(&caller_sid_d), 200)
-                    .unwrap_or_default()
+                    .list_unread_completed_items(&ws_d, &caller_sid_d, &req_uid_d, 50)
+                    .unwrap_or_default();
+                let delegated = if unread.is_empty() {
+                    deps_d
+                        .inbox
+                        .list_delegated_results(&ws_d, Some(&caller_sid_d), 200)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (unread, delegated)
             })
             .await
             .unwrap_or_default()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let remote_sync = self.remote_sync_handle_cloned();
@@ -1734,22 +1779,41 @@ impl DaemonRuntime {
                 json!({ "chat": "allowed" })
             };
 
-            let unread_ops: Vec<Value> = delegated_ops
-                .iter()
-                .filter(|op| op.child_session_id.0 == resolved_sid)
-                .map(|op| {
-                    let mut op_obj = serde_json::Map::new();
-                    op_obj.insert("operationId".to_string(), json!(op.operation_id));
-                    op_obj.insert(
-                        "status".to_string(),
-                        json!(if op.succeeded { "succeeded" } else { "failed" }),
-                    );
-                    if let Some(st) = &op.source_turn_id {
-                        op_obj.insert("sourceTurnId".to_string(), json!(st.0));
-                    }
-                    Value::Object(op_obj)
-                })
-                .collect();
+            let unread_ops: Vec<Value> = if !unread_items.is_empty() {
+                unread_items
+                    .iter()
+                    .filter(|op| op.target_session_id == resolved_sid)
+                    .map(|op| {
+                        let mut op_obj = serde_json::Map::new();
+                        op_obj.insert("operationId".to_string(), json!(op.operation_id));
+                        if let Some(at) = &op.completed_at {
+                            op_obj.insert("completedAt".to_string(), json!(at));
+                        }
+                        op_obj.insert("status".to_string(), json!(op.status.as_wire_str()));
+                        if let Some(aid) = &op.assistant_turn_id {
+                            op_obj.insert("assistantTurnId".to_string(), json!(aid));
+                        }
+                        Value::Object(op_obj)
+                    })
+                    .collect()
+            } else {
+                delegated_ops
+                    .iter()
+                    .filter(|op| op.child_session_id.0 == resolved_sid)
+                    .map(|op| {
+                        let mut op_obj = serde_json::Map::new();
+                        op_obj.insert("operationId".to_string(), json!(op.operation_id));
+                        op_obj.insert(
+                            "status".to_string(),
+                            json!(if op.succeeded { "succeeded" } else { "failed" }),
+                        );
+                        if let Some(st) = &op.source_turn_id {
+                            op_obj.insert("sourceTurnId".to_string(), json!(st.0));
+                        }
+                        Value::Object(op_obj)
+                    })
+                    .collect()
+            };
 
             let mut val_obj = serde_json::Map::new();
             val_obj.insert("summary".to_string(), summary);
@@ -2335,10 +2399,292 @@ impl DaemonRuntime {
             make_page(&rows, trimmed)
         };
 
+        if !caller_sid.0.is_empty() {
+            let ack_turn_ids = extract_completely_read_assistant_turn_ids(&payload);
+            if !ack_turn_ids.is_empty() {
+                let deps_ack = Arc::clone(&self.deps);
+                let ws_ack = workspace_id.clone();
+                let caller_ack = caller_sid.clone();
+                let uid_ack = requester_user_id.clone();
+                let target_ack = target_sid.clone();
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                match tokio::task::spawn_blocking(move || {
+                    deps_ack.inbox.acknowledge_read_assistant_turns(
+                        &ws_ack,
+                        &caller_ack,
+                        &uid_ack,
+                        &target_ack,
+                        &ack_turn_ids,
+                        now_ms,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %workspace_id.0,
+                            target_session_id = %target_sid,
+                            error = %err,
+                            "failed to acknowledge read assistant turns"
+                        );
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %workspace_id.0,
+                            target_session_id = %target_sid,
+                            error = %err,
+                            "read acknowledgement task panicked or cancelled"
+                        );
+                    }
+                }
+            }
+        }
+
         if format_mode == "compact" {
             Ok(ok_text(format_session_history_compact(&payload)))
         } else {
             Ok(ok_json(payload))
         }
     }
+
+    pub(crate) async fn mcp_list_session_queue(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        invoking_session_id: SessionId,
+        session_selector: String,
+    ) -> PortResult<AppResponse> {
+        const MAX_QUEUE_LIST_ITEMS: usize = 50;
+        const QUEUE_PREVIEW_CHARS: usize = 100;
+
+        let (requester_user_id, auth_caller_sid) =
+            self.authorize_mcp_caller(caller, &workspace_id).await?;
+        let caller_sid = if invoking_session_id.0.trim().is_empty() {
+            auth_caller_sid
+        } else {
+            invoking_session_id
+        };
+        let all = self.load_workspace_session_metas(&workspace_id).await?;
+        let target_sid = match self.resolve_session_selector(
+            Some(session_selector.trim()),
+            &workspace_id,
+            &caller_sid,
+            &requester_user_id,
+            &all,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                return Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Error {
+                    error: err,
+                }));
+            }
+        };
+        let Some(target_meta) = all.get(&target_sid) else {
+            return Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Error {
+                error: self.build_session_not_found_error(
+                    &session_selector,
+                    &caller_sid,
+                    &requester_user_id,
+                    &all,
+                ),
+            }));
+        };
+        if let Err(err) = self.authorize_session_history_read(
+            &workspace_id,
+            &requester_user_id,
+            target_meta,
+            &all,
+        ) {
+            return Ok(AppResponse::McpSessionRead(McpSessionReadOutcome::Error {
+                error: err,
+            }));
+        }
+
+        self.sync_remote_session_for_read(
+            &workspace_id,
+            &target_sid,
+            Some(target_meta.machine_id.as_str()),
+            target_meta.history_backend.as_deref(),
+        )
+        .await;
+
+        let (raw_entries, _) = self
+            .read_session_raw_history_entries(
+                &workspace_id,
+                &target_sid,
+                target_meta.history_backend.as_deref(),
+            )
+            .await?;
+        let mq_entries = match &self.data_plane {
+            Some(dp) => {
+                let dp_c = Arc::clone(dp);
+                let ws_c = workspace_id.clone();
+                let sid_c = target_sid.clone();
+                tokio::task::spawn_blocking(move || {
+                    dp_c.read_loro_session_mq_entries(&ws_c, &sid_c)
+                })
+                .await
+                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
+                .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+
+        let mut items = Vec::new();
+        let mut seen_turn_ids = BTreeSet::new();
+        let caller_sid_str = caller_sid.0.as_str();
+
+        for entry in &raw_entries {
+            if items.len() >= MAX_QUEUE_LIST_ITEMS {
+                break;
+            }
+            if entry.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "pending" | "pending_apply" | "seen") {
+                continue;
+            }
+            if entry
+                .pointer("/inputConfig/_lodyDeliveryKind")
+                .and_then(Value::as_str)
+                == Some("steer")
+            {
+                continue;
+            }
+            let Some(tid) = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen_turn_ids.insert(tid.to_string()) {
+                continue;
+            }
+            let (sender, own) = format_queued_sender(entry.get("author"), caller_sid_str);
+            let raw_text = entry
+                .pointer("/inputConfig/prompt")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| extract_transcript_text(entry, false))
+                .unwrap_or_default();
+            let preview: String = raw_text.chars().take(QUEUE_PREVIEW_CHARS).collect();
+            let queued_at = entry
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format_iso_millis(target_meta.created_at_ms));
+            items.push(json!({
+                "userTurnId": tid,
+                "status": status,
+                "queuedAt": queued_at,
+                "sender": sender,
+                "own": own,
+                "preview": preview,
+            }));
+        }
+
+        for mq in &mq_entries {
+            if items.len() >= MAX_QUEUE_LIST_ITEMS {
+                break;
+            }
+            if mq.get("paused").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let tid = mq
+                .get("userTurnId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| mq.get("_queueCid").and_then(Value::as_str).unwrap_or(""));
+            if tid.is_empty() || !seen_turn_ids.insert(tid.to_string()) {
+                continue;
+            }
+            let (sender, own) = format_queued_sender(mq.get("author"), caller_sid_str);
+            let raw_text = mq
+                .get("task")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    mq.pointer("/acpSessionConfig/prompt")
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            let preview: String = raw_text.chars().take(QUEUE_PREVIEW_CHARS).collect();
+            let queued_at = mq
+                .get("createdAt")
+                .and_then(Value::as_i64)
+                .map(format_iso_millis)
+                .unwrap_or_else(|| format_iso_millis(target_meta.created_at_ms));
+            items.push(json!({
+                "userTurnId": tid,
+                "status": "pending",
+                "queuedAt": queued_at,
+                "sender": sender,
+                "own": own,
+                "preview": preview,
+            }));
+        }
+
+        Ok(ok_json(json!({
+            "sessionId": target_sid,
+            "items": items,
+        })))
+    }
+}
+
+fn format_queued_sender(author: Option<&Value>, caller_sid: &str) -> (Value, bool) {
+    let kind = author
+        .and_then(|a| a.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if kind == "agent" {
+        let sender_sid = author
+            .and_then(|a| a.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let own = !caller_sid.is_empty() && sender_sid == caller_sid;
+        return (json!({ "kind": "agent", "sessionId": sender_sid }), own);
+    }
+    (json!({ "kind": kind }), false)
+}
+
+fn extract_completely_read_assistant_turn_ids(payload: &Value) -> Vec<String> {
+    if let Some(item) = payload.get("item").and_then(Value::as_object) {
+        if item.get("role").and_then(Value::as_str) == Some("assistant")
+            && item.get("nextOffset").is_none()
+            && let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return vec![id.to_string()];
+        }
+        return Vec::new();
+    }
+    let Some(items) = payload.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            if obj.get("role").and_then(Value::as_str) != Some("assistant") {
+                return None;
+            }
+            if obj.get("truncated").and_then(Value::as_bool) == Some(true)
+                || obj.get("omittedBytes").is_some()
+            {
+                return None;
+            }
+            obj.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .collect()
 }

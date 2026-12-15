@@ -217,6 +217,12 @@ export async function startFakeE2eeCloud(options: {
   const tokens = new Map<string, { device: string; expiresAt: number }>();
   const attachmentTokens = new Map<string, { device: string; expiresAt: number }>();
   const attachments = new Map<string, Buffer>();
+  const encryptedAttachmentStats = {
+    imagesUploaded: 0,
+    imagesDownloaded: 0,
+    filesUploaded: 0,
+    filesDownloaded: 0,
+  };
   const plaintextAttachmentHits: string[] = [];
   let githubRepositories = options.githubRepositories ? [...options.githubRepositories] : [];
   const groups = new Map<string, { group: StageEpochGroupRequest['group']; committed: boolean }>();
@@ -631,10 +637,19 @@ export async function startFakeE2eeCloud(options: {
         if (/\/session-encrypted-(files|images)\//.test(url.pathname)) {
           if (!authorizeToken(attachmentTokens, req.headers.authorization))
             return json(401, { error: 'unauthorized' });
+          const encKindMatch = url.pathname.match(
+            /^\/api\/workspaces\/([^/]+)\/session-encrypted-(files|images)\//
+          );
+          if (!encKindMatch || encKindMatch[1] !== workspaceId) {
+            return json(404, { error: 'not_found' });
+          }
+          const encKind = encKindMatch[2];
           if (url.pathname.endsWith('/upload') && req.method === 'POST') {
             if (body.length > 4 * 1024 * 1024 + 16) return json(413, { error: 'chunk_too_large' });
             const fileId = sha256(body);
             attachments.set(fileId, body);
+            if (encKind === 'images') encryptedAttachmentStats.imagesUploaded += 1;
+            else encryptedAttachmentStats.filesUploaded += 1;
             const file = {
               type: 'file',
               fileId,
@@ -650,6 +665,8 @@ export async function startFakeE2eeCloud(options: {
           }
           const file = attachments.get(url.pathname.split('/').at(-1)!);
           if (!file || req.method !== 'GET') return json(404, { error: 'not_found' });
+          if (encKind === 'images') encryptedAttachmentStats.imagesDownloaded += 1;
+          else encryptedAttachmentStats.filesDownloaded += 1;
           res
             .writeHead(200, {
               'content-type': 'application/octet-stream',
@@ -977,9 +994,14 @@ export async function startFakeE2eeCloud(options: {
     },
     clearTransientAudit: () => {
       plaintextAttachmentHits.length = 0;
+      encryptedAttachmentStats.imagesUploaded = 0;
+      encryptedAttachmentStats.imagesDownloaded = 0;
+      encryptedAttachmentStats.filesUploaded = 0;
+      encryptedAttachmentStats.filesDownloaded = 0;
     },
     listAttachments: () => [...attachments.keys()],
     getAttachmentBytes: (fileId: string) => attachments.get(fileId),
+    getEncryptedAttachmentStats: () => ({ ...encryptedAttachmentStats }),
     getPlaintextAttachmentHits: () => [...plaintextAttachmentHits],
     setGithubRepositories(
       repos: Array<{

@@ -70,6 +70,18 @@ pub struct DelegatedResultRecord {
     pub summary_preview: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadCompletedItemSummary {
+    pub operation_id: String,
+    pub target_session_id: String,
+    pub status: crate::operations::OperationItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionVerdict {
@@ -322,6 +334,26 @@ pub trait InboxStorePort: Send + Sync {
         _now_ms: i64,
     ) -> PortResult<()> {
         Ok(())
+    }
+    fn list_unread_completed_items(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _requester_session_id: &SessionId,
+        _user_id: &UserId,
+        _limit: usize,
+    ) -> PortResult<Vec<UnreadCompletedItemSummary>> {
+        Ok(Vec::new())
+    }
+    fn acknowledge_read_assistant_turns(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _requester_session_id: &SessionId,
+        _user_id: &UserId,
+        _target_session_id: &str,
+        _assistant_turn_ids: &[String],
+        _now_ms: i64,
+    ) -> PortResult<Vec<String>> {
+        Ok(Vec::new())
     }
     fn cancel_operation_for_requester(
         &self,
