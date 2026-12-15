@@ -283,6 +283,7 @@ export function createFeishuConnectorPlugin(options?: {
         sendMessage: async (msg) => await api.sendMessage(msg),
         replyMessage: async (msg) => await api.replyMessage(msg),
         getChatTitle: async (chatId) => await api.getChatName(chatId),
+        listChats: async () => await api.listChats(),
         getMessage: async (messageId) => await api.getMessage(messageId),
         addReaction: async (msg) => await api.addReaction(msg),
       };

@@ -182,11 +182,30 @@ export type ConnectorTriggerConfig = z.infer<typeof ConnectorTriggerConfigSchema
 export const BotTriggerPolicyModeSchema = z.enum(['summarize_and_notify', 'auto_delegate']);
 export type BotTriggerPolicyMode = z.infer<typeof BotTriggerPolicyModeSchema>;
 
+export const BotTriggerDeliveryTargetSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('connection_owner_dm'),
+      connectionId: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_chat'),
+      connectionId: z.string().trim().min(1).max(128),
+      chatId: z.string().trim().min(1).max(160),
+      label: z.string().trim().max(160).optional(),
+    })
+    .strict(),
+]);
+export type BotTriggerDeliveryTarget = z.infer<typeof BotTriggerDeliveryTargetSchema>;
+
 export const BotTriggerPolicySchema = z
   .object({
     mode: BotTriggerPolicyModeSchema.default('summarize_and_notify'),
     allowedRoleIds: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
     maxChildrenPerRun: z.number().int().min(1).max(10).default(2),
+    deliveryTargets: z.array(BotTriggerDeliveryTargetSchema).max(8).optional(),
   })
   .strict();
 export type BotTriggerPolicy = z.infer<typeof BotTriggerPolicySchema>;
@@ -203,6 +222,7 @@ export interface BotTriggerDoc {
   policyMode: BotTriggerPolicyMode;
   allowedRoleIds?: string[];
   maxChildrenPerRun?: number;
+  deliveryTargets?: BotTriggerDeliveryTarget[];
   lastCheckAt?: number;
   lastTriggeredAt?: number;
   lastError?: string;
@@ -280,6 +300,15 @@ export function normalizeBotTriggerDoc(
   const pluginParsed = ConnectorPluginIdSchema.safeParse(item.pluginId);
   if (!id || !pluginParsed.success) return undefined;
   const policyParsed = BotTriggerPolicyModeSchema.safeParse(item.policyMode);
+  const deliveryTargets: BotTriggerDeliveryTarget[] = [];
+  if (Array.isArray(item.deliveryTargets)) {
+    for (const candidate of item.deliveryTargets) {
+      const parsedTarget = BotTriggerDeliveryTargetSchema.safeParse(candidate);
+      if (parsedTarget.success) {
+        deliveryTargets.push(parsedTarget.data);
+      }
+    }
+  }
   return {
     id,
     pluginId: pluginParsed.data,
@@ -304,6 +333,7 @@ export function normalizeBotTriggerDoc(
     ...(typeof item.maxChildrenPerRun === 'number' && Number.isFinite(item.maxChildrenPerRun)
       ? { maxChildrenPerRun: item.maxChildrenPerRun }
       : {}),
+    ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
     ...(typeof item.lastCheckAt === 'number' && Number.isFinite(item.lastCheckAt)
       ? { lastCheckAt: item.lastCheckAt }
       : {}),

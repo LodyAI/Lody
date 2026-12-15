@@ -17,6 +17,7 @@ import {
   type BotConnectionRuntimeStatus,
   type BotId,
   type BotProactiveCardSpec,
+  type BotTriggerDeliveryTarget,
   type BotWorkItemDoc,
   type ConnectorPluginId,
   type ExternalConversationMessage,
@@ -69,6 +70,7 @@ type StoredIdentityRow = {
   plugin_id: string;
   lody_user_id: string;
   display_name: string | null;
+  dm_chat_id: string | null;
   bound_at: number;
 };
 
@@ -256,6 +258,7 @@ export class BotConnectionRuntime {
         plugin_id TEXT NOT NULL,
         lody_user_id TEXT NOT NULL,
         display_name TEXT,
+        dm_chat_id TEXT,
         bound_at INTEGER NOT NULL,
         PRIMARY KEY (connection_id, tenant_key, external_user_id)
       );
@@ -353,6 +356,14 @@ export class BotConnectionRuntime {
       .all() as Array<{ name: string }>;
     if (!columns.some((col) => col.name === 'thread_id')) {
       this.deps.connection.raw.exec(`ALTER TABLE bot_channel_contexts ADD COLUMN thread_id TEXT`);
+    }
+    const idColumns = this.deps.connection.raw
+      .prepare(`PRAGMA table_info(bot_connector_identities)`)
+      .all() as Array<{ name: string }>;
+    if (!idColumns.some((col) => col.name === 'dm_chat_id')) {
+      this.deps.connection.raw.exec(
+        `ALTER TABLE bot_connector_identities ADD COLUMN dm_chat_id TEXT`
+      );
     }
   }
 
@@ -1260,8 +1271,8 @@ export class BotConnectionRuntime {
       this.deps.connection.raw
         .prepare(
           `INSERT OR REPLACE INTO bot_connector_identities (
-            connection_id, tenant_key, external_user_id, plugin_id, lody_user_id, display_name, bound_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+            connection_id, tenant_key, external_user_id, plugin_id, lody_user_id, display_name, dm_chat_id, bound_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           connectionId,
@@ -1270,6 +1281,7 @@ export class BotConnectionRuntime {
           candidate.plugin_id,
           this.deps.userId,
           displayName?.trim() || null,
+          candidate.chat_id || null,
           now
         );
 
@@ -1545,6 +1557,18 @@ export class BotConnectionRuntime {
       .get(connectionId, ref.senderId, ref.tenantKey) as StoredIdentityRow | undefined;
 
     const now = this.deps.now();
+    // Keep bound identity's DM chat_id up to date so proactive trigger delivery can reach owner DM.
+    if (identity && ref.chatType === 'p2p' && ref.chatId && identity.dm_chat_id !== ref.chatId) {
+      this.deps.connection.withImmediate(() => {
+        this.deps.connection.raw
+          .prepare(
+            `UPDATE bot_connector_identities
+             SET dm_chat_id = ?
+             WHERE connection_id = ? AND tenant_key = ? AND external_user_id = ?`
+          )
+          .run(ref.chatId, identity.connection_id, identity.tenant_key, identity.external_user_id);
+      });
+    }
     // Always record any group chat where the bot is @mentioned so the owner can toggle
     // per-group member authorization directly from Lody's connector detail panel.
     let recordedGroupTitle: string | undefined;
@@ -2367,5 +2391,165 @@ export class BotConnectionRuntime {
     }
 
     return true;
+  }
+
+  /**
+   * Verifies that `connectionId` exists and belongs to the given Bot (or returns `false` if absent/other Bot).
+   */
+  connectionBelongsToBot(
+    connectionId: string,
+    botSessionId: SessionId,
+    botId: BotId | null
+  ): boolean {
+    const row = this.getRow(connectionId);
+    if (!row) return false;
+    return this.rowBelongsToBot(row, botSessionId, botId);
+  }
+
+  /**
+   * Best-effort discovery of joined group chats for all active connections on a Bot
+   * (e.g. Feishu `GET /open-apis/im/v1/chats`), merging them into `bot_connector_groups`.
+   */
+  async refreshDiscoveredGroups(botSessionId: SessionId, botId: BotId | null): Promise<void> {
+    if (this.disposed) return;
+    const rows = this.listRowsForBot(botSessionId, botId);
+    const now = this.deps.now();
+    for (const row of rows) {
+      if (!row.enabled) continue;
+      const listChats = this.activeHandles.get(row.id)?.messenger?.listChats;
+      if (!listChats) continue;
+      const chats = await listChats().catch(() => []);
+      if (chats.length === 0) continue;
+      this.deps.connection.withImmediate(() => {
+        const stmt = this.deps.connection.raw.prepare(
+          `INSERT INTO bot_connector_groups (connection_id, chat_id, tenant_key, title, last_seen_at)
+           VALUES (?, ?, '', ?, ?)
+           ON CONFLICT(connection_id, chat_id) DO UPDATE SET
+             title = COALESCE(excluded.title, bot_connector_groups.title),
+             last_seen_at = MAX(bot_connector_groups.last_seen_at, excluded.last_seen_at)`
+        );
+        for (const chat of chats) {
+          const cleanId = chat.chatId.trim();
+          if (!cleanId) continue;
+          stmt.run(row.id, cleanId, chat.title?.trim() || null, now);
+        }
+      });
+    }
+  }
+
+  /**
+   * Proactively pushes a formatted summary (e.g. from a GitHub/Schedule/Webhook Trigger)
+   * to a configured channel target belonging to the SAME Bot, with per-key idempotency.
+   */
+  async deliverProactiveMessage(args: {
+    botSessionId: SessionId;
+    botId: BotId | null;
+    target: BotTriggerDeliveryTarget;
+    text: string;
+    idempotencyKey: string;
+  }): Promise<{ ok: boolean; remoteMessageId?: string; error?: string }> {
+    if (this.disposed) return { ok: false, error: 'Connection runtime disposed' };
+    const cleanText = args.text.trim();
+    if (!cleanText) return { ok: false, error: 'Empty message text' };
+
+    const row = this.getRow(args.target.connectionId);
+    if (!row || !this.rowBelongsToBot(row, args.botSessionId, args.botId)) {
+      return { ok: false, error: 'Connection not found for this Bot' };
+    }
+    if (!row.enabled) {
+      return { ok: false, error: 'Connection is paused' };
+    }
+    const handle = this.activeHandles.get(row.id);
+    if (!handle?.messenger) {
+      return { ok: false, error: 'Connection messenger unavailable' };
+    }
+
+    let chatId: string | undefined;
+    if (args.target.kind === 'connection_chat') {
+      chatId = args.target.chatId.trim();
+    } else {
+      const ownerIdentity = this.deps.connection.raw
+        .prepare(
+          `SELECT * FROM bot_connector_identities
+           WHERE connection_id = ? AND lody_user_id = ?
+           ORDER BY bound_at DESC
+           LIMIT 1`
+        )
+        .get(row.id, row.owner_user_id || this.deps.userId) as StoredIdentityRow | undefined;
+      chatId = ownerIdentity?.dm_chat_id?.trim() || undefined;
+      if (!chatId && ownerIdentity) {
+        const ctxRow = this.deps.connection.raw
+          .prepare(
+            `SELECT chat_id FROM bot_channel_contexts
+             WHERE connection_id = ? AND chat_type = 'p2p' AND external_user_id = ?
+             ORDER BY last_used_at DESC
+             LIMIT 1`
+          )
+          .get(row.id, ownerIdentity.external_user_id) as { chat_id: string } | undefined;
+        chatId = ctxRow?.chat_id?.trim() || undefined;
+      }
+      if (!chatId) {
+        return { ok: false, error: 'Owner DM is not paired on this connection yet' };
+      }
+    }
+
+    const deliveryScope = `trigger-delivery:${row.id}`;
+    const now = this.deps.now();
+    const existingDelivery = this.deps.connection.raw
+      .prepare(
+        `SELECT status FROM bot_channel_deliveries
+         WHERE context_session_id = ? AND assistant_turn_id = ?`
+      )
+      .get(deliveryScope, args.idempotencyKey) as { status: string } | undefined;
+    if (existingDelivery?.status === 'sent') {
+      return { ok: true };
+    }
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `INSERT INTO bot_channel_deliveries (
+            context_session_id, assistant_turn_id, connection_id, chat_id, status, created_at
+          ) VALUES (?, ?, ?, ?, 'pending', ?)
+          ON CONFLICT(context_session_id, assistant_turn_id) DO UPDATE SET
+            chat_id = excluded.chat_id,
+            status = 'pending',
+            error = NULL`
+        )
+        .run(deliveryScope, args.idempotencyKey, row.id, chatId, now);
+    });
+
+    try {
+      const sent = await handle.messenger.sendMessage({
+        chatId,
+        text: cleanText,
+        idempotencyKey: args.idempotencyKey,
+      });
+      this.deps.connection.withImmediate(() => {
+        this.deps.connection.raw
+          .prepare(
+            `UPDATE bot_channel_deliveries
+             SET remote_message_id = ?, status = 'sent', error = NULL
+             WHERE context_session_id = ? AND assistant_turn_id = ?`
+          )
+          .run(sent.messageId ?? null, deliveryScope, args.idempotencyKey);
+      });
+      return { ok: true, ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
+    } catch (error) {
+      const errMsg = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+      this.deps.connection.withImmediate(() => {
+        this.deps.connection.raw
+          .prepare(
+            `UPDATE bot_channel_deliveries
+             SET status = 'failed', error = ?
+             WHERE context_session_id = ? AND assistant_turn_id = ?`
+          )
+          .run(errMsg, deliveryScope, args.idempotencyKey);
+      });
+      this.deps.logger.warn(
+        `[bot-connections] Proactive trigger delivery failed on ${row.id} (${chatId}): ${errMsg}`
+      );
+      return { ok: false, error: errMsg };
+    }
   }
 }

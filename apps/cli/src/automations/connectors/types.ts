@@ -85,6 +85,8 @@ export interface ConnectorMessenger {
   }): Promise<{ messageId?: string }>;
   /** Optional best-effort lookup for a human-readable group/channel title. */
   getChatTitle?(chatId: string): Promise<string | undefined>;
+  /** Optional best-effort discovery of group chats the remote bot belongs to. */
+  listChats?(): Promise<ReadonlyArray<{ readonly chatId: string; readonly title?: string }>>;
   /** Optional best-effort lookup for a referenced/quoted message by provider message ID. */
   getMessage?(messageId: string): Promise<ExternalQuotedMessage | undefined>;
   /** Optional best-effort emoji reaction on an inbound message (e.g. Feishu `OnIt`). */

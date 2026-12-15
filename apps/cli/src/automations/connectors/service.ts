@@ -22,6 +22,7 @@ import {
   type BotId,
   type BotProactiveCardSpec,
   type BotTriggerAction,
+  type BotTriggerDeliveryTarget,
   type BotTriggerDoc,
   type BotTriggerPolicy,
   type BotTriggerReceiptMeta,
@@ -197,6 +198,26 @@ function buildExternalRefsFromEvents(
   return normalizeBotExternalRefs(rawRefs);
 }
 
+function formatTriggerChannelDeliveryText(args: {
+  triggerTitle: string;
+  summary: string;
+  detailMarkdown?: string;
+  externalRefs: readonly BotExternalRef[];
+}): string {
+  const body = args.detailMarkdown?.trim() || args.summary.trim();
+  if (!body) return '';
+  const parts: string[] = [`【${args.triggerTitle}】`, body];
+  const missingRefs = args.externalRefs.filter((ref) => ref.uri && !body.includes(ref.uri));
+  if (missingRefs.length > 0) {
+    parts.push(
+      missingRefs
+        .map((ref) => (ref.label?.trim() ? `${ref.label.trim()}: ${ref.uri}` : ref.uri))
+        .join('\n')
+    );
+  }
+  return parts.join('\n\n').trim();
+}
+
 function toTriggerDoc(
   row: StoredTriggerRow,
   options?: { includeLastCheckAt?: boolean }
@@ -220,6 +241,7 @@ function toTriggerDoc(
     ...(policy.maxChildrenPerRun !== undefined
       ? { maxChildrenPerRun: policy.maxChildrenPerRun }
       : {}),
+    ...(policy.deliveryTargets?.length ? { deliveryTargets: policy.deliveryTargets } : {}),
     ...(includeLastCheckAt && row.last_check_at !== null ? { lastCheckAt: row.last_check_at } : {}),
     ...(row.last_triggered_at !== null ? { lastTriggeredAt: row.last_triggered_at } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
@@ -830,6 +852,7 @@ export class BotTriggerService {
       switch (action.kind) {
         case 'status': {
           const connectors = await this.readConnectorStatuses(botSessionId);
+          await this.connectionRuntime.refreshDiscoveredGroups(botSessionId, botId).catch(() => {});
           const connSnapshot = this.connectionRuntime.readStatusSnapshot(botSessionId, botId);
           for (const pluginId of connSnapshot.connectedPlugins) {
             connectors.plugins[pluginId] = { status: 'connected', source: pluginId };
@@ -855,6 +878,11 @@ export class BotTriggerService {
             throw new Error(`Unsupported connector plugin: ${payload.config.pluginId}`);
           }
           runtime.validateConfig?.(payload.config);
+          this.assertDeliveryTargetsBelongToBot(
+            payload.policy.deliveryTargets,
+            botSessionId,
+            botId
+          );
           const now = this.now();
           const triggerId = payload.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
           const existing = this.getRow(triggerId);
@@ -1046,6 +1074,7 @@ export class BotTriggerService {
 
         case 'set_policy': {
           const now = this.now();
+          this.assertDeliveryTargetsBelongToBot(action.policy.deliveryTargets, botSessionId, botId);
           const id = action.scheduleId
             ? schedulePolicyTriggerId(action.scheduleId)
             : action.triggerId;
@@ -2129,6 +2158,38 @@ export class BotTriggerService {
         now,
       });
 
+      // Deterministically forward settled trigger summaries to owner-configured channel targets
+      // (e.g. Feishu group or owner DM) without waking the primary chat or letting untrusted
+      // trigger inputs pick arbitrary external destinations.
+      const liveTriggerRow = this.getRow(turnRow.trigger_id);
+      const effectivePolicy = parsePolicy(liveTriggerRow?.policy_json ?? turnRow.policy_json);
+      const deliveryTargets = effectivePolicy.deliveryTargets ?? [];
+      if (!isFailure && deliveryTargets.length > 0) {
+        const deliveryText = formatTriggerChannelDeliveryText({
+          triggerTitle,
+          summary,
+          detailMarkdown,
+          externalRefs,
+        });
+        if (deliveryText) {
+          for (const target of deliveryTargets) {
+            const targetKey =
+              target.kind === 'connection_chat'
+                ? `${target.connectionId}:chat:${target.chatId}`
+                : `${target.connectionId}:owner_dm`;
+            await this.connectionRuntime
+              .deliverProactiveMessage({
+                botSessionId: primarySessionId,
+                botId,
+                target,
+                text: deliveryText,
+                idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
       if (turnRow.ephemeral_context === 1) {
         await this.archiveContextSession(contextSessionId);
       }
@@ -2230,6 +2291,25 @@ export class BotTriggerService {
       };
     } catch {
       return { body: '', hasStandaloneActions: false, botMessages: [], dispatchedWork: false };
+    }
+  }
+
+  private assertDeliveryTargetsBelongToBot(
+    targets: readonly BotTriggerDeliveryTarget[] | undefined,
+    botSessionId: SessionId,
+    botId: BotId | null
+  ): void {
+    if (!targets || targets.length === 0) return;
+    for (const target of targets) {
+      const existsInDb = this.connection.raw
+        .prepare(`SELECT 1 FROM bot_connections WHERE id = ?`)
+        .get(target.connectionId);
+      if (
+        existsInDb &&
+        !this.connectionRuntime.connectionBelongsToBot(target.connectionId, botSessionId, botId)
+      ) {
+        throw new Error('Delivery target connection belongs to another Bot');
+      }
     }
   }
 

@@ -633,6 +633,20 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
           { status: 403 }
         );
       }
+      if (url.endsWith('/open-apis/im/v1/chats?page_size=50')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                { chat_id: 'oc_eng', name: '研发群' },
+                { chat_id: 'oc_ops', name: '告警群' },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
       return new Response('not found', { status: 404 });
     };
 
@@ -666,6 +680,16 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
     expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
     expect(requestedUrls.filter((u) => u.includes('om_quoted_denied'))).toHaveLength(2);
+
+    // Joined group discovery via `listChats()` caches within TTL and warms chatNameCache.
+    const chats = await api.listChats();
+    expect(chats).toEqual([
+      { chatId: 'oc_eng', title: '研发群' },
+      { chatId: 'oc_ops', title: '告警群' },
+    ]);
+    expect(await api.listChats()).toEqual(chats);
+    expect(requestedUrls.filter((u) => u.includes('/open-apis/im/v1/chats?'))).toHaveLength(1);
+    expect(await api.getChatName('oc_eng')).toBe('研发群');
 
     // Additional message types format cleanly.
     expect(

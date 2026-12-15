@@ -3353,4 +3353,384 @@ describe('BotTriggerService & pluggable connectors', () => {
 
     service.dispose();
   });
+
+  it('forwards GitHub Issue trigger summaries from isolated trigger contexts to configured Feishu group and owner DM', async () => {
+    const workspaceId = 'ws-triage' as WorkspaceId;
+    const machineId = 'machine-triage' as MachineId;
+    const ownerUserId = 'user-owner-triage';
+    const botId = derivePrimaryBotId(workspaceId, ownerUserId);
+    const primarySessionId = 'bot-triage-1' as SessionId;
+    const otherBotId = 'bot_other' as BotId;
+    const otherBotSessionId = 'bot-other-session' as SessionId;
+    const now = Date.parse('2026-12-15T12:00:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId,
+      visibility: 'private',
+      name: 'Issue Triage Bot',
+      machineId,
+      activeSessionId: primarySessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: otherBotId,
+      kind: 'specialist',
+      ownerUserId,
+      visibility: 'private',
+      name: 'Other Bot',
+      machineId,
+      activeSessionId: otherBotSessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        primarySessionId,
+        {
+          id: primarySessionId,
+          machineId,
+          userId: ownerUserId,
+          bot: { version: 1, botId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+      [
+        otherBotSessionId,
+        {
+          id: otherBotSessionId,
+          machineId,
+          userId: ownerUserId,
+          bot: { version: 1, botId: otherBotId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      openFlockDoc: async (docId: string) => await loroRepo.openFlockDoc(docId),
+      getMeta: () => ({
+        scan: async () =>
+          [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
+      }),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+        else if (patch.id) metaMap.set(patch.id, patch as SessionMeta);
+      },
+      flush: async () => {},
+    };
+    const ensureDoc = (id: SessionId) => {
+      let doc = docs.get(id);
+      if (!doc) {
+        doc = new SessionDocument(repo as never, id, async () => {}, logger);
+        composeTestSessionDoc(doc);
+        docs.set(id, doc);
+      }
+      return doc;
+    };
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => ensureDoc(id),
+    } as unknown as LoroDocumentManager;
+
+    let emitFromFeishu: ((input: ConnectorInput) => Promise<void>) | null = null;
+    const sentMessages: Array<{ chatId: string; text: string; idempotencyKey?: string }> = [];
+    const sentReplies: Array<{ messageId: string; text: string }> = [];
+    const enqueuedSessions: SessionId[] = [];
+
+    const fakeFeishuPlugin: ConnectorPluginRuntime = {
+      pluginId: 'feishu',
+      displayName: 'Feishu',
+      deliveryMode: 'push',
+      capabilities: ['channel', 'trigger'],
+      requiredSecretKeys: ['appSecret'],
+      checkAuth: async () => ({ status: 'needs_auth' }),
+      seedCursor: () => ({}),
+      testConnection: async () => ({
+        ok: true,
+        remoteBotName: 'Issue Triage Bot',
+        remoteBotId: 'ou_bot_triage',
+      }),
+      startConnection: async (args) => {
+        emitFromFeishu = args.onInput;
+        return {
+          remoteBotName: 'Issue Triage Bot',
+          remoteBotId: 'ou_bot_triage',
+          getRuntimeStatus: () => ({
+            connectionId: args.connectionId,
+            state: 'connected',
+            lastConnectedAt: now,
+          }),
+          messenger: {
+            sendMessage: async (msg) => {
+              sentMessages.push({
+                chatId: msg.chatId,
+                text: msg.text,
+                ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
+              });
+              return { messageId: `om_proactive_${sentMessages.length}` };
+            },
+            replyMessage: async (msg) => {
+              sentReplies.push({ messageId: msg.messageId, text: msg.text });
+              return { messageId: `om_reply_${msg.messageId}` };
+            },
+            listChats: async () => [{ chatId: 'oc_eng_alerts', title: '研发告警群' }],
+          },
+          dispose: () => {},
+        };
+      },
+    };
+
+    const registry = createDefaultConnectorRegistry().register(fakeFeishuPlugin);
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: ownerUserId,
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      registry,
+      secretStore: new InMemoryConnectorSecretStore(),
+      enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
+    });
+    service.start();
+
+    // 1. Connect Feishu on the Bot and pair owner DM.
+    const connRes = await service.handleAction(primarySessionId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: 'conn_feishu_triage',
+        enabled: true,
+        config: {
+          pluginId: 'feishu',
+          settings: { domain: 'feishu', appId: 'cli_triage_001' },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            allowedGroupIds: [],
+          },
+        },
+        secrets: { appSecret: 'sec_triage' },
+      },
+    });
+    expect(connRes.ok).toBe(true);
+
+    // Status automatically discovers joined Feishu groups via `listChats()` before any @Bot traffic!
+    const statusRes = await service.handleAction(primarySessionId, { kind: 'status' });
+    expect(statusRes.knownGroups).toEqual([
+      expect.objectContaining({
+        connectionId: 'conn_feishu_triage',
+        chatId: 'oc_eng_alerts',
+        title: '研发告警群',
+      }),
+    ]);
+
+    // Pair owner DM so `connection_owner_dm` knows `oc_dm_owner`.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_feishu_triage',
+          conversationKey: 'p2p:t1:ou_owner',
+          tenantKey: 't1',
+          chatId: 'oc_dm_owner',
+          chatType: 'p2p',
+          senderId: 'ou_owner',
+          messageId: 'om_pair_dm',
+        },
+        occurredAt: now,
+        text: 'bind',
+        messageType: 'text',
+      },
+    });
+    const pairCode = sentReplies.find((m) => m.text.includes('配对码'))!.text.match(/(\d{6})/)![1]!;
+    const confirmRes = await service.handleAction(primarySessionId, {
+      kind: 'connection_pair_confirm',
+      connectionId: 'conn_feishu_triage',
+      code: pairCode,
+    });
+    expect(confirmRes.ok).toBe(true);
+    sentMessages.length = 0;
+
+    // 2. Cross-Bot isolation: another Bot cannot point its trigger at this Bot's Feishu connection.
+    const crossBotRes = await service.handleAction(otherBotSessionId, {
+      kind: 'upsert',
+      payload: {
+        title: 'Cross-Bot Hijack Attempt',
+        enabled: true,
+        config: {
+          pluginId: 'github',
+          repoFullName: 'acme/app',
+          events: ['issue.opened'],
+          excludeBots: true,
+          pollIntervalSec: 60,
+        },
+        instruction: 'Summarize issues',
+        policy: {
+          mode: 'summarize_and_notify',
+          maxChildrenPerRun: 2,
+          deliveryTargets: [
+            {
+              kind: 'connection_chat',
+              connectionId: 'conn_feishu_triage',
+              chatId: 'oc_eng_alerts',
+            },
+          ],
+        },
+      },
+    });
+    expect(crossBotRes.ok).toBe(false);
+    expect(crossBotRes.error).toContain('another Bot');
+
+    // 3. Configure GitHub Issue Trigger on the SAME Bot forwarding to both Feishu group and owner DM.
+    const triggerRes = await service.handleAction(primarySessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_gh_issues',
+        title: 'GitHub · acme/app',
+        enabled: true,
+        config: {
+          pluginId: 'github',
+          repoFullName: 'acme/app',
+          events: ['issue.opened'],
+          excludeBots: true,
+          pollIntervalSec: 60,
+        },
+        instruction: '总结新 Issue 的核心问题与优先级',
+        policy: {
+          mode: 'summarize_and_notify',
+          maxChildrenPerRun: 2,
+          deliveryTargets: [
+            {
+              kind: 'connection_chat',
+              connectionId: 'conn_feishu_triage',
+              chatId: 'oc_eng_alerts',
+              label: '研发告警群',
+            },
+            {
+              kind: 'connection_owner_dm',
+              connectionId: 'conn_feishu_triage',
+            },
+          ],
+        },
+      },
+    });
+    expect(triggerRes.ok).toBe(true);
+
+    // 4. Ingest a new GitHub Issue -> runs in isolated `contextKind: 'trigger'` session, NOT primary chat!
+    await service.ingestEvents(
+      'trg_gh_issues',
+      [
+        {
+          dedupKey: 'gh:issue:42',
+          subjectKey: 'issue:acme/app#42',
+          eventKind: 'issue.opened',
+          title: 'Login crashes on Safari 18',
+          body: 'Users hit TypeError on login redirect.',
+          url: 'https://github.com/acme/app/issues/42',
+          externalRefLabel: 'acme/app#42',
+          occurredAt: now + 5_000,
+        },
+      ],
+      { immediateFlush: true }
+    );
+    expect(enqueuedSessions).toHaveLength(1);
+    const triggerContextSessionId = enqueuedSessions[0]!;
+    expect(triggerContextSessionId).not.toBe(primarySessionId);
+    const primaryDoc = await manager.getOrCreateSessionDoc(primarySessionId);
+    expect((await primaryDoc.getDocState()).mq).toHaveLength(0);
+
+    // 5. Simulate trigger background session finishing with a concise summary (omitting the URL).
+    const triggerDoc = await manager.getOrCreateSessionDoc(triggerContextSessionId);
+    const triggerTurnId = (await triggerDoc.getDocState()).mq[0]!.userTurnId;
+    await triggerDoc.sessionData.commands.appendTurn({
+      id: `assistant:${triggerTurnId}`,
+      role: 'assistant',
+      userTurnId: triggerTurnId,
+      timestamp: new Date(now + 6_000).toISOString(),
+      finished: true,
+      items: [
+        {
+          type: 'bot_message',
+          id: 'bm_gh_42',
+          body: '高优先级 Bug：Safari 18 登录跳转触发 TypeError，建议立即排查。',
+          createdAt: now + 6_000,
+        },
+      ],
+    } as never);
+
+    await service.handleTurnOutcome({
+      sessionId: triggerContextSessionId,
+      turnId: triggerTurnId,
+      assistantTurnId: `assistant:${triggerTurnId}`,
+      outcomeKind: 'succeeded',
+    });
+
+    // Both the Feishu group and owner DM received the organized conclusion + clickable GitHub Issue link!
+    expect(sentMessages).toHaveLength(2);
+    expect(sentMessages[0]!.chatId).toBe('oc_eng_alerts');
+    expect(sentMessages[0]!.text).toContain('【GitHub · acme/app】');
+    expect(sentMessages[0]!.text).toContain('Safari 18 登录跳转触发 TypeError');
+    expect(sentMessages[0]!.text).toContain('https://github.com/acme/app/issues/42');
+    expect(sentMessages[1]!.chatId).toBe('oc_dm_owner');
+    expect(sentMessages[1]!.text).toBe(sentMessages[0]!.text);
+
+    // Idempotent retry does not double-send.
+    const dupRes = await service.getConnectionRuntime().deliverProactiveMessage({
+      botSessionId: primarySessionId,
+      botId: null,
+      target: {
+        kind: 'connection_chat',
+        connectionId: 'conn_feishu_triage',
+        chatId: 'oc_eng_alerts',
+      },
+      text: sentMessages[0]!.text,
+      idempotencyKey: sentMessages[0]!.idempotencyKey!,
+    });
+    expect(dupRes.ok).toBe(true);
+    expect(sentMessages).toHaveLength(2);
+
+    service.dispose();
+  });
 });

@@ -8,6 +8,7 @@ import {
   getServerNow,
   getSessionRoomId,
   isTimedScheduleTrigger,
+  maskExternalId,
   normalizeBotTriggersMap,
   parseConnectorTriggerConfig,
   schedulePolicyTriggerId,
@@ -24,6 +25,7 @@ import {
   type ConnectorPluginStatus,
   type BotConnectorStatusSummary,
   type BotTriggerAction,
+  type BotTriggerDeliveryTarget,
   type BotTriggerDoc,
   type BotTriggerPolicyMode,
   type GitHubTriggerEventKind,
@@ -524,6 +526,16 @@ const styles = stylex.create({
     flexWrap: 'wrap',
     gap: 6,
   },
+  manualTargetRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
+  },
+  manualTargetInput: {
+    flex: 1,
+    minWidth: 0,
+  },
   selectChip: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -753,6 +765,8 @@ interface ConnectorPluginFormProps {
   readonly editDoc?: BotTriggerDoc;
   readonly pluginStatus?: ConnectorPluginStatus;
   readonly roles: readonly RoleOption[];
+  readonly connections: readonly BotConnectionDoc[];
+  readonly knownGroups: readonly BotConnectionGroupSummary[];
   readonly machineTimeZone: string;
   readonly saving: boolean;
   readonly onSavingChange: (saving: boolean) => void;
@@ -825,10 +839,179 @@ function AllowedRolesField({
   );
 }
 
+function isSameDeliveryTarget(a: BotTriggerDeliveryTarget, b: BotTriggerDeliveryTarget): boolean {
+  if (a.kind !== b.kind || a.connectionId !== b.connectionId) return false;
+  if (a.kind === 'connection_chat' && b.kind === 'connection_chat') {
+    return a.chatId === b.chatId;
+  }
+  return true;
+}
+
+function DeliveryTargetsField({
+  connections,
+  knownGroups,
+  selectedTargets,
+  onChange,
+}: {
+  connections: readonly BotConnectionDoc[];
+  knownGroups: readonly BotConnectionGroupSummary[];
+  selectedTargets: readonly BotTriggerDeliveryTarget[];
+  onChange: (next: BotTriggerDeliveryTarget[]) => void;
+}) {
+  const { t } = useTranslation();
+  const [manualChatId, setManualChatId] = useState('');
+  const [selectedConnId, setSelectedConnId] = useState(() => connections[0]?.id ?? '');
+
+  useEffect(() => {
+    if (!connections.some((c) => c.id === selectedConnId)) {
+      setSelectedConnId(connections[0]?.id ?? '');
+    }
+  }, [connections, selectedConnId]);
+
+  if (connections.length === 0 && selectedTargets.length === 0) return null;
+
+  const toggleTarget = (candidate: BotTriggerDeliveryTarget) => {
+    const exists = selectedTargets.some((item) => isSameDeliveryTarget(item, candidate));
+    if (exists) {
+      onChange(selectedTargets.filter((item) => !isSameDeliveryTarget(item, candidate)));
+      return;
+    }
+    if (selectedTargets.length >= 8) return;
+    onChange([...selectedTargets, candidate]);
+  };
+
+  const handleAddManualChat = () => {
+    const cleanId = manualChatId.trim();
+    const connId = selectedConnId || connections[0]?.id;
+    if (!cleanId || !connId) return;
+    const candidate: BotTriggerDeliveryTarget = {
+      kind: 'connection_chat',
+      connectionId: connId,
+      chatId: cleanId,
+    };
+    if (!selectedTargets.some((item) => isSameDeliveryTarget(item, candidate))) {
+      if (selectedTargets.length < 8) {
+        onChange([...selectedTargets, candidate]);
+      }
+    }
+    setManualChatId('');
+  };
+
+  const showConnPrefix = connections.length > 1;
+  const knownChatKeys = new Set(knownGroups.map((g) => `${g.connectionId}:${g.chatId}`));
+  const extraSelectedChats = selectedTargets.filter(
+    (target): target is Extract<BotTriggerDeliveryTarget, { kind: 'connection_chat' }> =>
+      target.kind === 'connection_chat' &&
+      !knownChatKeys.has(`${target.connectionId}:${target.chatId}`)
+  );
+
+  return (
+    <div {...stylex.props(styles.fieldBlock)}>
+      <span {...stylex.props(styles.fieldLabel)}>
+        {t('bot.triggers.delivery.label', 'Also Send Summary To (Optional)')}
+      </span>
+      <span {...stylex.props(styles.fieldHint)}>
+        {t(
+          'bot.triggers.delivery.hint',
+          'Forward the trigger summary directly to connected IM groups or your DM without interrupting your main chat.'
+        )}
+      </span>
+      <div {...stylex.props(styles.chipRow)}>
+        {connections.map((conn) => {
+          const dmTarget: BotTriggerDeliveryTarget = {
+            kind: 'connection_owner_dm',
+            connectionId: conn.id,
+          };
+          const dmSelected = selectedTargets.some((item) => isSameDeliveryTarget(item, dmTarget));
+          const connGroups = knownGroups.filter((g) => g.connectionId === conn.id);
+          return (
+            <span key={conn.id} style={{ display: 'contents' }}>
+              <button
+                type="button"
+                onClick={() => toggleTarget(dmTarget)}
+                {...stylex.props(styles.selectChip, dmSelected && styles.selectChipActive)}
+              >
+                {dmSelected ? <Check size={12} /> : <MessageSquare size={12} />}
+                {`${conn.title} · ${t('bot.triggers.delivery.ownerDm', 'Owner DM')}`}
+              </button>
+              {connGroups.map((group) => {
+                const groupTarget: BotTriggerDeliveryTarget = {
+                  kind: 'connection_chat',
+                  connectionId: conn.id,
+                  chatId: group.chatId,
+                  ...(group.title ? { label: group.title } : {}),
+                };
+                const selected = selectedTargets.some((item) =>
+                  isSameDeliveryTarget(item, groupTarget)
+                );
+                const groupLabel = group.title?.trim() || maskExternalId(group.chatId);
+                return (
+                  <button
+                    key={`${conn.id}:${group.chatId}`}
+                    type="button"
+                    onClick={() => toggleTarget(groupTarget)}
+                    {...stylex.props(styles.selectChip, selected && styles.selectChipActive)}
+                  >
+                    {selected ? <Check size={12} /> : <MessageSquare size={12} />}
+                    {showConnPrefix ? `${conn.title} · ${groupLabel}` : groupLabel}
+                  </button>
+                );
+              })}
+            </span>
+          );
+        })}
+        {extraSelectedChats.map((target) => (
+          <button
+            key={`extra:${target.connectionId}:${target.chatId}`}
+            type="button"
+            onClick={() => toggleTarget(target)}
+            {...stylex.props(styles.selectChip, styles.selectChipActive)}
+          >
+            <Check size={12} />
+            {target.label?.trim() || maskExternalId(target.chatId)}
+          </button>
+        ))}
+      </div>
+      {connections.length > 0 ? (
+        <div {...stylex.props(styles.manualTargetRow)}>
+          <div {...stylex.props(styles.manualTargetInput)}>
+            <Input
+              value={manualChatId}
+              onChange={(event) => setManualChatId(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  handleAddManualChat();
+                }
+              }}
+              placeholder={t(
+                'bot.triggers.delivery.manualChatPlaceholder',
+                'Or paste group chat_id (e.g. oc_...)'
+              )}
+            />
+          </div>
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            disabled={!manualChatId.trim()}
+            onClick={handleAddManualChat}
+          >
+            <Plus size={13} />
+            {t('bot.triggers.delivery.add', 'Add')}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function GitHubConnectorForm({
   editDoc,
   pluginStatus,
   roles,
+  connections,
+  knownGroups,
   saving,
   onSavingChange,
   onDispatchTriggerAction,
@@ -869,6 +1052,9 @@ function GitHubConnectorForm({
   );
   const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
     editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
+  const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
+    editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
   );
 
   const eventLabels: Record<GitHubTriggerEventKind, string> = {
@@ -930,6 +1116,7 @@ function GitHubConnectorForm({
               ? { allowedRoleIds: allowedRoles }
               : {}),
             maxChildrenPerRun: 2,
+            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
           },
         },
       });
@@ -1101,6 +1288,13 @@ function GitHubConnectorForm({
             selectedIds={allowedRoles}
             onChange={setAllowedRoles}
           />
+
+          <DeliveryTargetsField
+            connections={connections}
+            knownGroups={knownGroups}
+            selectedTargets={deliveryTargets}
+            onChange={setDeliveryTargets}
+          />
         </div>
       </div>
 
@@ -1121,6 +1315,8 @@ function GitHubConnectorForm({
 function WebhookConnectorForm({
   editDoc,
   roles,
+  connections,
+  knownGroups,
   saving,
   onSavingChange,
   onDispatchTriggerAction,
@@ -1154,6 +1350,9 @@ function WebhookConnectorForm({
   );
   const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
     editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
+  const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
+    editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
   );
 
   const handleSave = async () => {
@@ -1192,6 +1391,7 @@ function WebhookConnectorForm({
               ? { allowedRoleIds: allowedRoles }
               : {}),
             maxChildrenPerRun: 2,
+            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
           },
         },
       });
@@ -1277,6 +1477,13 @@ function WebhookConnectorForm({
             selectedIds={allowedRoles}
             onChange={setAllowedRoles}
           />
+
+          <DeliveryTargetsField
+            connections={connections}
+            knownGroups={knownGroups}
+            selectedTargets={deliveryTargets}
+            onChange={setDeliveryTargets}
+          />
         </div>
       </div>
 
@@ -1297,6 +1504,8 @@ function WebhookConnectorForm({
 function ScheduleConnectorForm({
   editDoc,
   roles,
+  connections,
+  knownGroups,
   machineTimeZone,
   saving,
   onSavingChange,
@@ -1331,6 +1540,9 @@ function ScheduleConnectorForm({
   );
   const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
     editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
+  const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
+    editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
   );
 
   const handleSave = async () => {
@@ -1373,6 +1585,7 @@ function ScheduleConnectorForm({
               ? { allowedRoleIds: allowedRoles }
               : {}),
             maxChildrenPerRun: 2,
+            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
           },
         },
       });
@@ -1427,6 +1640,13 @@ function ScheduleConnectorForm({
             roles={roles}
             selectedIds={allowedRoles}
             onChange={setAllowedRoles}
+          />
+
+          <DeliveryTargetsField
+            connections={connections}
+            knownGroups={knownGroups}
+            selectedTargets={deliveryTargets}
+            onChange={setDeliveryTargets}
           />
         </div>
       </div>
@@ -1845,6 +2065,9 @@ export function BotConnectorsPanel({
             ? { allowedRoleIds: item.doc.allowedRoleIds }
             : {}),
           maxChildrenPerRun: 2,
+          ...(item.kind === 'connector' && item.doc.deliveryTargets?.length
+            ? { deliveryTargets: item.doc.deliveryTargets }
+            : {}),
         },
       });
     } finally {
@@ -2313,6 +2536,8 @@ export function BotConnectorsPanel({
           editDoc={view.editDoc}
           pluginStatus={connectorsStatus?.plugins[view.pluginId]}
           roles={roles}
+          connections={mountedConnections}
+          knownGroups={knownGroups}
           machineTimeZone={machineTimeZone}
           saving={saving}
           onSavingChange={setSaving}
@@ -2507,6 +2732,29 @@ export function BotConnectorsPanel({
                       metaParts.push(
                         t('bot.triggers.meta.lastTriggered', 'Last triggered {{time}}', {
                           time: formatLocalizedRelativeTime(item.lastTriggeredAt, t, stableNow),
+                        })
+                      );
+                    }
+                    if (item.doc.deliveryTargets && item.doc.deliveryTargets.length > 0) {
+                      const targetLabels = item.doc.deliveryTargets.map((target) => {
+                        const conn = mountedConnections.find((c) => c.id === target.connectionId);
+                        if (target.kind === 'connection_owner_dm') {
+                          const dmLabel = t('bot.triggers.delivery.ownerDm', 'Owner DM');
+                          return conn ? `${conn.title} · ${dmLabel}` : dmLabel;
+                        }
+                        const known = knownGroups.find(
+                          (g) =>
+                            g.connectionId === target.connectionId && g.chatId === target.chatId
+                        );
+                        return (
+                          known?.title?.trim() ||
+                          target.label?.trim() ||
+                          maskExternalId(target.chatId)
+                        );
+                      });
+                      metaParts.push(
+                        t('bot.triggers.delivery.cardMeta', 'Forwards to {{targets}}', {
+                          targets: targetLabels.join(', '),
                         })
                       );
                     }

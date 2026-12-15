@@ -28,6 +28,7 @@ const FEISHU_MAX_TEXT_CHUNK_CHARS = 3_500;
 const FEISHU_UUID_MAX_CHARS = 48;
 const MESSAGE_CACHE_TTL_MS = 5 * 60_000;
 const MESSAGE_CACHE_MAX_ENTRIES = 128;
+const CHAT_LIST_CACHE_TTL_MS = 60_000;
 const DEFAULT_PING_INTERVAL_MS = 120_000;
 const DEFAULT_RECONNECT_INTERVAL_MS = 15_000;
 const DEFAULT_RECONNECT_NONCE_MS = 5_000;
@@ -296,6 +297,10 @@ export class FeishuApiClient {
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private inflightTokenPromise: Promise<string> | null = null;
   private readonly chatNameCache = new Map<string, string | null>();
+  private chatListCache: {
+    readonly items: ReadonlyArray<{ readonly chatId: string; readonly title?: string }>;
+    readonly expiresAt: number;
+  } | null = null;
   private readonly messageCache = new Map<
     string,
     { readonly value: ExternalQuotedMessage; readonly expiresAt: number }
@@ -471,6 +476,39 @@ export class FeishuApiClient {
     } catch {
       // Missing optional `im:chat:readonly` scope or transient error — fall back cleanly.
       return undefined;
+    }
+  }
+
+  async listChats(): Promise<ReadonlyArray<{ readonly chatId: string; readonly title?: string }>> {
+    const now = this.now();
+    if (this.chatListCache && this.chatListCache.expiresAt > now) {
+      return this.chatListCache.items;
+    }
+    try {
+      const res = await this.requestJson<{
+        data?: {
+          items?: ReadonlyArray<{
+            readonly chat_id?: string;
+            readonly name?: string;
+          }>;
+        };
+      }>('/open-apis/im/v1/chats?page_size=50', { method: 'GET' });
+      const items: Array<{ readonly chatId: string; readonly title?: string }> = [];
+      for (const entry of res.data?.items ?? []) {
+        const chatId = entry.chat_id?.trim();
+        if (!chatId) continue;
+        const title = entry.name?.trim() || undefined;
+        items.push({ chatId, ...(title ? { title } : {}) });
+        if (title) {
+          if (this.chatNameCache.size > 256) this.chatNameCache.clear();
+          this.chatNameCache.set(chatId, title);
+        }
+      }
+      this.chatListCache = { items, expiresAt: now + CHAT_LIST_CACHE_TTL_MS };
+      return items;
+    } catch {
+      // Missing optional `im:chat:readonly` scope or transient error — fall back cleanly.
+      return [];
     }
   }
 
