@@ -11,14 +11,38 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 const METHOD: &str = "machine/agent-config";
-#[derive(Default)]
 struct Receiver {
     offset: Option<String>,
     open: Exchanges,
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
+    preview_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self {
+            offset: None,
+            open: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
+        }
+    }
 }
 type Exchanges = BTreeMap<String, (u64, RpcSecretRecipientV2)>;
+
+fn parse_rpc_request_batch(body: &[u8]) -> Option<Vec<Value>> {
+    let mut requests = Vec::new();
+    for item in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
+        match item.ok()? {
+            Value::Array(arr) => requests.extend(arr),
+            obj @ Value::Object(_) => requests.push(obj),
+            _ => return None,
+        }
+    }
+    Some(requests)
+}
 
 fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
     let expires = req["expiresAt"].as_u64()?;
@@ -372,6 +396,7 @@ impl CloudCoordinator {
             open,
             seen,
             wake,
+            preview_slots,
         } = receiver;
         if offset.is_none() {
             let Ok(made) = client
@@ -435,7 +460,7 @@ impl CloudCoordinator {
         let Some(cur_offset) = offset.as_deref() else {
             return AgentPollOutcome::RetryBackoff;
         };
-        let Ok(mut res) = client
+        let mut res = match client
             .get(format!(
                 "{stream}?offset={}&live=long-poll",
                 lody_ports::encode_uri_component(cur_offset)
@@ -444,8 +469,10 @@ impl CloudCoordinator {
             .bearer_auth(token)
             .send()
             .await
-        else {
-            return AgentPollOutcome::RetryBackoff;
+        {
+            Ok(res) => res,
+            Err(err) if err.is_timeout() => return AgentPollOutcome::Ok,
+            Err(_) => return AgentPollOutcome::RetryBackoff,
         };
         if res.status() == reqwest::StatusCode::FORBIDDEN {
             return AgentPollOutcome::StopForbidden;
@@ -467,39 +494,62 @@ impl CloudCoordinator {
             *offset = None;
             return AgentPollOutcome::RetryBackoff;
         }
+        if matches!(
+            res.status(),
+            reqwest::StatusCode::NO_CONTENT | reqwest::StatusCode::NOT_MODIFIED
+        ) {
+            link.auth.mark_auth_healthy(snap.generation);
+            if let Some(next) = res
+                .headers()
+                .get("Stream-Next-Offset")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                *offset = Some(next.to_owned());
+            }
+            return AgentPollOutcome::Ok;
+        }
         if !res.status().is_success() {
             return AgentPollOutcome::RetryBackoff;
         }
         link.auth.mark_auth_healthy(snap.generation);
-        let Some(next) = res
+        let next = res
             .headers()
             .get("Stream-Next-Offset")
             .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned)
-        else {
-            return AgentPollOutcome::RetryBackoff;
-        };
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
         let mut body = Vec::new();
         loop {
             match res.chunk().await {
                 Ok(Some(chunk)) => {
                     if body.len() + chunk.len() > 16 * 1024 * 1024 {
-                        *offset = Some(next);
+                        if let Some(next) = next {
+                            *offset = Some(next);
+                        }
                         return AgentPollOutcome::RetryBackoff;
                     }
                     body.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
+                Err(err) if err.is_timeout() => return AgentPollOutcome::Ok,
                 Err(_) => return AgentPollOutcome::RetryBackoff,
             }
         }
-        *offset = Some(next);
         if body.is_empty() {
+            if let Some(next) = next {
+                *offset = Some(next);
+            }
             return AgentPollOutcome::Ok;
         }
-        let Ok(requests) = serde_json::from_slice::<Vec<Value>>(&body) else {
+        let Some(requests) = parse_rpc_request_batch(&body) else {
             return AgentPollOutcome::RetryBackoff;
         };
+        if let Some(next) = next {
+            *offset = Some(next);
+        }
         seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         for req in requests {
@@ -552,7 +602,7 @@ impl CloudCoordinator {
                 | "session/preview-status"
                 | "session/preview-revoke" => {
                     if let Some(handler) = self.ctx.preview_control.clone()
-                        && let Ok(permit) = probes.clone().try_acquire_owned()
+                        && let Ok(permit) = preview_slots.clone().try_acquire_owned()
                     {
                         let owner = self.clone();
                         let scope = link.clone();
@@ -674,11 +724,36 @@ impl CloudCoordinator {
 #[cfg(test)]
 mod tests {
     use super::{
-        preview_error_json, published_agent_capabilities_for,
+        AgentPollOutcome, CloudCoordinator, DataPlaneRoom, Receiver, WorkspaceCloudLink,
+        WorkspaceId, parse_rpc_request_batch, preview_error_json, published_agent_capabilities_for,
         published_agent_capabilities_for_setup, response_target,
     };
-    use lody_ports::{PortError, PortErrorKind};
-    use serde_json::json;
+    use crate::cloud_bridge::{CloudMachineMonitor, CloudSessionRuntime};
+    use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
+    use crate::cloud_link::{SecretString, TokenSnapshot};
+    use crate::convex_client::ConvexAsyncClient;
+    use crate::loro_streams::StreamsHttpClient;
+    use crate::roost_transport::RoostTransportCoordinator;
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::put;
+    use axum::{Json, Router};
+    use lody_ports::{
+        BackendNetworkPolicy, ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncPort,
+        DataPlaneSyncResult, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
+        RemoteSyncContext, RoomChangedNotifier, SequentialIdGenerator, VirtualClock,
+    };
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn provider_setup_capability_tracks_setup_worker_presence() {
@@ -756,5 +831,324 @@ mod tests {
             )),
             json!({ "code": "timeout", "message": "Worker host RPC timed out" })
         );
+    }
+
+    #[test]
+    fn parse_rpc_request_batch_accepts_arrays_objects_and_concatenated_chunks() {
+        let arr = parse_rpc_request_batch(br#"[{"id":"1"},{"id":"2"}]"#).unwrap();
+        assert_eq!(arr, vec![json!({"id": "1"}), json!({"id": "2"})]);
+
+        let single =
+            parse_rpc_request_batch(br#"{"id":"3","method":"session/preview-create"}"#).unwrap();
+        assert_eq!(
+            single,
+            vec![json!({"id": "3", "method": "session/preview-create"})]
+        );
+
+        let concat = parse_rpc_request_batch(br#"[{"id":"4"}]{"id":"5"}[{"id":"6"}]"#).unwrap();
+        assert_eq!(
+            concat,
+            vec![json!({"id": "4"}), json!({"id": "5"}), json!({"id": "6"})]
+        );
+
+        assert_eq!(parse_rpc_request_batch(br#"[{"id":"broken""#), None);
+        assert_eq!(parse_rpc_request_batch(br#""unexpected-scalar""#), None);
+    }
+
+    struct MockRpcSyncPort;
+    impl DataPlaneSyncPort for MockRpcSyncPort {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                payload: None,
+                server_version: None,
+            })
+        }
+
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+
+        fn control_machine_agents_with_capabilities(
+            &self,
+            _: &WorkspaceId,
+            _: Value,
+            _: &[&str],
+        ) -> PortResult<Value> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    struct MockRpcGateway {
+        poll_count: AtomicUsize,
+        replies: Mutex<Vec<Value>>,
+        reply_tx: watch::Sender<usize>,
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_poll_handles_idle_long_polls_probe_saturation_and_single_object_rpc_without_dropping()
+     {
+        let (reply_tx, mut reply_rx) = watch::channel(0usize);
+        let gw = Arc::new(MockRpcGateway {
+            poll_count: AtomicUsize::new(0),
+            replies: Mutex::new(Vec::new()),
+            reply_tx,
+        });
+        let app = Router::new()
+            .route(
+                "/gw/ds/lody/{stream_id}",
+                put(|| async { (StatusCode::CREATED, [("Stream-Next-Offset", "0")]) })
+                    .get(
+                        |State(st): State<Arc<MockRpcGateway>>,
+                         Query(q): Query<BTreeMap<String, String>>| async move {
+                            let n = st.poll_count.fetch_add(1, Ordering::SeqCst);
+                            let cur_off = q.get("offset").map(String::as_str).unwrap_or("-1");
+                            match n {
+                                // 1. Empty 204 long-poll idle timeout WITHOUT Stream-Next-Offset.
+                                0 => StatusCode::NO_CONTENT.into_response(),
+                                // 2. Empty 304 long-poll idle timeout WITH trimmed Stream-Next-Offset.
+                                1 => (StatusCode::NOT_MODIFIED, [("Stream-Next-Offset", " 0 ")])
+                                    .into_response(),
+                                // 3. Malformed payload MUST NOT advance offset (cur_off must still be "0").
+                                2 => {
+                                    assert_eq!(cur_off, "0");
+                                    (
+                                        StatusCode::OK,
+                                        [("Stream-Next-Offset", "bad-skip")],
+                                        r#"{"id":"truncated"#,
+                                    )
+                                        .into_response()
+                                }
+                                // 4. Same request resent cleanly at cur_off == "0" as a single raw JSON object (fake-cloud POST style).
+                                _ => {
+                                    assert_eq!(cur_off, "0");
+                                    let cmd = json!({
+                                        "id": "rpc-after-cold-start",
+                                        "jsonrpc": "2.0",
+                                        "rpcVersion": "1",
+                                        "machineId": "m_test",
+                                        "workspaceId": "ws_test",
+                                        "method": "session/preview-create",
+                                        "params": {
+                                            "sessionId": "sess_1",
+                                            "requestedByUserId": "u_test"
+                                        },
+                                        "expiresAt": 1_800_000_060_000u64,
+                                        "replyTo": "ws_test:rpc:res:preview",
+                                    });
+                                    (
+                                        StatusCode::OK,
+                                        [("Stream-Next-Offset", "1")],
+                                        cmd.to_string(),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                        },
+                    )
+                    .post(
+                        |State(st): State<Arc<MockRpcGateway>>, Json(body): Json<Value>| async move {
+                            let len = {
+                                let mut replies = st.replies.lock();
+                                replies.push(body);
+                                replies.len()
+                            };
+                            if st.reply_tx.send(len).is_err() {
+                                return StatusCode::GONE;
+                            }
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+            )
+            .with_state(Arc::clone(&gw));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw_origin = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let cfg = CloudSessionConfig {
+            auth_base_url: gw_origin.clone(),
+            convex_base_url: gw_origin.clone(),
+            api_base_url: gw_origin.clone(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok_test".to_string(),
+                user_id: Some("u_test".to_string()),
+                machine_id: Some("m_test".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let sync_port = Arc::new(MockRpcSyncPort);
+        let clock = Arc::new(VirtualClock::new(1_800_000_000_000));
+        let notifier: RoomChangedNotifier = Arc::new(|_, _| {});
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+        let streams = StreamsHttpClient::new(&cfg.network).unwrap();
+        let root_cancel = CancellationToken::new();
+        let roost = Arc::new(
+            RoostTransportCoordinator::new(
+                Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                notifier.clone(),
+                Arc::new(NoopSink),
+                streams.clone(),
+                &cfg.network,
+                Arc::clone(&convex),
+                "m_test".to_string(),
+            )
+            .unwrap(),
+        );
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+        let coord = Arc::new(CloudCoordinator {
+            ctx: RemoteSyncContext {
+                preview_control: Some(Arc::new(|ws, method, params| {
+                    Ok(json!({
+                        "type": format!("{method}_response"),
+                        "workspaceId": ws.0,
+                        "sessionId": params["sessionId"],
+                        "success": false,
+                        "error": "user_confirmation_required",
+                    }))
+                })),
+                provider_check: None,
+                data_dir: PathBuf::from("/nonexistent-agent-rpc-test"),
+                machine_id: "m_test".to_string(),
+                default_machine_name: "TestHost".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_test".to_string(),
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                },
+                sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                local_push_sink: Arc::new(NoopSink),
+                room_changed_notifier: notifier,
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            session: CloudSessionRuntime::new(
+                convex,
+                cfg,
+                None,
+                None,
+                PathBuf::from("/nonexistent-agent-rpc-test"),
+            ),
+            streams,
+            roost,
+            monitor: CloudMachineMonitor::new(
+                "m_test".to_string(),
+                None,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
+            ),
+            presence_instance_id: "inst_test".to_string(),
+            root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
+            cloud_user_id: Mutex::new("u_test".to_string()),
+            workspace_links: Mutex::new(BTreeMap::new()),
+            sync_machines: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(BTreeMap::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(BTreeMap::new()),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            link_ready_tx,
+            _link_ready_rx,
+        });
+        let link = WorkspaceCloudLink::new(
+            "ws_test",
+            TokenSnapshot {
+                token: SecretString::new("tok_test".to_string()),
+                gateway_base_url: format!("{gw_origin}/gw"),
+                generation: 1,
+                exp_ms: 9_999_999_999_999,
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            &root_cancel,
+        );
+        let probes = Arc::new(tokio::sync::Semaphore::new(6));
+        // Exhaust all 6 ACP probe permits to prove preview RPC no longer contends on `probes`.
+        let _held_probes = probes.acquire_many(6).await.unwrap();
+        let mut logins = super::super::provider::Logins::default();
+        let mut receiver = Receiver::default();
+
+        // Poll 1: 204 without Stream-Next-Offset must succeed immediately (`Ok`, not `RetryBackoff`).
+        assert!(matches!(
+            coord
+                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .await,
+            AgentPollOutcome::Ok
+        ));
+        assert_eq!(receiver.offset.as_deref(), Some("-1"));
+
+        // Poll 2: 304 with trimmed Stream-Next-Offset advances cleanly (`Ok`, not `RetryBackoff`).
+        assert!(matches!(
+            coord
+                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .await,
+            AgentPollOutcome::Ok
+        ));
+        assert_eq!(receiver.offset.as_deref(), Some("0"));
+
+        // Poll 3: Malformed JSON returns RetryBackoff AND keeps offset == "0" without dropping.
+        assert!(matches!(
+            coord
+                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .await,
+            AgentPollOutcome::RetryBackoff
+        ));
+        assert_eq!(receiver.offset.as_deref(), Some("0"));
+
+        // Advance mock clock past 10s cold-start gap; expiresAt stays within 60s window.
+        clock.advance_ms(12_000);
+
+        // Poll 4: Single raw JSON object dispatches preview RPC even while `probes` are exhausted.
+        assert!(matches!(
+            coord
+                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .await,
+            AgentPollOutcome::Ok
+        ));
+        assert_eq!(receiver.offset.as_deref(), Some("1"));
+
+        tokio::time::timeout(Duration::from_secs(5), reply_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("timed out waiting for preview reply")
+            .expect("reply watch open");
+
+        let replies = gw.replies.lock().clone();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], "rpc-after-cold-start");
+        assert_eq!(replies[0]["result"]["error"], "user_confirmation_required");
+
+        root_cancel.cancel();
+        server.abort();
     }
 }

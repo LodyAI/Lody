@@ -666,4 +666,102 @@ describe('createRustPreviewWorker', () => {
       expect(exitedCode).toBe(0);
     });
   });
+
+  it('keeps endpoint acquire and unconfirmed workspace RPC create unblocked during slow background cloudflared preparation', async () => {
+    const dlEntered = Promise.withResolvers<AbortSignal | undefined>();
+    vi.mocked(ensureCloudflaredBinary).mockImplementationOnce(async ({ signal }) => {
+      dlEntered.resolve(signal);
+      return new Promise<string>((_resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      );
+    });
+    const h = startWorkerHarness({
+      hostHandler: (method) => {
+        if (method === 'upsert-preview-state') return { ok: true };
+        throw new Error(`Unexpected host method: ${method}`);
+      },
+    });
+    harnesses.push(h);
+
+    const rep = await h.call({
+      method: 'session/preview-candidate-report',
+      owner: ownerId,
+      activeUser: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-candidate-report',
+        machineId,
+        workspaceId,
+        sessionId,
+        target: target(),
+      },
+    });
+    expect((rep.result as S.PreviewCandidateReportResponse).success).toBe(true);
+    const dlSignal = await dlEntered.promise;
+    expect(dlSignal?.aborted).toBe(false);
+
+    const acq = await h.call({
+      method: 'session/preview-endpoint-acquire',
+      owner: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-endpoint-acquire',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: ownerId,
+        target: target(),
+      },
+    });
+    const viewerUrl = (acq.result as S.SessionPreviewEndpointAcquireResponse).endpoint?.viewerUrl;
+    expect(viewerUrl).toBeTruthy();
+
+    const status = await h.call({
+      method: 'session/preview-status',
+      owner: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-status',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: ownerId,
+      },
+    });
+    expect((status.result as S.SessionPreviewStatusResponse).success).toBe(true);
+
+    // Mirrors workspace RPC create without user approval while background download is still stalled.
+    const createNoApproval = await h.call({
+      method: 'session/preview-create',
+      owner: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-create',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: ownerId,
+        target: target(),
+      },
+    });
+    expect(createNoApproval.result).toMatchObject({
+      success: false,
+      error: 'user_confirmation_required',
+    });
+
+    const rev = await h.call({
+      method: 'session/preview-revoke',
+      owner: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-revoke',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: ownerId,
+      },
+    });
+    expect((rev.result as S.SessionPreviewRevokeResponse).success).toBe(true);
+    expect(dlSignal?.aborted).toBe(true);
+  });
 });

@@ -342,6 +342,44 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     readGo.resolve();
     const [, current] = await Promise.all([oldRep, newRep]);
     expect(g.changes).toEqual([{ candidate: current.candidate }]);
+
+    // Unconfirmed / invalid createPreview must fail fast without waiting for slow background report preparation.
+    const bgDownloadStarted = Promise.withResolvers<AbortSignal | undefined>();
+    vi.mocked(ensureCloudflaredBinary).mockImplementationOnce(async ({ signal }) => {
+      bgDownloadStarted.resolve(signal);
+      return new Promise<string>((_resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      );
+    });
+    const slowBg = setup();
+    const bgReport = await slowBg.service.reportCandidate(
+      { ...req, type: 'session/preview-candidate-report' },
+      userId
+    );
+    expect(bgReport.success).toBe(true);
+    const bgSignal = await bgDownloadStarted.promise;
+    expect(bgSignal?.aborted).toBe(false);
+    const fastReject = await slowBg.service.createPreview({
+      ...req,
+      approval: undefined as unknown as S.PreviewTargetApproval,
+    });
+    expect(fastReject).toMatchObject({
+      success: false,
+      error: 'user_confirmation_required',
+    });
+    const wrongTargetReject = await slowBg.service.createPreview({
+      ...req,
+      approval: { ...req.approval, target: { ...req.target, port: port + 1 } },
+    });
+    expect(wrongTargetReject).toMatchObject({
+      success: false,
+      error: 'target_changed',
+    });
+    expect(bgSignal?.aborted).toBe(false);
+    expect(
+      (await slowBg.service.revokePreview({ ...req, type: 'session/preview-revoke' })).success
+    ).toBe(true);
+    expect(bgSignal?.aborted).toBe(true);
   });
 
   it('shares machine slot limit across workspaces and releases slots on revoke and failed creation', async () => {
