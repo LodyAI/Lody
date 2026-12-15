@@ -1414,10 +1414,6 @@ impl DaemonRuntime {
 
 /// Resolve an exact enabled repository before emitting a local or remote ProjectRef.
 /// No filesystem work belongs on the dispatching host.
-#[allow(
-    dead_code,
-    reason = "the two create match arms are owned by the parallel orchestration change"
-)]
 impl DaemonRuntime {
     pub(crate) async fn resolve_github_project(
         &self,
@@ -1492,56 +1488,10 @@ fn github_project_ref(
     Ok(json!({"kind":"github","repoFullName":repo.full_name,"branch":base}))
 }
 
-/// Target-only preparation after machine and repository authorization. Pass the
-/// original optional branch so an omitted base follows the actual remote HEAD.
-#[allow(
-    dead_code,
-    reason = "target workdir admission is outside the catalog change"
-)]
-pub(crate) async fn prepare_github_worktree(
-    port: Arc<dyn lody_ports::WorktreePort>,
-    session: lody_ports::SessionId,
-    repo: &str,
-    branch: Option<&str>,
-) -> Result<lody_ports::WorktreeLease, McpStructuredError> {
-    if !GithubRepository::valid_full_name(repo) {
-        return Err(McpStructuredError::new(
-            "INVALID_INPUT",
-            "Expected GitHub owner/repo",
-            false,
-        ));
-    }
-    let id = LocalProjectId(format!(
-        "github---{}",
-        repo.to_ascii_lowercase().replace('/', "---")
-    ));
-    let wt = port
-        .resolve_session_worktree_path(&id.0, &session)
-        .map_err(crate::mcp_session_orchestration::map_port_err)?;
-    let bare = wt
-        .parent()
-        .and_then(std::path::Path::parent)
-        .ok_or_else(|| {
-            McpStructuredError::new("INVALID_INPUT", "Invalid managed worktree path", false)
-        })?
-        .join("bare.git");
-    let branch = branch.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        port.acquire_worktree(&id, &bare, &session, branch.as_deref())
-    })
-    .await
-    .map_err(|_| McpStructuredError::new("INTERNAL_ERROR", "GitHub worktree task failed", false))?
-    .map_err(|err| match err.kind() {
-        PortErrorKind::NotFound => {
-            McpStructuredError::new("BRANCH_NOT_FOUND", err.message(), false)
-        }
-        _ => crate::mcp_session_orchestration::map_port_err(err),
-    })
-}
-
 #[cfg(test)]
 mod github_tests {
     use super::*;
+    use crate::loro_workdir::prepare_github_worktree;
 
     #[tokio::test]
     async fn target_port_uses_managed_cache_and_reports_missing_branches() {
@@ -1607,7 +1557,7 @@ mod github_tests {
         );
         let port: Arc<dyn WorktreePort> = Arc::new(GitWorktreeManager::new(&root));
         let sid = SessionId("child".into());
-        let lease = prepare_github_worktree(port.clone(), sid.clone(), "Org/Repo", None)
+        let lease = prepare_github_worktree(port.clone(), sid.clone(), "Org/Repo", None, None)
             .await
             .unwrap();
         assert_eq!(lease.base_branch.as_deref(), Some("trunk"));
@@ -1616,10 +1566,16 @@ mod github_tests {
             port.resolve_session_worktree_path("github---Org---Repo", &sid)
                 .unwrap()
         );
-        let err = prepare_github_worktree(port, SessionId("next".into()), "Org/Repo", Some("main"))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, "BRANCH_NOT_FOUND");
+        let err = prepare_github_worktree(
+            port,
+            SessionId("next".into()),
+            "Org/Repo",
+            Some("main"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message().contains("BRANCH_NOT_FOUND"));
     }
 
     #[test]

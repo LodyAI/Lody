@@ -123,6 +123,26 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       userId,
       cliToken,
       durableStreamsUpstreamUrl: rrOrigin,
+      hooks: {
+        convex: (name, args: any) =>
+          name === 'github:listWorkspaceRepositoriesForCliToken' &&
+          args.workspaceId === wsId &&
+          args.requesterUserId === userId &&
+          args.enabledOnly === true
+            ? {
+                valid: true,
+                repositories: [
+                  {
+                    id: 1,
+                    name: 'Example',
+                    fullName: 'Fixture/Example',
+                    private: false,
+                    defaultBranch: 'main',
+                  },
+                ],
+              }
+            : undefined,
+      },
       onAuthorizeDsRequest: ({ authorization }) => {
         if (armOne401 && authorization === 'Bearer parity-cloud-streams-token') {
           armOne401 = false;
@@ -165,6 +185,24 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
 
     const tmpRoot = fs.mkdtempSync('/tmp/lp-');
     preservedTmpRoot = tmpRoot;
+    const repoDir = createGitFixtureRepo(tmpRoot);
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    git(repoDir, 'checkout', '-q', 'feature/parity');
+    git(
+      repoDir,
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=test@example.invalid',
+      '-c',
+      'commit.gpgsign=false',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'feature only'
+    );
+    git(repoDir, 'checkout', '-q', 'main');
     const acpEventLog = path.join(tmpRoot, 'scripted-acp.events.jsonl');
     const remoteMfFlock = new Flock('remote-rr-mf');
     const remoteMfUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
@@ -200,7 +238,16 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
         LODY_SERVER_URL: fakeCloud.baseUrl,
         LODY_LORO_STREAMS_WS_ENABLED: 'false',
       },
-      beforeStart: ({ dataDir }) => {
+      beforeStart: ({ dataDir, homeDir }) => {
+        git(
+          homeDir,
+          'config',
+          '--file',
+          '.gitconfig',
+          'url.' + repoDir + '.insteadOf',
+          'https://github.com/fixture/example.git'
+        );
+        git(homeDir, 'config', '--file', '.gitconfig', 'protocol.https.allow', 'never');
         fs.writeFileSync(path.join(dataDir, 'machine-id'), `${machineId}\n`);
         fs.writeFileSync(
           path.join(dataDir, 'credentials.json'),
@@ -239,7 +286,6 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     );
     assert.equal(remoteMetaFlock.get(['m', machineRoomId, 'name']), 'SelfhostRrMachine');
 
-    const repoDir = createGitFixtureRepo(daemon.tmpRoot);
     const addProjectRes = await daemon.projectControl({
       type: 'local-project/add',
       machineId,
@@ -399,6 +445,70 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       'expected durable session stream writes proxied to rr'
     );
 
+    const ghId = crypto.randomUUID();
+    const ghDoc = new LoroDoc();
+    const ghUrl = fakeCloud.baseUrl + '/ds/lody/' + encodeURIComponent(wsId + ':s:' + ghId);
+    await ensureRrStream(ghUrl);
+    const ghStream = new LoroStreamsCrdt({
+      streamUrl: ghUrl,
+      adapter: createLoroDocAdapter(ghDoc),
+      auth: remoteAuth,
+    });
+    try {
+      await ghStream.join();
+      appendSessionUserTurn(ghDoc, ghId, 'gh-edit', '[SCRIPTED:EDIT:proof.txt:worktree]', {
+        userId,
+        agentType,
+      });
+      await ghStream.syncBarrier?.();
+      const room = 'session-' + ghId;
+      remoteMetaFlock.set(['e', room], true);
+      for (const [key, value] of Object.entries({
+        id: ghId,
+        machineId,
+        userId,
+        cliType: 'custom',
+        agentType,
+        agentConfigId: 'cfg-rr-scripted',
+        createdAt: new Date().toISOString(),
+        status: { type: 'initializing' },
+        historyBackend: 'loro',
+        latestUserMsgId: 'gh-edit',
+        project: { kind: 'github', repoFullName: 'Fixture/Example', branch: 'feature/parity' },
+      }))
+        remoteMetaFlock.set(['m', room, key], value);
+      await remoteMetaCrdt.syncBarrier?.();
+      const wt = path.join(
+        daemon.dataDir,
+        'repos',
+        'github---fixture---example',
+        'worktrees',
+        ghId
+      );
+      await waitUntil(
+        () =>
+          (ghDoc.toJSON() as any).history?.find(
+            (entry: any) => entry.role === 'assistant' && entry.finished
+          ),
+        'GitHub turn completes via rr',
+        30000
+      );
+      assert.equal(fs.readFileSync(path.join(wt, 'proof.txt'), 'utf8'), 'worktree');
+      assert.equal(git(wt, 'rev-parse', 'HEAD'), git(repoDir, 'rev-parse', 'feature/parity'));
+      const branch = git(wt, 'branch', '--show-current');
+      assert.equal(branch, 'session/' + ghId.slice(0, 8));
+      await waitUntil(
+        () =>
+          remoteMetaFlock.get(['m', room, 'branchName']) === branch &&
+          remoteMetaFlock.get(['m', room, 'baseBranch']) === 'feature/parity' &&
+          remoteMetaFlock.get(['m', room, 'isWorktree']) === true,
+        'GitHub worktree metadata synced through rr',
+        15000
+      );
+    } finally {
+      await ghStream.close();
+    }
+
     const runJsonPath = path.join(daemon.dataDir, 'run', 'daemon.json');
     const savedDataDir = daemon.dataDir;
     const savedHomeDir = daemon.homeDir;
@@ -428,9 +538,50 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
         LODY_LORO_STREAMS_WS_ENABLED: 'false',
       },
     });
+    daemon = restarted;
     const restartHealth = await restarted.getHealthz(true);
     assert.equal(restartHealth.status, 200);
+    const workingDir = path.join(
+      savedDataDir,
+      'repos',
+      'github---fixture---example',
+      'worktrees',
+      ghId
+    );
+    const original = git(workingDir, 'rev-parse', 'HEAD');
+    fs.renameSync(repoDir, repoDir + '-offline');
+    const followUp = new LoroDoc();
+    const followStream = new LoroStreamsCrdt({
+      streamUrl: ghUrl,
+      adapter: createLoroDocAdapter(followUp),
+      auth: remoteAuth,
+    });
+    try {
+      await followStream.join();
+      appendSessionUserTurn(followUp, ghId, 'gh-reopen', '[SCRIPTED:EDIT:resume.txt:reopened]', {
+        userId,
+        agentType,
+      });
+      await followStream.syncBarrier?.();
+      remoteMetaFlock.set(['m', 'session-' + ghId, 'latestUserMsgId'], 'gh-reopen');
+      await remoteMetaCrdt.syncBarrier?.();
+      await waitUntil(
+        () =>
+          (followUp.toJSON() as any).history?.find(
+            (entry: any) =>
+              entry.role === 'assistant' && entry.userTurnId === 'gh-reopen' && entry.finished
+          ),
+        'GitHub resume after restart',
+        20000
+      );
+      assert.equal(git(workingDir, 'rev-parse', 'HEAD'), original);
+      assert.equal(fs.readFileSync(path.join(workingDir, 'proof.txt'), 'utf8'), 'worktree');
+      assert.equal(fs.readFileSync(path.join(workingDir, 'resume.txt'), 'utf8'), 'reopened');
+    } finally {
+      await followStream.close();
+    }
     const restartStop = await restarted.stop({ preserveTmp: true });
+    daemon = null;
     assert.equal(restartStop.exitCode, 0);
     assert.equal(
       fs.existsSync(runJsonPath),

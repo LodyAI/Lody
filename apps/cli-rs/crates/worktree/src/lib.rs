@@ -438,19 +438,7 @@ impl WorktreePort for GitWorktreeManager {
         session_id: &SessionId,
         base_branch: Option<&str>,
     ) -> PortResult<WorktreeLease> {
-        // A managed GitHub cache is identified by both its TS key and exact
-        // bare path. Ordinary local project roots never opt into cloning.
-        if let Some(parts) = project_id.0.strip_prefix("github---")
-            && let Some((owner, repo)) = parts.split_once("---")
-            && project_root == self.repos_root.join(&project_id.0).join("bare.git")
-        {
-            return self.prepare_github_worktree(
-                &format!("{owner}/{repo}"),
-                session_id,
-                base_branch,
-            );
-        }
-        self.acquire_worktree_inner(project_id, project_root, session_id, base_branch, None)
+        self.acquire_or_restore_worktree(project_id, project_root, session_id, base_branch, None)
     }
 
     fn acquire_or_restore_worktree(
@@ -461,6 +449,19 @@ impl WorktreePort for GitWorktreeManager {
         base_branch: Option<&str>,
         restore_branch_name: Option<&str>,
     ) -> PortResult<WorktreeLease> {
+        // A managed GitHub cache is identified by both its TS key and exact
+        // bare path. Ordinary local project roots never opt into cloning.
+        if let Some(parts) = project_id.0.strip_prefix("github---")
+            && let Some((owner, repo)) = parts.split_once("---")
+            && project_root == self.repos_root.join(&project_id.0).join("bare.git")
+        {
+            return self.prepare_or_restore_github_worktree(
+                &format!("{owner}/{repo}"),
+                session_id,
+                base_branch,
+                restore_branch_name,
+            );
+        }
         self.acquire_worktree_inner(
             project_id,
             project_root,

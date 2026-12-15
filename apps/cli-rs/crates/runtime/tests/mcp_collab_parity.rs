@@ -761,6 +761,19 @@ impl StubBackend {
 }
 
 impl BackendPort for StubBackend {
+    fn list_github_repositories(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _query: Option<&str>,
+        _limit: Option<usize>,
+    ) -> PortResult<Vec<lody_ports::backend::GithubRepository>> {
+        Ok(vec![lody_ports::backend::GithubRepository {
+            full_name: "Fixture/Example".into(),
+            default_branch: Some("trunk".into()),
+        }])
+    }
+
     fn profile(&self) -> &BackendProfile {
         &self.profile
     }
@@ -1325,6 +1338,56 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
     assert_eq!(icfg["modelId"], "gpt-5");
     assert_eq!(icfg["configOptionValues"]["reasoning_effort"], "high");
     assert_eq!(icfg["configOptionValues"]["plan_mode"], true);
+}
+
+#[tokio::test]
+async fn github_create_preserves_enabled_repo_and_base_for_local_and_remote_targets() {
+    let h = setup_harness(false, true).await;
+    let mut req = default_create_req(&h);
+    req.work_context = None;
+    req.agent_config_id = None;
+    req.items = Some(json!([
+       {"prompt":"Local", "agentConfigId":"cfg-local-1","workContext":{"kind":"github","repo":"fixture/example"}},
+       {"prompt":"Denied","agentConfigId":"cfg-local-1","workContext":{"kind":"github","repo":"fixture/exam"}}
+    ]));
+    let batch = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(batch["items"][1]["error"]["code"], "PROJECT_NOT_FOUND");
+    let sid = batch["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let meta = h
+        .caller_hub
+        .read_session_meta_entry(&h.ws, sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.repo_full_name.as_deref(), Some("Fixture/Example"));
+    assert_eq!(meta.project_branch.as_deref(), Some("trunk"));
+
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("github-remote".into());
+    req.prompt = Some("Remote".into());
+    req.machine_id = Some(h.remote_mid.0.clone());
+    req.agent_config_id = Some("cfg-remote-1".into());
+    req.work_context =
+        Some(json!({"kind":"github","repo":"Fixture/Example","branch":"feature/demo"}));
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let meta = h
+        .remote_hub
+        .read_session_meta_entry(&h.ws, sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.machine_id, h.remote_mid.0);
+    assert_eq!(meta.repo_full_name.as_deref(), Some("Fixture/Example"));
+    assert_eq!(meta.project_branch.as_deref(), Some("feature/demo"));
 }
 
 #[tokio::test]

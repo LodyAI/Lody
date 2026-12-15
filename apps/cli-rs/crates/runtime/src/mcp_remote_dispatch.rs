@@ -963,17 +963,17 @@ impl DaemonRuntime {
                 }
                 (Some(Value::Object(proj_map)), Some(pid.to_string()))
             }
-            Some("github") => {
-                return Err(err_struct(
-                    "UNSUPPORTED",
-                    "workContext.kind='github' is not supported yet",
-                    false,
-                ));
-            }
+            Some("github") => (
+                Some(
+                    self.resolve_github_project(workspace_id, requester_uid, wc_obj)
+                        .await?,
+                ),
+                None,
+            ),
             _ => {
                 return Err(err_struct(
                     "INVALID_INPUT",
-                    "workContext.kind must be 'chat' or 'local'",
+                    "workContext.kind must be 'chat', 'local' or 'github'",
                     false,
                 ));
             }

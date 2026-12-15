@@ -992,7 +992,7 @@ impl DaemonRuntime {
                     false,
                 ));
             }
-            if wc_kind == Some("local")
+            if matches!(wc_kind, Some("local" | "github"))
                 || wc_obj.get("projectId").is_some_and(|v| !v.is_null())
                 || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
                 || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
@@ -1000,7 +1000,7 @@ impl DaemonRuntime {
             {
                 return Err(err_struct(
                     "INVALID_INPUT",
-                    "useCurrentSessionAsParent=true cannot be combined with local projectId, worktree, or branch",
+                    "useCurrentSessionAsParent=true cannot be combined with a project, worktree, or branch",
                     false,
                 ));
             }
@@ -1152,17 +1152,14 @@ impl DaemonRuntime {
                     }
                     Some(Value::Object(proj_map))
                 }
-                Some("github") => {
-                    return Err(err_struct(
-                        "UNSUPPORTED",
-                        "workContext.kind='github' is not supported in local orchestration",
-                        false,
-                    ));
-                }
+                Some("github") => Some(
+                    self.resolve_github_project(&item_req.workspace_id, requester_uid, wc_obj)
+                        .await?,
+                ),
                 _ => {
                     return Err(err_struct(
                         "INVALID_INPUT",
-                        "workContext.kind must be 'chat' or 'local'",
+                        "workContext.kind must be 'chat', 'local' or 'github'",
                         false,
                     ));
                 }

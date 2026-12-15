@@ -117,6 +117,113 @@ async fn resolve_local_project_root_for_meta(
     Ok(None)
 }
 
+fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedLoroWorkdir {
+    let persist_is_worktree = !meta.is_worktree;
+    let persist_branch_name = meta
+        .branch_name
+        .is_none()
+        .then(|| lease.branch_name.clone());
+    let persist_base_branch = meta
+        .base_branch
+        .is_none()
+        .then(|| lease.base_branch.clone())
+        .flatten();
+    let cwd = lease.worktree_path.clone();
+    ResolvedLoroWorkdir {
+        cwd,
+        worktree_lease: Some(lease),
+        persist_is_worktree,
+        persist_branch_name,
+        persist_base_branch,
+    }
+}
+
+async fn authorize_github_checkout(
+    deps: &DaemonDependencies,
+    workspace_id: &WorkspaceId,
+    meta: &LoroMetaSessionInfo,
+    repo: &str,
+) -> PortResult<()> {
+    let backend = deps
+        .backend
+        .clone()
+        .ok_or_else(|| PortError::capability_unavailable("githubRepositoryCatalog"))?;
+    let owner = meta
+        .owner_user_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            PortError::with_code(
+                ErrorCode::WorkdirUnavailable,
+                "Missing GitHub session owner",
+            )
+        })?;
+    let ws = workspace_id.clone();
+    let name = repo.to_owned();
+    let enabled = tokio::task::spawn_blocking(move || {
+        backend.list_github_repositories(&ws, &lody_ports::UserId(owner), Some(&name), None)
+    })
+    .await
+    .map_err(|_| {
+        PortError::with_code(ErrorCode::WorkdirUnavailable, "GitHub catalog task failed")
+    })??;
+    if !enabled
+        .iter()
+        .any(|row| row.full_name.eq_ignore_ascii_case(repo))
+    {
+        return Err(PortError::with_code(
+            ErrorCode::WorkdirUnavailable,
+            "GitHub repository unavailable in this workspace",
+        ));
+    }
+    Ok(())
+}
+
+/// Admission is checked on the execution machine before the first fetch.
+/// Both read-only lookups and resuming a checkout must work without GitHub.
+pub(crate) async fn prepare_github_worktree(
+    port: Arc<dyn lody_ports::WorktreePort>,
+    session: SessionId,
+    repo: &str,
+    branch: Option<&str>,
+    restore: Option<&str>,
+) -> PortResult<WorktreeLease> {
+    let id = LocalProjectId(github_cache_key(repo)?);
+    let wt = port.resolve_session_worktree_path(&id.0, &session)?;
+    let bare = wt
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            PortError::with_code(
+                ErrorCode::WorkdirUnavailable,
+                "Invalid managed worktree path",
+            )
+        })?
+        .join("bare.git");
+    let base = branch.filter(|b| *b != "HEAD").map(str::to_owned);
+    let saved = restore.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        port.acquire_or_restore_worktree(&id, &bare, &session, base.as_deref(), saved.as_deref())
+    })
+    .await
+    .map_err(|_| {
+        PortError::with_code(ErrorCode::WorkdirUnavailable, "GitHub worktree task failed")
+    })?
+}
+
+fn github_cache_key(repo: &str) -> PortResult<String> {
+    if !lody_ports::backend::GithubRepository::valid_full_name(repo) {
+        return Err(PortError::with_code(
+            ErrorCode::WorkdirUnavailable,
+            "Invalid GitHub repository name",
+        ));
+    }
+    Ok(format!(
+        "github---{}",
+        repo.to_ascii_lowercase().replace('/', "---")
+    ))
+}
+
 pub(crate) async fn resolve_loro_session_workdir(
     deps: &Arc<DaemonDependencies>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
@@ -339,34 +446,32 @@ async fn resolve_loro_session_workdir_inner(
         })?
         .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
 
-        let persist_is_worktree = !meta.is_worktree;
-        let persist_branch_name = meta
-            .branch_name
-            .is_none()
-            .then(|| lease.branch_name.clone());
-        let persist_base_branch = meta
-            .base_branch
-            .is_none()
-            .then(|| lease.base_branch.clone())
-            .flatten();
-        let cwd = lease.worktree_path.clone();
-        return Ok(ResolvedLoroWorkdir {
-            cwd,
-            worktree_lease: Some(lease),
-            persist_is_worktree,
-            persist_branch_name,
-            persist_base_branch,
-        });
+        return Ok(resolved_lease(meta, lease));
     }
 
     if let Some(repo) = &meta.repo_full_name {
-        let sanitized_repo = repo.trim().replace('/', "---");
-        let safe_repo = sanitize_safe_id_segment(&sanitized_repo, "repo_full_name")?;
-        let repo_key = format!("github---{safe_repo}");
+        let repo_key = github_cache_key(repo)?;
         let wt = deps
             .worktree
             .resolve_session_worktree_path(&repo_key, &sid)
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
+        if create_worktree_if_missing {
+            if !wt.is_dir() {
+                authorize_github_checkout(deps, workspace_id, meta, repo).await?;
+            }
+            let lease = prepare_github_worktree(
+                Arc::clone(&deps.worktree),
+                sid,
+                repo,
+                meta.project_branch
+                    .as_deref()
+                    .or(meta.base_branch.as_deref()),
+                meta.branch_name.as_deref(),
+            )
+            .await
+            .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
+            return Ok(resolved_lease(meta, lease));
+        }
         if wt.is_dir() {
             return Ok(ResolvedLoroWorkdir {
                 cwd: wt,

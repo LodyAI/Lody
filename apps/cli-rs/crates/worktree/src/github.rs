@@ -95,11 +95,22 @@ impl GitWorktreeManager {
         session: &SessionId,
         branch: Option<&str>,
     ) -> PortResult<WorktreeLease> {
+        self.prepare_or_restore_github_worktree(repo, session, branch, None)
+    }
+
+    pub(super) fn prepare_or_restore_github_worktree(
+        &self,
+        repo: &str,
+        session: &SessionId,
+        branch: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
         self.prepare_from_origin(
             repo,
             session,
             branch,
             &format!("https://github.com/{repo}.git"),
+            restore,
         )
     }
 
@@ -109,6 +120,7 @@ impl GitWorktreeManager {
         session: &SessionId,
         branch: Option<&str>,
         origin: &str,
+        restore: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         let sid = &session.0;
         if !GithubRepository::valid_full_name(repo)
@@ -126,19 +138,20 @@ impl GitWorktreeManager {
                 "Invalid GitHub repository or session ID",
             ));
         }
-        if let Some(name) = branch
-            && (name.starts_with('-')
+        for name in branch.into_iter().chain(restore) {
+            if name.starts_with('-')
                 || name == "HEAD"
                 || git(
                     Path::new("."),
                     &["check-ref-format", &format!("refs/heads/{name}")],
                 )
-                .is_err())
-        {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "Invalid GitHub branch",
-            ));
+                .is_err()
+            {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Invalid GitHub branch",
+                ));
+            }
         }
         let project_id = LocalProjectId(format!(
             "github---{}",
@@ -208,6 +221,21 @@ impl GitWorktreeManager {
                     "+refs/heads/*:refs/remotes/origin/*",
                 ],
             )?;
+        }
+        // A restored session owns its local commits. Never silently cut a new
+        // branch from origin if its persisted branch has disappeared.
+        if let Some(saved) = restore {
+            if !super::branch_exists(&bare, saved)? {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "Session restore branch not found",
+                ));
+            }
+            let path = wt.to_str().ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "Invalid worktree path")
+            })?;
+            git(&bare, &["worktree", "add", "--", path, saved])?;
+            return Ok(lease(saved.to_owned(), branch.map(str::to_owned)));
         }
         // Only refresh remote-tracking refs. An old cached branch cannot prove
         // that a requested base still exists on origin.
@@ -313,6 +341,7 @@ mod tests {
                 &SessionId(sid.into()),
                 branch,
                 origin.to_str().unwrap(),
+                None,
             )
         };
         let first = prepare("12345678-a", None).unwrap();
@@ -336,7 +365,25 @@ mod tests {
         assert_eq!(missing.kind(), PortErrorKind::NotFound);
         assert!(missing.message().starts_with("BRANCH_NOT_FOUND"));
         assert!(!cache.join("worktrees/third").exists());
+        run(
+            &cache.join("bare.git"),
+            &["worktree", "remove", second.worktree_path.to_str().unwrap()],
+        );
         fs::rename(&origin, root.join("offline")).unwrap();
+        let restored = manager
+            .prepare_from_origin(
+                "Org/Repo",
+                &second.session_id,
+                Some("feature/test"),
+                origin.to_str().unwrap(),
+                Some(&second.branch_name),
+            )
+            .unwrap();
+        assert_eq!(restored, second);
+        assert_eq!(
+            fs::read_to_string(restored.worktree_path.join("state")).unwrap(),
+            "feature"
+        );
         fs::write(first.worktree_path.join("state"), "dirty").unwrap();
         let reopened = prepare("12345678-a", Some("trunk")).unwrap();
         assert_eq!(reopened, first);
@@ -361,7 +408,7 @@ mod tests {
             ("org/repo", "sid", Some("topic~1")),
         ] {
             let err = manager
-                .prepare_from_origin(repo, &SessionId(sid.into()), branch, "unused")
+                .prepare_from_origin(repo, &SessionId(sid.into()), branch, "unused", None)
                 .unwrap_err();
             assert_eq!(err.kind(), PortErrorKind::InvalidInput);
         }

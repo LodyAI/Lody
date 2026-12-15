@@ -21,6 +21,16 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## GitHub session worktrees
+
+The connected daemon checks the workspace repository catalog before preparing a
+missing checkout on the execution machine. It uses non-interactive host Git
+access to HTTPS GitHub remotes. A private repository requires working host Git
+credentials. Each new session gets its own branch based on the requested remote
+branch. Reopening an existing checkout preserves local edits without fetching.
+If only the checkout was removed, recovery uses the recorded branch and fails
+when it is gone instead of silently starting over.
+
 ## Experimental cloud provider management
 
 The connected daemon publishes resource samples in machine presence and handles

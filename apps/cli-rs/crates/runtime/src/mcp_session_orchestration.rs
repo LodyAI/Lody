@@ -1134,7 +1134,7 @@ impl DaemonRuntime {
                     false,
                 ));
             }
-            if wc_kind == Some("local")
+            if matches!(wc_kind, Some("local" | "github"))
                 || wc_obj.get("projectId").is_some_and(|v| !v.is_null())
                 || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
                 || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
@@ -1142,7 +1142,7 @@ impl DaemonRuntime {
             {
                 return Ok(err_resp(
                     "INVALID_INPUT",
-                    "useCurrentSessionAsParent=true cannot be combined with local projectId, worktree, or branch",
+                    "useCurrentSessionAsParent=true cannot be combined with a project, worktree, or branch",
                     false,
                 ));
             }
@@ -1502,17 +1502,24 @@ impl DaemonRuntime {
                     }
                     Some(Value::Object(proj_map))
                 }
-                Some("github") => {
-                    return Ok(err_resp(
-                        "UNSUPPORTED",
-                        "workContext.kind='github' is not supported in local orchestration",
-                        false,
-                    ));
-                }
+                Some("github") => match self
+                    .resolve_github_project(&req.workspace_id, &requester_uid, wc_obj)
+                    .await
+                {
+                    Ok(project) => Some(project),
+                    Err(error) => {
+                        if deferred_retry_mismatch && is_target_selector_lookup_error(&error) {
+                            return Ok(reused_operation_error(&operation_id));
+                        }
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error },
+                        ));
+                    }
+                },
                 _ => {
                     return Ok(err_resp(
                         "INVALID_INPUT",
-                        "workContext.kind must be 'chat' or 'local'",
+                        "workContext.kind must be 'chat', 'local' or 'github'",
                         false,
                     ));
                 }

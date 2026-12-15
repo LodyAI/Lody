@@ -1291,6 +1291,17 @@ impl lody_ports::BackendPort for CloudAttachmentBackendWrapper {
         self.inner.capabilities()
     }
 
+    fn list_github_repositories(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &lody_ports::UserId,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> PortResult<Vec<lody_ports::backend::GithubRepository>> {
+        self.inner
+            .list_github_repositories(workspace, requester, query, limit)
+    }
+
     fn control_plane(&self) -> &dyn lody_ports::ControlPlanePort {
         self.inner.control_plane()
     }
