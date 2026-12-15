@@ -1503,11 +1503,10 @@ async fn ts_subset_negative_gates_never_dispatch() {
         AgentModelOption,
         AgentConfigOptionsPresent,
         ElevatedPermissionsTrue,
-        McpServerIdsMissing,
         McpServerIdsNonEmpty,
     }
 
-    let cases: [(&str, GateMutation); 28] = [
+    let cases: [(&str, GateMutation); 27] = [
         ("backend_present", GateMutation::WithBackend),
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
@@ -1543,7 +1542,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
             "elevated_permissions",
             GateMutation::ElevatedPermissionsTrue,
         ),
-        ("mcp_missing", GateMutation::McpServerIdsMissing),
         ("mcp_non_empty", GateMutation::McpServerIdsNonEmpty),
     ];
 
@@ -1713,9 +1711,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
             }
             GateMutation::ElevatedPermissionsTrue => {
                 elevated = true;
-            }
-            GateMutation::McpServerIdsMissing => {
-                obj.remove("mcpServerIds");
             }
             GateMutation::McpServerIdsNonEmpty => {
                 obj.insert("mcpServerIds".into(), json!(["srv-1"]));

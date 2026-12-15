@@ -4,7 +4,7 @@ use crate::schedules::{
     json_as_i64, json_as_u64, json_values_canonically_equal, non_empty_str, parse_ts_registry_row,
     parse_ts_schedule_doc, parse_ts_scheduled_message_prompt, schedule_doc_room,
     schedule_registry_room, trimmed_non_empty_str, ts_definition_fingerprint,
-    ts_doc_matches_registry_row, verify_pure_local_ts_origin, write_canonical_json,
+    ts_doc_matches_registry_row, verify_plaintext_ts_origin, write_canonical_json,
 };
 use crate::session_read::read_session_meta_fields_map;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -1460,7 +1460,7 @@ impl EngineScheduleRepo {
                 }
                 return Ok(());
             }
-            verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+            verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
             let created_at = doc
                 .definition_obj
                 .get("createdAt")
@@ -1497,7 +1497,7 @@ impl EngineScheduleRepo {
             ));
         }
 
-        verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+        verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
         let now_ms = self.now_pause_timestamp_ms(0);
         let active_from = parsed.once_at_ms.unwrap_or(now_ms);
         let def_map = parsed.build_definition_map(
@@ -1827,7 +1827,7 @@ impl EngineScheduleRepo {
             doc.definition_obj.contains_key("mcpServerIds"),
         );
         self.verify_local_machine_target(workspace_id, author, &doc.machine_id, min_proto)?;
-        verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+        verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
         self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
         if self.is_activation_import_fenced(workspace_id, &row.schedule_id, &doc.activation_id)? {
             return Err(PortError::new(
@@ -1998,7 +1998,7 @@ impl EngineScheduleRepo {
             return Ok(false);
         }
 
-        verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+        verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
         self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
         if self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)? {
             return Err(PortError::new(
