@@ -966,6 +966,20 @@ impl DaemonRuntime {
         caller: &VerifiedPrincipal,
         req: McpSessionManageRequest,
     ) -> PortResult<AppResponse> {
+        if matches!(req.action, McpSessionManageAction::Share { .. })
+            && (!crate::remote_sync_runner::is_cloud_workspace_id(&req.workspace_id)
+                || self
+                    .deps
+                    .backend
+                    .as_ref()
+                    .is_none_or(|b| !share::enabled(b.profile())))
+        {
+            return Ok(err_resp(
+                "INTERNAL_ERROR",
+                "Sharing is unavailable on this platform",
+                false,
+            ));
+        }
         let (requester_uid, dp, metas, raw_fields, _active_tid, _depth) = match self
             .resolve_invoking_state_with_collab_check(
                 caller,
@@ -987,6 +1001,162 @@ impl DaemonRuntime {
             .collect();
 
         match req.action {
+            McpSessionManageAction::WithdrawInput {
+                session_id,
+                user_turn_id,
+            } => {
+                // On a shared machine a Session owner need not be the driving human.
+                let active = crate::invocation_context::resolve_active_invocation_context(
+                    self,
+                    caller,
+                    &req.workspace_id,
+                    &req.invoking_session_id,
+                )?;
+                let requester_uid = match active {
+                    Some(ctx) if !ctx.requester_user_id.trim().is_empty() => {
+                        UserId(ctx.requester_user_id)
+                    }
+                    None if !self.is_connected_composition() => requester_uid,
+                    _ => {
+                        return Ok(err_resp(
+                            "SESSION_NOT_ACTIVE",
+                            "Withdrawal requires an active turn",
+                            false,
+                        ));
+                    }
+                };
+                let sid = match self.resolve_session_selector(
+                    Some(&session_id),
+                    &req.workspace_id,
+                    &req.invoking_session_id,
+                    &requester_uid,
+                    &metas,
+                ) {
+                    Ok(id) => id,
+                    Err(err) => return Ok(mcp_outcome_err(err)),
+                };
+                let Some(meta) = metas.get(&sid) else {
+                    return Ok(err_resp(
+                        "SESSION_NOT_FOUND",
+                        "Target session not found",
+                        false,
+                    ));
+                };
+                if let Err(err) = self.assert_session_manage_access(
+                    &req.workspace_id,
+                    &requester_uid,
+                    meta,
+                    &machines_by_id,
+                ) {
+                    return Ok(mcp_outcome_err(err));
+                }
+                if meta.archived {
+                    return Ok(err_resp(
+                        "SESSION_ARCHIVED",
+                        "Target session is archived",
+                        false,
+                    ));
+                }
+                let mut response = json!({
+                    "type":"session/withdraw-input_response","sessionId":sid,"userTurnId":user_turn_id,
+                });
+                // Only the executing machine can serialize withdrawal against dispatch.
+                if meta.machine_id != self.deps.machine_id.0 {
+                    response["outcome"] = json!("error");
+                    response["error"] =
+                        json!("Update the target machine daemon to withdraw queued inputs");
+                } else {
+                    let (outcome, changed) = withdraw_input(
+                        dp.as_ref(),
+                        &req.workspace_id,
+                        meta,
+                        &req.invoking_session_id,
+                        &user_turn_id,
+                    )?;
+                    response["outcome"] = json!(outcome);
+                    if let Some(room) = changed
+                        && let Some(sink) = self.push_sink_slot.read().clone()
+                    {
+                        sink.notify_room_updated(&req.workspace_id.0, room);
+                    }
+                }
+                Ok(ok_json(response))
+            }
+            McpSessionManageAction::Share {
+                request_id,
+                purpose,
+                session_ids,
+            } => {
+                let Some(backend) = &self.deps.backend else {
+                    return Ok(err_resp(
+                        "INTERNAL_ERROR",
+                        "Sharing is unavailable on this platform",
+                        false,
+                    ));
+                };
+                let Some(active) = crate::invocation_context::resolve_active_invocation_context(
+                    self,
+                    caller,
+                    &req.workspace_id,
+                    &req.invoking_session_id,
+                )?
+                else {
+                    return Ok(err_resp(
+                        "SESSION_NOT_ACTIVE",
+                        "Sharing requires an active turn",
+                        false,
+                    ));
+                };
+                if active.requester_user_id != requester_uid.0
+                    || backend.control_plane().authenticated_user_id()?.as_ref()
+                        != Some(&requester_uid)
+                {
+                    return Ok(err_resp(
+                        "INTERNAL_ERROR",
+                        "MCP sharing requires the active user and CLI signed-in account to match. Use a machine signed in to your account, or share manually in the app.",
+                        false,
+                    ));
+                }
+                for id in &session_ids {
+                    let Some(meta) = metas.get(id) else {
+                        return Ok(err_resp(
+                            "SESSION_NOT_FOUND",
+                            "Target session not found",
+                            false,
+                        ));
+                    };
+                    if let Err(error) = self.authorize_session_history_read(
+                        &req.workspace_id,
+                        &requester_uid,
+                        meta,
+                        &metas,
+                    ) {
+                        return Ok(mcp_outcome_err(error));
+                    }
+                }
+                let Some(dir) = self.project_catalog_data_dir.as_deref() else {
+                    return Ok(err_resp(
+                        "INTERNAL_ERROR",
+                        "Sharing is unavailable on this platform",
+                        false,
+                    ));
+                };
+                let intent = share::Intent {
+                    workspace_id: req.workspace_id.0,
+                    requester_user_id: requester_uid.0,
+                    source_session_id: req.invoking_session_id.0,
+                    source_turn_id: active.source_turn_id,
+                    request_id,
+                    purpose,
+                    session_ids,
+                };
+                Ok(
+                    match Box::pin(share::request(backend.profile(), dir, intent)).await {
+                        Ok(result) => ok_json(result),
+                        Err(error) => mcp_outcome_err(error),
+                    },
+                )
+            }
             McpSessionManageAction::RenameSingle { session_id, title } => {
                 let resolved_sid = match self.resolve_session_selector(
                     session_id.as_deref(),
@@ -1631,5 +1801,709 @@ impl DaemonRuntime {
             }));
         }
         items
+    }
+}
+
+/// Match the stored sender before the status check, including retries. The storage
+/// write rechecks the row stamp, pending status, machine and processing pointer.
+fn withdraw_input(
+    dp: &dyn DataPlaneSyncPort,
+    workspace: &WorkspaceId,
+    meta: &NormalizedSessionMeta,
+    sender: &SessionId,
+    tid: &str,
+) -> PortResult<(&'static str, Option<DataPlaneRoom>)> {
+    let roost = meta.history_backend.as_deref() == Some("roost");
+    let row = if roost {
+        dp.roost_read_raw_entries(workspace, &meta.id)?
+            .into_iter()
+            .rev()
+            .find(|row| row["id"] == tid)
+    } else {
+        dp.read_loro_session_history_entry(workspace, &meta.id, tid)?
+    };
+    let Some(row) = row.filter(|row| row["role"] == "user") else {
+        return Ok(("not_found", None));
+    };
+    if row["author"]["kind"] != "agent" || row["author"]["sessionId"] != sender.0 {
+        return Ok(("not_owner", None));
+    }
+    match row["status"].as_str() {
+        Some("canceled") => return Ok(("already_withdrawn", None)),
+        Some("pending" | "seen") => {}
+        _ => return Ok(("already_started", None)),
+    }
+    let changed = dp.repair_user_turn_status_if_matches(
+        workspace,
+        &meta.id,
+        &lody_ports::LoroUserTurnStatusRepair {
+            turn_id: tid.into(),
+            target_status: "canceled".into(),
+            mark_read: false,
+            expected_machine_id: meta.machine_id.clone(),
+            fallback_is_roost: roost,
+            expected_row_status: row["status"].as_str().map(str::to_owned),
+            exact_row_status: true,
+            expected_turn_stamp: row.get("timestamp").cloned(),
+            check_turn_stamp: true,
+        },
+    )?;
+    if !changed.applied {
+        return Ok(("already_started", None));
+    }
+    let room = if changed.is_roost {
+        DataPlaneRoom::RoostStream {
+            session_id: meta.id.clone(),
+        }
+    } else {
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", meta.id),
+        }
+    };
+    Ok(("withdrawn", Some(room)))
+}
+
+/// The agent submits an intent only. The signed-in user's client owns approval
+/// and publication. The server never receives the private delivery keys.
+mod share {
+    use super::{McpStructuredError, Path, Url, Value, err_struct, json};
+    use lody_core::e2ee::open_xwing_sealed_box;
+    use lody_ports::BackendProfile;
+    use loro_e2ee_core::xwing_hpke::XWingSecretSeed;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::{fs, io::Write, process::Stdio, time::Duration};
+    use tokio::io::AsyncWriteExt;
+    use zeroize::Zeroizing;
+
+    type Result<T> = std::result::Result<T, McpStructuredError>;
+    fn invalid() -> McpStructuredError {
+        err_struct("INTERNAL_ERROR", "Share delivery unavailable", false)
+    }
+    fn unavailable() -> McpStructuredError {
+        err_struct(
+            "INTERNAL_ERROR",
+            "Sharing is unavailable on this platform",
+            false,
+        )
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct Intent {
+        pub workspace_id: String,
+        pub source_session_id: String,
+        pub requester_user_id: String,
+        pub source_turn_id: String,
+        pub request_id: String,
+        pub purpose: String,
+        pub session_ids: Vec<String>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Key {
+        public_key: String,
+        private_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        xwing_public_key: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        xwing_seed: Option<String>,
+    }
+    impl Drop for Key {
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            self.private_key.zeroize();
+            self.xwing_seed.zeroize();
+        }
+    }
+    fn is_hex(s: &str, n: usize) -> bool {
+        s.len() == n
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }
+
+    /// No PATH lookup or inherited configuration. Keys travel through pipes only.
+    async fn openssl(args: &[&str], input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if !cfg!(unix) {
+            return Err(unavailable());
+        }
+        let mut child = tokio::process::Command::new("/usr/bin/openssl")
+            .env_clear()
+            .current_dir("/")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| unavailable())?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stdin = child.stdin.take().ok_or_else(invalid)?;
+            stdin.write_all(input).await.map_err(|_| invalid())?;
+            drop(stdin);
+            let out = child.wait_with_output().await.map_err(|_| invalid())?;
+            if !out.status.success() {
+                return Err(invalid());
+            }
+            Ok(Zeroizing::new(out.stdout))
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    async fn generate_key() -> Result<Key> {
+        let pem = openssl(
+            &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ],
+            &[],
+        )
+        .await?;
+        let private = openssl(&["pkcs8", "-topk8", "-nocrypt", "-outform", "DER"], &pem).await?;
+        let public = openssl(&["pkey", "-pubout", "-outform", "DER"], &pem).await?;
+        let seed = openssl(&["rand", "32"], &[]).await?;
+        let secret =
+            XWingSecretSeed::from_bytes(seed.as_slice().try_into().map_err(|_| invalid())?);
+        let pk = secret.derive_public_key().map_err(|_| invalid())?;
+        Ok(Key {
+            public_key: hex::encode(&*public),
+            private_key: hex::encode(&*private),
+            xwing_seed: Some(hex::encode(&*seed)),
+            xwing_public_key: Some(hex::encode(pk)),
+        })
+    }
+
+    fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|_| invalid())?;
+        if file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            drop(file);
+            fs::remove_file(path).map_err(|_| invalid())?;
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    // Identical scope and file encoding to the TS CLI. Never replace an existing
+    // key, even after an interrupted submission or concurrent first request.
+    async fn load_key(dir: &Path, intent: &Intent) -> Result<Key> {
+        let scope = json!([
+            intent.requester_user_id,
+            intent.workspace_id,
+            intent.requester_user_id,
+            intent.source_session_id,
+            intent.request_id
+        ]);
+        let path = dir.join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(scope.to_string().as_bytes()))
+        ));
+        if !path.try_exists().map_err(|_| invalid())? {
+            let mut opts = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                opts.mode(0o700);
+            }
+            opts.recursive(true).create(dir).map_err(|_| invalid())?;
+            let key = generate_key().await?;
+            let tmp = dir.join(uuid::Uuid::new_v4().to_string());
+            let bytes = Zeroizing::new(serde_json::to_vec(&key).map_err(|_| invalid())?);
+            write_exclusive(&tmp, &bytes)?;
+            let linked = fs::hard_link(&tmp, &path);
+            fs::remove_file(tmp).map_err(|_| invalid())?;
+            if let Err(e) = linked
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(invalid());
+            }
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(|_| invalid())?;
+        if !metadata.is_file() || metadata.len() > 16384 {
+            return Err(invalid());
+        }
+        let bytes = Zeroizing::new(fs::read(path).map_err(|_| invalid())?);
+        let key: Key = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if !is_hex(&key.public_key, 588)
+            || !(2000..=8192).contains(&key.private_key.len())
+            || !is_hex(&key.private_key, key.private_key.len())
+        {
+            return Err(invalid());
+        }
+        match (&key.xwing_public_key, &key.xwing_seed) {
+            (None, None) => {}
+            (Some(pk), Some(seed)) if is_hex(pk, 2432) && is_hex(seed, 64) => {}
+            _ => return Err(invalid()),
+        }
+        Ok(key)
+    }
+
+    async fn delivery_url(dir: &Path, key: &Key, outcome: &Value) -> Result<String> {
+        let envelope = &outcome["delivery"];
+        let origin = envelope["origin"]
+            .as_str()
+            .filter(|s| s.len() <= 2048 && !s.contains(['?', '#']))
+            .ok_or_else(invalid)?;
+        let url = Url::parse(origin).map_err(|_| invalid())?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || !(url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        {
+            return Err(invalid());
+        }
+        let id = outcome["shareId"]
+            .as_str()
+            .filter(|id| {
+                (1..=128).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            .ok_or_else(invalid)?;
+        let request = &outcome["shareRequestId"];
+        let plaintext = match envelope["version"].as_u64() {
+            Some(2) => {
+                let seed = key.xwing_seed.as_ref().ok_or_else(invalid)?;
+                let seed = Zeroizing::new(hex::decode(seed).map_err(|_| invalid())?);
+                let sealed = envelope["sealed"]
+                    .as_str()
+                    .filter(|v| is_hex(v, 2496))
+                    .ok_or_else(invalid)?;
+                let aad = json!(["lody-share-delivery-v2", request, origin]).to_string();
+                open_xwing_sealed_box(
+                    seed.as_slice().try_into().map_err(|_| invalid())?,
+                    b"lody-share-delivery/v2\0",
+                    aad.as_bytes(),
+                    &hex::decode(sealed).map_err(|_| invalid())?,
+                )
+                .map_err(|_| invalid())?
+            }
+            Some(1) => {
+                let cipher = envelope["ciphertext"]
+                    .as_str()
+                    .filter(|v| is_hex(v, 512))
+                    .ok_or_else(invalid)?;
+                let label =
+                    hex::encode(json!(["lody-share-delivery-v1", request, origin]).to_string());
+                let private = Zeroizing::new(hex::decode(&key.private_key).map_err(|_| invalid())?);
+                // LibreSSL pkeyutl expects PEM on stdin even with -keyform DER.
+                let pem = openssl(&["pkcs8", "-inform", "DER", "-nocrypt"], &private).await?;
+                let tmp = dir.join(uuid::Uuid::new_v4().to_string());
+                let path = tmp.to_str().ok_or_else(invalid)?;
+                write_exclusive(&tmp, &hex::decode(cipher).map_err(|_| invalid())?)?;
+                let result = openssl(
+                    &[
+                        "pkeyutl",
+                        "-decrypt",
+                        "-inkey",
+                        "/dev/stdin",
+                        "-in",
+                        path,
+                        "-pkeyopt",
+                        "rsa_padding_mode:oaep",
+                        "-pkeyopt",
+                        "rsa_oaep_md:sha256",
+                        "-pkeyopt",
+                        "rsa_mgf1_md:sha256",
+                        "-pkeyopt",
+                        &format!("rsa_oaep_label:{label}"),
+                    ],
+                    &pem,
+                )
+                .await;
+                fs::remove_file(tmp).map_err(|_| invalid())?;
+                result?
+            }
+            _ => return Err(invalid()),
+        };
+        let secret = std::str::from_utf8(&plaintext).map_err(|_| invalid())?;
+        if !is_hex(secret, 64) {
+            return Err(invalid());
+        }
+        Ok(format!(
+            "{}/s/{id}#access=v1.{secret}",
+            url.origin().ascii_serialization()
+        ))
+    }
+
+    async fn call(
+        client: &reqwest::Client,
+        base: &str,
+        method: &str,
+        path: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let offline = || {
+            err_struct(
+                "INTERNAL_ERROR",
+                "Session sharing service unavailable",
+                false,
+            )
+        };
+        let mut response = client
+            .post(format!("{base}/{method}"))
+            .json(&json!({"path":path,"args":args,"format":"json"}))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| offline())?;
+        let mut raw = Vec::new();
+        while let Some(bytes) = response.chunk().await.map_err(|_| offline())? {
+            if raw.len() + bytes.len() > 65536 {
+                return Err(invalid());
+            }
+            raw.extend_from_slice(&bytes);
+        }
+        let mut env: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+        if env["status"] != "success" {
+            return Err(offline());
+        }
+        Ok(env["value"].take())
+    }
+
+    fn official(profile: &BackendProfile) -> bool {
+        let id = lody_core::profile::ServerId::official_cloud();
+        profile.profile_id.0 == id.0
+            && lody_core::profile::ServerId::from_origin(&profile.server_origin)
+                .is_ok_and(|origin| origin == id)
+    }
+
+    pub(super) fn enabled(profile: &BackendProfile) -> bool {
+        use lody_ports::PlatformCapability;
+        let discovery = &profile.discovery;
+        // The built-in cloud profile declares only CloudSync. Submitting consent
+        // is separate from publishing a share through the team sharing port.
+        discovery.capabilities.has(PlatformCapability::TeamSharing)
+            || (official(profile)
+                && discovery.instance_id == profile.profile_id.0
+                && discovery.capabilities.has(PlatformCapability::CloudSync))
+    }
+
+    fn credential_matches(creds: &Value, profile: &BackendProfile, intent: &Intent) -> bool {
+        let matches = |field: &str, expected: &str| {
+            creds
+                .pointer(field)
+                .is_none_or(|v| v.as_str() == Some(expected))
+        };
+        let mut bound = official(profile);
+        for field in [
+            "/serverOrigin",
+            "/serverUrl",
+            "/server/origin",
+            "/server/url",
+        ] {
+            if let Some(value) = creds.pointer(field) {
+                if value.as_str().is_none_or(|s| {
+                    s.trim_end_matches('/') != profile.server_origin.trim_end_matches('/')
+                }) {
+                    return false;
+                }
+                bound = true;
+            }
+        }
+        bound
+            && matches("/user/id", &intent.requester_user_id)
+            && ["/serverId", "/server/id", "/server/serverId"]
+                .iter()
+                .all(|field| matches(field, &profile.profile_id.0))
+            && ["/workspaceId", "/workspace/id", "/workspace/workspaceId"]
+                .iter()
+                .all(|field| matches(field, &intent.workspace_id))
+            && intent
+                .requester_user_id
+                .strip_prefix("svc_ws_")
+                .is_none_or(|ws| ws == intent.workspace_id)
+    }
+
+    pub(super) async fn request(
+        profile: &BackendProfile,
+        data: &Path,
+        intent: Intent,
+    ) -> Result<Value> {
+        let raw =
+            Zeroizing::new(fs::read(data.join("credentials.json")).map_err(|_| unavailable())?);
+        let creds: Value = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
+        let token = creds["token"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(unavailable)?;
+        if !credential_matches(&creds, profile, &intent) {
+            return Err(unavailable());
+        }
+        let endpoint = Url::parse(&profile.discovery.control_api_url).map_err(|_| unavailable())?;
+        if !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(unavailable());
+        }
+        if endpoint.scheme() != "https"
+            && !(endpoint.scheme() == "http"
+                && matches!(
+                    endpoint.host_str(),
+                    Some("localhost" | "127.0.0.1" | "[::1]")
+                ))
+        {
+            return Err(unavailable());
+        }
+        let base = endpoint
+            .as_str()
+            .trim_end_matches('/')
+            .trim_end_matches("/api");
+        let base = format!("{base}/api");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| unavailable())?;
+        // Check the exact token used for the mutation, including across account rotation.
+        let identity = call(
+            &client,
+            &base,
+            "query",
+            "deviceAuth:listMyWorkspacesForCliToken",
+            &json!({"token":token}),
+        )
+        .await?;
+        if identity["valid"] != true || identity["userId"] != intent.requester_user_id {
+            return Err(err_struct(
+                "INTERNAL_ERROR",
+                "MCP sharing requires the active user and CLI signed-in account to match. Use a machine signed in to your account, or share manually in the app.",
+                false,
+            ));
+        }
+        let dir = data.join("share-delivery-keys");
+        let key = load_key(&dir, &intent).await?;
+        let mut args = json!(intent);
+        args["cliToken"] = json!(token);
+        args["deliveryPublicKey"] = json!(key.public_key);
+        if let Some(pk) = &key.xwing_public_key {
+            args["deliveryXWingPublicKey"] = json!(pk)
+        }
+        let accepted = call(
+            &client,
+            &base,
+            "mutation",
+            "sessionSharing:requestFromCli",
+            &args,
+        )
+        .await?;
+        let record = accepted["shareRequestId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 512)
+            .ok_or_else(invalid)?;
+        if accepted["requestId"] != intent.request_id {
+            return Err(invalid());
+        }
+        let query = json!({"cliToken":token,"workspaceId":intent.workspace_id,"sourceSessionId":intent.source_session_id,
+            "requesterUserId":intent.requester_user_id,"shareRequestId":record,"deliveryPublicKey":key.public_key});
+        let mut result = json!({"requestId":intent.request_id,"shareRequestId":record});
+        let poll = async {
+            loop {
+                let outcome = call(
+                    &client,
+                    &base,
+                    "query",
+                    "sessionSharing:getRequestResultFromCli",
+                    &query,
+                )
+                .await?;
+                if outcome["requestId"] != intent.request_id || outcome["shareRequestId"] != record
+                {
+                    return Err(invalid());
+                }
+                result["status"] = outcome["status"].clone();
+                match outcome["status"].as_str() {
+                    Some("published") => {
+                        result["url"] = json!(delivery_url(&dir, &key, &outcome).await?);
+                        result["shareId"] = outcome["shareId"].clone();
+                        return Ok(());
+                    }
+                    Some("cancelled" | "expired") => return Ok(()),
+                    Some("confirmed" | "pending") => {
+                        tokio::time::sleep(Duration::from_secs(1)).await
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(25), poll).await {
+            Ok(done) => done?,
+            Err(_) if matches!(result["status"].as_str(), Some("pending" | "confirmed")) => {
+                result["next"] = json!(
+                    "Call lody_session_manage action share again with the same requestId, purpose and sessionIds to receive the result. No further user action is needed after approval."
+                );
+            }
+            Err(_) => return Err(invalid()),
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn published_share_binds_server_record_and_origin() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/e2ee-core/test/session-share-delivery-v2-vector.json"
+        ))
+        .unwrap();
+        let case = &vectors["validCases"][0];
+        let key = Key {
+            public_key: String::new(),
+            private_key: String::new(),
+            xwing_public_key: None,
+            xwing_seed: Some(case["xwingSeed"].as_str().unwrap().into()),
+        };
+        let mut outcome = json!({"shareRequestId":case["shareRequestId"],"shareId":"example","delivery":case["envelope"]});
+        let dir = Path::new(".");
+        let url = delivery_url(dir, &key, &outcome).await.unwrap();
+        assert_eq!(
+            url,
+            format!(
+                "https://app.lody.ai/s/example#access=v1.{}",
+                case["secret"].as_str().unwrap()
+            )
+        );
+        outcome["shareRequestId"] = case["callerRetryRequestId"].clone();
+        assert!(delivery_url(dir, &key, &outcome).await.is_err());
+        outcome["shareRequestId"] = case["shareRequestId"].clone();
+        outcome["delivery"]["origin"] = json!("https://other.example");
+        assert!(delivery_url(dir, &key, &outcome).await.is_err());
+    }
+
+    #[cfg(test)]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_retry_reopens_the_same_key_and_never_replaces_unreadable_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent {
+            workspace_id: "ws".into(),
+            requester_user_id: "uid".into(),
+            source_session_id: "sender".into(),
+            source_turn_id: "turn".into(),
+            request_id: "req".into(),
+            purpose: "review".into(),
+            session_ids: vec!["sender".into()],
+        };
+        let key = load_key(dir.path(), &intent).await.unwrap();
+        let retry = load_key(dir.path(), &intent).await.unwrap();
+        assert_eq!(retry.public_key, key.public_key);
+        assert_eq!(retry.xwing_public_key, key.xwing_public_key);
+        let file = fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let public = openssl(
+            &["pkey", "-pubin", "-inform", "DER", "-pubout"],
+            &hex::decode(&key.public_key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let public_file = dir.path().join("public.pem");
+        fs::write(&public_file, &*public).unwrap();
+        let origin = "https://app.lody.ai";
+        let label = hex::encode(json!(["lody-share-delivery-v1", "record", origin]).to_string());
+        let secret = "a".repeat(64);
+        let ciphertext = openssl(
+            &[
+                "pkeyutl",
+                "-encrypt",
+                "-pubin",
+                "-inkey",
+                public_file.to_str().unwrap(),
+                "-pkeyopt",
+                "rsa_padding_mode:oaep",
+                "-pkeyopt",
+                "rsa_oaep_md:sha256",
+                "-pkeyopt",
+                "rsa_mgf1_md:sha256",
+                "-pkeyopt",
+                &format!("rsa_oaep_label:{label}"),
+            ],
+            secret.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let result = json!({"shareRequestId":"record","shareId":"published","delivery":{"version":1,"origin":origin,"ciphertext":hex::encode(&*ciphertext)}});
+        assert_eq!(
+            delivery_url(dir.path(), &retry, &result).await.unwrap(),
+            format!("{origin}/s/published#access=v1.{secret}")
+        );
+        fs::write(&file, b"invalid").unwrap();
+        assert!(load_key(dir.path(), &intent).await.is_err());
+        assert_eq!(fs::read(file).unwrap(), b"invalid");
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use lody_engine::LoroEngineHub;
+    use lody_ports::MachineId;
+
+    #[test]
+    fn only_own_unclaimed_input_can_transition_to_canceled() {
+        for backend in ["loro", "roost"] {
+            let hub = LoroEngineHub::in_memory(MachineId("host".into()));
+            let ws = WorkspaceId("ws".into());
+            let fields = json!({"id":"target","machineId":"host","historyBackend":backend,"processingUserMsgId":"claimed"});
+            let fields = fields.as_object().unwrap();
+            let meta =
+                crate::mcp_session_read_helpers::normalize_meta_from_fields("target", fields, 0);
+            hub.create_loro_session_meta(&ws, "target", &fields.clone().into_iter().collect())
+                .unwrap();
+            for (id, status) in [
+                ("claimed", "pending"),
+                ("active", "processing"),
+                ("queued", "pending"),
+                ("read", "seen"),
+            ] {
+                hub.mutate_loro_session_doc(&ws,"target",backend=="roost",&LoroSessionDocMutation::AppendUserTurn{
+                    turn_id:id.into(),user_id:"user".into(),
+                    author:Some(json!({"v":1,"kind":"agent","sessionId":"sender","turnId":"source","name":"agent"})),
+                    status:status.into(),text:"work".into(),items:None,input_config:json!({}),timestamp:"2026-12-15T00:00:00.000Z".into()
+                }).unwrap();
+            }
+            let withdraw = |caller: &str, tid: &str| {
+                withdraw_input(hub.as_ref(), &ws, &meta, &SessionId(caller.into()), tid).unwrap()
+            };
+            for (id, expected) in [
+                ("absent", "not_found"),
+                ("active", "already_started"),
+                ("claimed", "already_started"),
+            ] {
+                assert_eq!(withdraw("sender", id), (expected, None), "{backend} {id}");
+            }
+            for id in ["queued", "read"] {
+                assert_eq!(withdraw("other", id), ("not_owner", None));
+                let (result, room) = withdraw("sender", id);
+                assert_eq!(result, "withdrawn", "{backend} {id}");
+                assert!(room.is_some());
+                assert_eq!(withdraw("sender", id), ("already_withdrawn", None));
+                assert_eq!(withdraw("other", id), ("not_owner", None));
+            }
+        }
     }
 }

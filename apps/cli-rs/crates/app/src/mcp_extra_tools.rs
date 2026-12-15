@@ -684,6 +684,16 @@ pub enum McpSessionManageAction {
     SettleMany {
         session_ids: Vec<String>,
     },
+    Share {
+        request_id: String,
+        purpose: String,
+        session_ids: Vec<String>,
+    },
+    /// Internal queue control. Only session_queue may construct this request.
+    WithdrawInput {
+        session_id: String,
+        user_turn_id: String,
+    },
     PrLink {
         url: String,
     },
@@ -872,6 +882,44 @@ pub fn parse_lody_session_manage_call(
                 }
             }
         }
+        "share" => {
+            reject_unknown_keys(
+                sub,
+                &["requestId", "purpose", "sessionIds"],
+                "lody_session_manage.share",
+            )?;
+            let identifier = |value: &Value| {
+                value.as_str().filter(|id| (1..=128).contains(&id.len()) &&
+                    id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid_input("share requires requestId and session IDs matching [a-zA-Z0-9_-]{1,128}"))
+            };
+            let request_id = identifier(sub.get("requestId").unwrap_or(&Value::Null))?;
+            let purpose = req_trimmed_nonempty_str(sub, "purpose", None)?;
+            if purpose.encode_utf16().count() > 280 {
+                return Err(invalid_input("purpose must be at most 280 characters"));
+            }
+            let mut session_ids = vec![invoking_session_id.0.clone()];
+            if let Some(raw) = sub.get("sessionIds") {
+                let others = raw
+                    .as_array()
+                    .filter(|ids| ids.len() <= 31)
+                    .ok_or_else(|| {
+                        invalid_input("sessionIds must be an array of at most 31 IDs")
+                    })?;
+                for value in others {
+                    let id = identifier(value)?;
+                    if !session_ids.contains(&id) {
+                        session_ids.push(id);
+                    }
+                }
+            }
+            McpSessionManageAction::Share {
+                request_id,
+                purpose,
+                session_ids,
+            }
+        }
         "pr_link" => {
             reject_unknown_keys(sub, &["url"], "lody_session_manage.pr_link")?;
             McpSessionManageAction::PrLink {
@@ -890,7 +938,7 @@ pub fn parse_lody_session_manage_call(
         }
         other => {
             return Err(invalid_input(format!(
-                "Unknown action '{other}'. lody_session_manage actions: rename, archive, set_parent, settle, pr_link, pr_unlink, pr_list."
+                "Unknown action '{other}'. lody_session_manage actions: rename, archive, set_parent, settle, share, pr_link, pr_unlink, pr_list."
             )));
         }
     };
