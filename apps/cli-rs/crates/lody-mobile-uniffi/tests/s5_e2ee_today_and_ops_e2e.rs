@@ -430,6 +430,7 @@ async fn handle_convex_rpc(
                 json!({
                     "status": "pending",
                     "workspaceId": args["workspaceId"],
+                    "expiresAt": args["offer"]["expiresAt"],
                     "offer": args["offer"],
                 }),
             );
@@ -443,6 +444,10 @@ async fn handle_convex_rpc(
                 .unwrap_or_else(|| json!({ "status": "pending" }))
         }
         "e2eeMachinePairing:authorizeExisting" => {
+            let oid = args["pairingSessionId"].as_str().unwrap_or("");
+            if let Some(o) = st.machine_offers.get_mut(oid) {
+                o["status"] = json!("admitted");
+            }
             json!({ "ok": true, "status": "approved" })
         }
         "e2eeMachinePairing:cancel" => {
@@ -1183,7 +1188,15 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     assert_eq!(revoked_inv["ok"], true);
     joiner.stop().expect("stop joiner");
 
-    // 5. e2eeMachineOffer (create with 30-min offer & `lody machine pair --offer`, poll with claimMac, cancel)
+    // 5. e2eeMachineOffer:
+    //    - `create` issues 30-min offer with `expiresAt` + `offer` + `cliCommand` (`autoApproved: false`)
+    //    - `poll` is strictly read-only (`status: "claimed"`, NEVER auto-approves / calls authorizeExisting)
+    //    - explicit `approve` triggers `e2eeMachinePairing:authorizeExisting`
+    //    - pending `approve` fails closed, and `cancel` marks cancelled
+    let base_event_ts = runtime_events
+        .first()
+        .and_then(|ev| ev["timestampMs"].as_u64())
+        .expect("initial event timestampMs");
     let offer_created: Value = serde_json::from_str(
         &admin
             .runtime_call(
@@ -1203,6 +1216,19 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         .as_str()
         .expect("offerId")
         .to_string();
+    let expires_at = offer_created["expiresAt"]
+        .as_u64()
+        .expect("create must return numeric expiresAt");
+    assert_eq!(
+        offer_created["offer"]["expiresAt"].as_u64(),
+        Some(expires_at)
+    );
+    assert!(
+        expires_at >= base_event_ts + 29 * 60 * 1_000
+            && expires_at <= base_event_ts + 31 * 60 * 1_000,
+        "offer expiresAt ({expires_at}) must be ~30m past {base_event_ts}"
+    );
+    assert_ne!(offer_created["autoApproved"], json!(true));
     let cli_cmd = offer_created["cliCommand"].as_str().expect("cliCommand");
     assert!(
         cli_cmd.starts_with("lody machine pair --offer "),
@@ -1211,7 +1237,6 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     let claim_secret_hex = offer_created["claimSecret"].as_str().expect("claimSecret");
     assert_eq!(claim_secret_hex.len(), 64);
 
-    // Pending poll returns pending; claimed poll with mismatched claimMac is rejected fail-closed!
     let offer_pending_poll: Value = serde_json::from_str(
         &admin
             .runtime_call(
@@ -1227,16 +1252,49 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     )
     .expect("parse pending poll");
     assert_eq!(offer_pending_poll["status"], "pending");
+    assert_eq!(offer_pending_poll["autoApproved"], false);
+    assert_eq!(offer_pending_poll["expiresAt"].as_u64(), Some(expires_at));
 
+    let psid_arr: [u8; 16] = loro_e2ee::from_hex(&offer_id)
+        .expect("offerId hex")
+        .try_into()
+        .expect("16-byte psid");
+    let gid_arr: [u8; 32] = loro_e2ee::from_hex(&genesis_hash)
+        .expect("genesis hex")
+        .try_into()
+        .expect("32-byte gid");
+    let secret_arr: [u8; 32] = loro_e2ee::from_hex(claim_secret_hex)
+        .expect("claimSecret hex")
+        .try_into()
+        .expect("32-byte secret");
+    let claimed_material = lody_core::e2ee::machine_pairing::LocalE2eePrepareResponseV2 {
+        machine_id: "mach-cloud-1".to_string(),
+        pairing_session_id: psid_arr,
+        device_id: [0x22; 32],
+        possession_evidence: vec![0xaa, 0xbb, 0xcc],
+        credential_hash: [0x33; 32],
+        binding_signature: [0x44; 96],
+        protection: lody_core::e2ee::machine_pairing::MachineKeyProtection::OsKeystore,
+    };
+    let valid_claim_mac = lody_core::e2ee::machine_pairing::remote_machine_claim_mac_v1(
+        &secret_arr,
+        &psid_arr,
+        &gid_arr,
+        &claimed_material,
+    )
+    .expect("compute remoteMachineClaimMacV1");
+
+    // Claimed with mismatched claimMac must return mac_mismatch and NEVER authorizeExisting.
     {
         let mut st = srv.state.lock().expect("state");
         if let Some(entry) = st.machine_offers.get_mut(&offer_id) {
             entry["status"] = json!("claimed");
             entry["machineId"] = json!("mach-cloud-1");
+            entry["material"] = serde_json::to_value(&claimed_material).expect("material json");
             entry["claimMac"] = json!("00".repeat(32));
         }
     }
-    let offer_poll: Value = serde_json::from_str(
+    let offer_bad_mac: Value = serde_json::from_str(
         &admin
             .runtime_call(
                 "e2eeMachineOffer".to_string(),
@@ -1249,8 +1307,116 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
             )
             .expect("e2eeMachineOffer mac mismatch poll"),
     )
-    .expect("parse machineOffer poll");
-    assert_eq!(offer_poll["status"], "mac_mismatch");
+    .expect("parse mac_mismatch poll");
+    assert_eq!(offer_bad_mac["status"], "mac_mismatch");
+    assert_eq!(offer_bad_mac["autoApproved"], false);
+    assert!(
+        !srv.state
+            .lock()
+            .expect("state")
+            .called_paths
+            .contains(&"e2eeMachinePairing:authorizeExisting".to_string()),
+        "poll MUST NEVER call authorizeExisting on mac_mismatch"
+    );
+
+    // Valid claimed offer: poll MUST stay read-only (`status: "claimed"`, NO authorizeExisting, `autoApproved: false`).
+    {
+        let mut st = srv.state.lock().expect("state");
+        if let Some(entry) = st.machine_offers.get_mut(&offer_id) {
+            entry["claimMac"] = json!(loro_e2ee::to_lower_hex(&valid_claim_mac));
+        }
+    }
+    let offer_claimed_poll: Value = serde_json::from_str(
+        &admin
+            .runtime_call(
+                "e2eeMachineOffer".to_string(),
+                json!({
+                    "operation": "poll",
+                    "workspaceId": ws_id,
+                    "offerId": offer_id,
+                })
+                .to_string(),
+            )
+            .expect("e2eeMachineOffer claimed poll"),
+    )
+    .expect("parse claimed poll");
+    assert_eq!(offer_claimed_poll["status"], "claimed");
+    assert_eq!(offer_claimed_poll["machineId"], "mach-cloud-1");
+    assert_eq!(offer_claimed_poll["expiresAt"].as_u64(), Some(expires_at));
+    assert_eq!(offer_claimed_poll["autoApproved"], false);
+    assert!(
+        !srv.state
+            .lock()
+            .expect("state")
+            .called_paths
+            .contains(&"e2eeMachinePairing:authorizeExisting".to_string()),
+        "poll MUST be strictly read-only and never auto-approve claimed machine"
+    );
+
+    // Explicit user `approve` triggers `e2eeMachinePairing:authorizeExisting`.
+    let offer_approved: Value = serde_json::from_str(
+        &admin
+            .runtime_call(
+                "e2eeMachineOffer".to_string(),
+                json!({
+                    "operation": "approve",
+                    "workspaceId": ws_id,
+                    "offerId": offer_id,
+                    "machineId": "mach-cloud-1",
+                })
+                .to_string(),
+            )
+            .expect("e2eeMachineOffer explicit approve"),
+    )
+    .expect("parse machineOffer approve");
+    assert_eq!(offer_approved["status"], "approved");
+    assert_eq!(offer_approved["machineId"], "mach-cloud-1");
+    assert_eq!(offer_approved["expiresAt"].as_u64(), Some(expires_at));
+    assert_eq!(offer_approved["autoApproved"], false);
+    assert!(
+        srv.state
+            .lock()
+            .expect("state")
+            .called_paths
+            .contains(&"e2eeMachinePairing:authorizeExisting".to_string()),
+        "explicit approve must call e2eeMachinePairing:authorizeExisting"
+    );
+
+    // Second offer: approving before claim fails closed; cancel marks cancelled.
+    let offer2_created: Value = serde_json::from_str(
+        &admin
+            .runtime_call(
+                "e2eeMachineOffer".to_string(),
+                json!({
+                    "operation": "create",
+                    "workspaceId": ws_id,
+                    "deploymentUrl": "https://api.lody.test",
+                    "ingressUrl": "https://streams.lody.test",
+                })
+                .to_string(),
+            )
+            .expect("e2eeMachineOffer create 2"),
+    )
+    .expect("parse create 2");
+    let offer2_id = offer2_created["offerId"]
+        .as_str()
+        .expect("offer2_id")
+        .to_string();
+    let premature_approve = admin
+        .runtime_call(
+            "e2eeMachineOffer".to_string(),
+            json!({
+                "operation": "approve",
+                "workspaceId": ws_id,
+                "offerId": offer2_id,
+            })
+            .to_string(),
+        )
+        .expect_err("approving pending offer before claim must fail closed");
+    assert!(matches!(
+        premature_approve,
+        MobileClientError::Failed { .. }
+    ));
 
     let offer_cancel: Value = serde_json::from_str(
         &admin
@@ -1259,7 +1425,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
                 json!({
                     "operation": "cancel",
                     "workspaceId": ws_id,
-                    "offerId": offer_id,
+                    "offerId": offer2_id,
                 })
                 .to_string(),
             )

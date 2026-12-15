@@ -377,6 +377,7 @@ pub struct E2eeInviteRevokeResult {
 pub enum E2eeMachineOfferOperation {
     Create,
     Poll,
+    Approve,
     Cancel,
 }
 
@@ -388,6 +389,8 @@ pub struct E2eeMachineOfferParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_url: Option<String>,
@@ -395,7 +398,7 @@ pub struct E2eeMachineOfferParams {
     pub ingress_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeMachineOfferResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +407,10 @@ pub struct E2eeMachineOfferResult {
     pub cli_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<serde_json::Value>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,

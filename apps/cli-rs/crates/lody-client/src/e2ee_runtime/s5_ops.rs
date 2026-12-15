@@ -12,8 +12,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::{KeyInit as HmacKeyInit, Mac};
 use lody_core::e2ee::machine_pairing::{
-    REMOTE_MACHINE_CLAIM_MAC_V1_DOMAIN, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
-    RemoteMachineOfferV2, UnsignedRemoteMachineOfferV2,
+    LocalE2eePrepareResponseV2, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
+    RemoteMachineOfferV2, UnsignedRemoteMachineOfferV2, verify_remote_machine_claim_mac_v1,
 };
 use lody_mobile_projection::{
     E2eeAccountPairingPendingStatus, E2eeAccountPairingPendingSummary, E2eeAutoPairOperation,
@@ -48,6 +48,59 @@ const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
 pub(crate) struct PendingMachineOfferState {
     pub(crate) workspace_id: String,
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
+    pub(crate) expires_at: u64,
+}
+
+fn extract_claimed_machine_id(reply: &Value) -> Option<String> {
+    reply
+        .get("machineId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            reply
+                .get("material")
+                .and_then(|m| m.get("machineId"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn verify_machine_claim_mac(
+    claim_secret: &[u8; 32],
+    genesis_hash: &GroupId,
+    offer_id: &str,
+    reply: &Value,
+) -> bool {
+    let Some(claim_mac_hex) = reply.get("claimMac").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(mac_vec) = hex::decode(claim_mac_hex) else {
+        return false;
+    };
+    let Ok(claim_mac) = <[u8; 32]>::try_from(mac_vec.as_slice()) else {
+        return false;
+    };
+    let Ok(psid_vec) = hex::decode(offer_id) else {
+        return false;
+    };
+    let Ok(pairing_session_id) = <[u8; 16]>::try_from(psid_vec.as_slice()) else {
+        return false;
+    };
+    let Some(mat_val) = reply.get("material").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let Ok(material) = serde_json::from_value::<LocalE2eePrepareResponseV2>(mat_val.clone()) else {
+        return false;
+    };
+    verify_remote_machine_claim_mac_v1(
+        claim_secret,
+        &pairing_session_id,
+        genesis_hash,
+        &material,
+        &claim_mac,
+    )
+    .unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -1243,6 +1296,12 @@ impl LoroE2eeRuntimeEngine {
                 };
                 let signed_offer =
                     RemoteMachineOfferV2::sign(unsigned, &seed, &ProtocolProfile::LODY_V1)?;
+                let offer_value = serde_json::to_value(&signed_offer).map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("serialize machine offer: {err}"),
+                    )
+                })?;
 
                 drop(
                     cloud
@@ -1273,6 +1332,7 @@ impl LoroE2eeRuntimeEngine {
                     PendingMachineOfferState {
                         workspace_id: p.workspace_id.clone(),
                         claim_secret: claim_secret_bytes,
+                        expires_at: expires_at_ms,
                     },
                 );
 
@@ -1282,10 +1342,12 @@ impl LoroE2eeRuntimeEngine {
                         offer_id: Some(pairing_session_id),
                         cli_command: Some(cli_command),
                         claim_secret: Some(claim_secret_hex.to_string()),
+                        expires_at: Some(expires_at_ms),
+                        offer: Some(offer_value),
                         status: "pending".to_string(),
                         machine_id: None,
                         machine_name: p.label,
-                        auto_approved: None,
+                        auto_approved: Some(false),
                     },
                 )
             }
@@ -1306,6 +1368,8 @@ impl LoroE2eeRuntimeEngine {
                             offer_id: Some(offer_id),
                             cli_command: None,
                             claim_secret: None,
+                            expires_at: None,
+                            offer: None,
                             status: "claim_secret_lost".to_string(),
                             machine_id: None,
                             machine_name: None,
@@ -1333,83 +1397,67 @@ impl LoroE2eeRuntimeEngine {
                     )
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending").to_string();
-                let machine_id = reply["machineId"].as_str().map(ToOwned::to_owned);
+                let machine_id = extract_claimed_machine_id(&reply);
                 let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
 
+                // Strictly read-only: NEVER call `authorizeExisting` or set `autoApproved: true` during poll.
                 if status_str == "claimed" {
-                    // Verify HMAC claimMac against held claimSecret before authorizing.
-                    if let Some(claim_mac) = reply["claimMac"].as_str() {
-                        type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-                        let mut mac =
-                            <HmacSha256 as HmacKeyInit>::new_from_slice(&*pending.claim_secret)
-                                .unwrap_or_else(|_| unreachable!("HMAC key size"));
-                        mac.update(REMOTE_MACHINE_CLAIM_MAC_V1_DOMAIN.as_bytes());
-                        mac.update(p.workspace_id.as_bytes());
-                        mac.update(b"\0");
-                        mac.update(offer_id.as_bytes());
-                        let expected_hex = hex::encode(mac.finalize().into_bytes());
-                        if !claim_mac.eq_ignore_ascii_case(&expected_hex)
-                            || claim_mac.len() != expected_hex.len()
-                        {
-                            return encode_s5(
-                                "e2eeMachineOffer",
-                                E2eeMachineOfferResult {
-                                    offer_id: Some(offer_id),
-                                    cli_command: None,
-                                    claim_secret: None,
-                                    status: "mac_mismatch".to_string(),
-                                    machine_id,
-                                    machine_name,
-                                    auto_approved: Some(false),
-                                },
-                            );
-                        }
-                    }
-                    if reply.get("material").is_some()
-                        && let Some(mid) = machine_id.as_deref()
+                    if reply.get("claimMac").and_then(Value::as_str).is_some()
+                        && !verify_machine_claim_mac(
+                            &pending.claim_secret,
+                            &mat.scope.group_id,
+                            &offer_id,
+                            &reply,
+                        )
                     {
-                        drop(
-                            cloud
-                                .call_convex(
-                                    "mutation",
-                                    "e2eeMachinePairing:authorizeExisting",
-                                    Some(&p.workspace_id),
-                                    json!({
-                                        "workspaceId": p.workspace_id,
-                                        "credential": mat.credential_hex.as_str(),
-                                        "pairingSessionId": offer_id,
-                                        "machineId": mid,
-                                    }),
-                                )
-                                .await?,
+                        return encode_s5(
+                            "e2eeMachineOffer",
+                            E2eeMachineOfferResult {
+                                offer_id: Some(offer_id),
+                                cli_command: None,
+                                claim_secret: None,
+                                expires_at,
+                                offer: None,
+                                status: "mac_mismatch".to_string(),
+                                machine_id,
+                                machine_name,
+                                auto_approved: Some(false),
+                            },
                         );
                     }
-                    self.pending_machine_offers.lock().await.remove(&offer_id);
                     return encode_s5(
                         "e2eeMachineOffer",
                         E2eeMachineOfferResult {
                             offer_id: Some(offer_id),
                             cli_command: None,
                             claim_secret: None,
-                            status: "approved".to_string(),
+                            expires_at,
+                            offer: None,
+                            status: "claimed".to_string(),
                             machine_id,
                             machine_name,
-                            auto_approved: Some(true),
+                            auto_approved: Some(false),
                         },
                     );
                 }
 
                 if matches!(
                     status_str.as_str(),
-                    "expired" | "cancelled" | "conflict" | "admitted" | "ready"
+                    "expired"
+                        | "cancelled"
+                        | "canceled"
+                        | "conflict"
+                        | "admitted"
+                        | "ready"
+                        | "approved"
                 ) {
                     self.pending_machine_offers.lock().await.remove(&offer_id);
                 }
-                let auto_approved = status_str == "admitted" || status_str == "ready";
-                let final_status = if auto_approved {
-                    "approved".to_string()
-                } else {
-                    status_str
+                let final_status = match status_str.as_str() {
+                    "admitted" | "ready" | "approved" => "approved".to_string(),
+                    "canceled" => "cancelled".to_string(),
+                    _ => status_str,
                 };
                 encode_s5(
                     "e2eeMachineOffer",
@@ -1417,10 +1465,135 @@ impl LoroE2eeRuntimeEngine {
                         offer_id: Some(offer_id),
                         cli_command: None,
                         claim_secret: None,
+                        expires_at,
+                        offer: None,
                         status: final_status,
                         machine_id,
                         machine_name,
-                        auto_approved: Some(auto_approved),
+                        auto_approved: Some(false),
+                    },
+                )
+            }
+            E2eeMachineOfferOperation::Approve => {
+                let offer_id = p.offer_id.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "offerId is required")
+                })?;
+                let pending = self
+                    .pending_machine_offers
+                    .lock()
+                    .await
+                    .get(&offer_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            "claim_secret_lost: machine offer claim secret is unavailable",
+                        )
+                    })?;
+                if pending.workspace_id != p.workspace_id {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machine offer workspaceId mismatch",
+                    ));
+                }
+                let mat = self.unseal_active_device_material(&ws).await?;
+                let reply = cloud
+                    .call_convex(
+                        "query",
+                        "e2eeMachinePairing:inspect",
+                        Some(&p.workspace_id),
+                        json!({
+                            "workspaceId": p.workspace_id,
+                            "credential": mat.credential_hex.as_str(),
+                            "pairingSessionId": offer_id,
+                        }),
+                    )
+                    .await?;
+                let status_str = reply["status"].as_str().unwrap_or("pending");
+                if status_str != "claimed" {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        format!("machine offer cannot be approved in status '{status_str}'"),
+                    ));
+                }
+                let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
+                let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let inspected_machine_id = extract_claimed_machine_id(&reply);
+                let requested_machine_id = p
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let (Some(inspected), Some(requested)) = (
+                    inspected_machine_id.as_deref(),
+                    requested_machine_id.as_deref(),
+                ) && inspected != requested
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machineId mismatch against claimed machine offer",
+                    ));
+                }
+                let resolved_machine_id = inspected_machine_id
+                    .or(requested_machine_id)
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            "claimed machine offer missing machineId",
+                        )
+                    })?;
+                if reply.get("claimMac").and_then(Value::as_str).is_some()
+                    && !verify_machine_claim_mac(
+                        &pending.claim_secret,
+                        &mat.scope.group_id,
+                        &offer_id,
+                        &reply,
+                    )
+                {
+                    return encode_s5(
+                        "e2eeMachineOffer",
+                        E2eeMachineOfferResult {
+                            offer_id: Some(offer_id),
+                            cli_command: None,
+                            claim_secret: None,
+                            expires_at,
+                            offer: None,
+                            status: "mac_mismatch".to_string(),
+                            machine_id: Some(resolved_machine_id),
+                            machine_name,
+                            auto_approved: Some(false),
+                        },
+                    );
+                }
+                drop(
+                    cloud
+                        .call_convex(
+                            "mutation",
+                            "e2eeMachinePairing:authorizeExisting",
+                            Some(&p.workspace_id),
+                            json!({
+                                "workspaceId": p.workspace_id,
+                                "credential": mat.credential_hex.as_str(),
+                                "pairingSessionId": offer_id,
+                                "machineId": resolved_machine_id,
+                            }),
+                        )
+                        .await?,
+                );
+                self.pending_machine_offers.lock().await.remove(&offer_id);
+                encode_s5(
+                    "e2eeMachineOffer",
+                    E2eeMachineOfferResult {
+                        offer_id: Some(offer_id),
+                        cli_command: None,
+                        claim_secret: None,
+                        expires_at,
+                        offer: None,
+                        status: "approved".to_string(),
+                        machine_id: Some(resolved_machine_id),
+                        machine_name,
+                        auto_approved: Some(false),
                     },
                 )
             }
@@ -1443,17 +1616,19 @@ impl LoroE2eeRuntimeEngine {
                         )
                         .await?,
                 );
-                self.pending_machine_offers.lock().await.remove(&offer_id);
+                let removed = self.pending_machine_offers.lock().await.remove(&offer_id);
                 encode_s5(
                     "e2eeMachineOffer",
                     E2eeMachineOfferResult {
                         offer_id: Some(offer_id),
                         cli_command: None,
                         claim_secret: None,
+                        expires_at: removed.map(|r| r.expires_at),
+                        offer: None,
                         status: "cancelled".to_string(),
                         machine_id: None,
                         machine_name: None,
-                        auto_approved: None,
+                        auto_approved: Some(false),
                     },
                 )
             }
