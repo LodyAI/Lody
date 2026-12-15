@@ -178,13 +178,26 @@ impl CloudCoordinator {
     }
 
     pub(super) fn authorize_today_write(&self, ws: &str) -> PortResult<()> {
-        let roles = self.known_cloud_workspaces.lock();
-        if !roles.get(ws).is_some_and(|role| {
+        let is_writable_role = |role: &str| {
             !matches!(
                 role.trim().to_ascii_lowercase().as_str(),
                 "" | "guest" | "viewer" | "read_only" | "readonly"
             )
-        }) {
+        };
+        let known_role = self.known_cloud_workspaces.lock().get(ws).cloned();
+        let allowed = match known_role.as_deref() {
+            Some(role) if !role.trim().is_empty() => is_writable_role(role),
+            _ if self.workspace_stream_mode(ws)
+                == crate::cloud_link::WorkspaceStreamMode::Encrypted =>
+            {
+                self.e2ee_workspace_roles
+                    .read()
+                    .get(ws)
+                    .is_some_and(|role| is_writable_role(role))
+            }
+            _ => false,
+        };
+        if !allowed {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "Workspace does not allow Today edits",
@@ -465,40 +478,88 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
 
     fn flush_today_doc(&self, ws: &str, doc_id: &str) -> PortResult<()> {
         let coord = &self.coordinator;
+        let doc = DataPlaneRoom::Doc {
+            doc_id: doc_id.to_owned(),
+        };
         self.rt.block_on(async {
-            tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async {
+            let res = tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async {
                 let link = coord.wait_for_workspace_link(ws).await?;
                 let snap = link
                     .auth
                     .current_or_proactive_refresh(coord.as_ref())
                     .await?;
                 let url = coord.today_doc_url(&snap.gateway_base_url, ws, doc_id)?;
-                let doc = DataPlaneRoom::Doc {
-                    doc_id: doc_id.to_owned(),
-                };
                 coord.register_room_entry(ws, doc.clone(), url, false, false);
-                for room in [doc, DataPlaneRoom::Meta] {
-                    let entry = coord.get_room_entry(ws, &room).ok_or_else(|| {
-                        PortError::new(PortErrorKind::Unavailable, "Today sync room unavailable")
-                    })?;
-                    let _guard = entry.lock.lock().await;
-                    if link.cancel.is_cancelled()
-                        || link.auth.is_revoked()
-                        || entry.read_only.load(Ordering::SeqCst)
+                let mut first_err: Option<PortError> = None;
+                for room in [doc.clone(), DataPlaneRoom::Meta] {
+                    let entry = match coord.get_room_entry(ws, &room) {
+                        Some(entry) => entry,
+                        None => {
+                            let err = PortError::new(
+                                PortErrorKind::Unavailable,
+                                "Today sync room unavailable",
+                            );
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            continue;
+                        }
+                    };
+                    let push_res = {
+                        let _guard = entry.lock.lock().await;
+                        if link.cancel.is_cancelled()
+                            || link.auth.is_revoked()
+                            || entry.read_only.load(Ordering::SeqCst)
+                        {
+                            Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "Today sync unavailable",
+                            ))
+                        } else {
+                            coord.push_room_delta_locked(ws, &room, &entry, &link).await
+                        }
+                    };
+                    if let Err(err) = push_res
+                        && first_err.is_none()
                     {
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            "Today sync unavailable",
-                        ));
+                        first_err = Some(err);
                     }
-                    coord
-                        .push_room_delta_locked(ws, &room, &entry, &link)
-                        .await?;
                 }
-                Ok(())
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
             })
             .await
-            .map_err(|_| PortError::retryable("Today sync timed out", None))?
+            .map_err(|_| PortError::retryable("Today sync timed out", None))
+            .and_then(|inner| inner);
+
+            match &res {
+                Ok(()) => coord.clear_today_pending(ws, doc_id),
+                Err(err)
+                    if err.disposition.is_auth_revoked()
+                        || err.kind == PortErrorKind::Forbidden =>
+                {
+                    coord.clear_today_pending(ws, doc_id);
+                }
+                Err(err) => {
+                    // Record durable dirty room BEFORE scheduling background retry so a fast
+                    // retry completion can never clear before record.
+                    coord.record_today_pending(ws, doc_id);
+                    if let Some(link) = coord.workspace_link_for(ws) {
+                        for room in [&doc, &DataPlaneRoom::Meta] {
+                            if let Some(entry) = coord.get_room_entry(ws, room) {
+                                entry.dirty.store(true, Ordering::SeqCst);
+                                coord.maybe_schedule_room_push_retry(ws, room, &entry, &link, err);
+                            }
+                        }
+                    } else {
+                        coord.queue_offline_room(ws, &doc);
+                        coord.queue_offline_room(ws, &DataPlaneRoom::Meta);
+                    }
+                }
+            }
+            res
         })
     }
 

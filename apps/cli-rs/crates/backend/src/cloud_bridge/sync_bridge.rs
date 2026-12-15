@@ -24,6 +24,7 @@ pub struct CloudSyncBridge {
     auth_revoked: Arc<AtomicBool>,
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
+    e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
 }
 
 impl CloudSyncBridge {
@@ -39,6 +40,7 @@ impl CloudSyncBridge {
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
         }))
     }
 
@@ -63,6 +65,7 @@ impl CloudSyncBridge {
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
         })))
     }
 
@@ -171,6 +174,11 @@ impl RemoteSyncBridge for CloudSyncBridge {
                         *self.pending_downgrade_conflicts.write() = conflict_ids;
                     }
                 }
+                *self.e2ee_workspace_roles.write() = discovery
+                    .e2ee_workspaces
+                    .iter()
+                    .map(|ws| (ws.workspace_id.clone(), ws.role.clone()))
+                    .collect();
                 let bootstrap = discovery.bootstrap;
                 if let Some(expected_user) = self
                     .cfg
@@ -284,6 +292,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             retained_observers: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(initial_workspaces),
+            e2ee_workspace_roles: Arc::clone(&self.e2ee_workspace_roles),
             active_session_presence: Mutex::new(BTreeMap::new()),
             presence_states: Mutex::new(BTreeMap::new()),
             link_ready_tx,
