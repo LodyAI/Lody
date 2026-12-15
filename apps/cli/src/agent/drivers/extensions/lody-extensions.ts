@@ -7,9 +7,6 @@
  * reverse-DNS top-level keys (`ai.lody/<feature>`) and legacy V1 nested `_meta.lody.*`.
  */
 
-/** sessionTitle v2: on-demand, in-place title regeneration on the live session. */
-export const SESSION_TITLE_REGENERATE_METHOD = '_lody/session/regenerate_title';
-
 import type * as acp from '@agentclientprotocol/sdk/unstable';
 import {
   sanitizeGoalObjective,
@@ -65,13 +62,7 @@ const EmptyStrictObjectSchema = z.object({}).strict();
 
 const LodyCapabilitiesSchema = z
   .object({
-    // sessionTitle accepts any positive integer version: version 2 (Sorbet)
-    // extends version 1 with in-place regeneration, and the acp-extension-core
-    // type still pins the literal 1 — the widening stays duck-typed.
-    sessionTitle: z
-      .object({ version: z.number().int().min(1) })
-      .optional()
-      .catch(undefined) as z.ZodType<LodyExtensionCapabilities['sessionTitle']>,
+    sessionTitle: VersionOneSchema.optional().catch(undefined),
     subagentEvents: VersionOneSchema.optional().catch(undefined),
     usage: VersionOneSchema.optional(),
     rateLimits: VersionOneSchema.extend({ query: z.literal(true).optional() }).optional(),
