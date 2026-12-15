@@ -13,6 +13,7 @@ pub mod e2ee_machine_controller;
 pub mod e2ee_mount_fsm;
 mod e2ee_streams_crypto;
 pub mod e2ee_streams_rpc;
+mod github_catalog;
 pub mod loro_streams;
 pub mod roost_transport;
 pub mod sync_fsm;

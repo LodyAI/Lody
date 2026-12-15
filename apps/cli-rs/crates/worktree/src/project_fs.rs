@@ -1965,7 +1965,9 @@ pub fn resolve_session_worktree_path(
         && !trimmed_repo.contains(['/', '\\', '\0'])
         && !trimmed_repo.contains("..");
 
-    let repo_id = if is_direct_repo_id {
+    let repo_id = if is_direct_repo_id && trimmed_repo.starts_with("github---") {
+        trimmed_repo.to_ascii_lowercase()
+    } else if is_direct_repo_id {
         trimmed_repo.to_string()
     } else if let Some(full) =
         parse_github_repo_full_name(&format!("https://github.com/{trimmed_repo}"))

@@ -1054,18 +1054,42 @@ impl LodyControlBackend for ConvexControlBackend {
 /// using its [`ServerProfile`] and real entitlement checks (no hardcoded active status).
 pub struct ControlBackendPortAdapter {
     control: Arc<dyn LodyControlBackend>,
+    github: Option<Arc<ConvexControlBackend>>,
     port_profile: BackendProfile,
     cloud_attachments: Option<Arc<dyn lody_ports::CloudAttachmentUploadPort>>,
 }
 
-impl ControlBackendPortAdapter {
-    pub fn new(control: Arc<dyn LodyControlBackend>) -> Self {
+impl From<Arc<dyn LodyControlBackend>> for ControlBackendPortAdapter {
+    fn from(control: Arc<dyn LodyControlBackend>) -> Self {
         let port_profile = control.profile().to_port_backend_profile();
         Self {
             control,
             port_profile,
             cloud_attachments: None,
+            github: None,
         }
+    }
+}
+
+// Retain the live token/revocation source before erasing the control backend.
+// LodyControlBackend does not expose a GitHub catalog.
+impl<T: LodyControlBackend + 'static> From<Arc<T>> for ControlBackendPortAdapter {
+    fn from(control: Arc<T>) -> Self {
+        let concrete: Arc<dyn std::any::Any + Send + Sync> = control.clone();
+        let mut adapter = Self::from(control as Arc<dyn LodyControlBackend>);
+        if let Ok(github) = concrete.downcast::<ConvexControlBackend>()
+            && (github.profile.supports(PlatformCapability::ScmIntegration)
+                || github.profile.supports(PlatformCapability::CloudSync))
+        {
+            adapter.github = Some(github);
+        }
+        adapter
+    }
+}
+
+impl ControlBackendPortAdapter {
+    pub fn new(control: impl Into<Self>) -> Self {
+        control.into()
     }
 
     pub fn with_cloud_attachments(
@@ -1196,6 +1220,27 @@ impl EntitlementPort for ControlBackendPortAdapter {
 }
 
 impl BackendPort for ControlBackendPortAdapter {
+    fn list_github_repositories(
+        &self,
+        workspace_id: &WorkspaceId,
+        requester: &UserId,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> PortResult<Vec<lody_ports::backend::GithubRepository>> {
+        let control = self
+            .github
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("githubRepositoryCatalog"))?;
+        Self::run_sync(crate::github_catalog::list_github_repositories(
+            &control.convex,
+            control.require_token()?,
+            workspace_id,
+            requester,
+            query,
+            limit,
+        ))
+    }
+
     fn profile(&self) -> &BackendProfile {
         &self.port_profile
     }
