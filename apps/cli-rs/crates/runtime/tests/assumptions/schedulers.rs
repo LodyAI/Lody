@@ -110,6 +110,14 @@ impl ScheduleLedgerPort for MemoryScheduleLedger {
         }
         Ok(())
     }
+    fn commit_manual_run(&self, run: &ScheduleLedgerRunRecord) -> PortResult<bool> {
+        let mut guard = self.runs.lock().unwrap();
+        if guard.contains_key(&run.run_key) {
+            return Ok(false);
+        }
+        guard.insert(run.run_key.clone(), run.clone());
+        Ok(true)
+    }
     fn get_run(&self, key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
         Ok(self.runs.lock().unwrap().get(key).cloned())
     }

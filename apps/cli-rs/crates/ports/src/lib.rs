@@ -67,12 +67,12 @@ pub use data_plane::{
     ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
     ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation, ScheduleSummary,
     SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
-    SessionPullRequestLink, SessionRunStatus, TsExecutableSchedule, TurnTerminalOutcome,
-    UnavailableScheduleRepo, WorkspaceCatalogBaselineStatus, WorkspaceRemoteSyncConfig,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, is_meta_map_excluding_turn,
-    is_user_turn_repair_candidate_entry, read_turn_agent_config_id, read_turn_mcp_server_ids,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    SessionPullRequestLink, SessionRunStatus, TsExecutableSchedule, TsManualRunRequest,
+    TurnTerminalOutcome, UnavailableScheduleRepo, WorkspaceCatalogBaselineStatus,
+    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
+    is_meta_map_excluding_turn, is_user_turn_repair_candidate_entry, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
