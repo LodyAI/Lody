@@ -81,11 +81,14 @@ impl LodyClientRuntime {
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         clock: Arc<dyn ClockPort>,
     ) -> Self {
-        let auth_provider = Arc::new(LodyAuthTokenProvider::new(
-            Arc::clone(&control_backend),
-            Arc::clone(&host_bridge),
-            Arc::clone(&clock),
-        ));
+        let auth_provider = Arc::new(
+            LodyAuthTokenProvider::new(
+                Arc::clone(&control_backend),
+                Arc::clone(&host_bridge),
+                Arc::clone(&clock),
+            )
+            .with_security(&e2ee_engine),
+        );
         let event_bus = Arc::new(ClientEventBus::new(
             Arc::clone(&clock),
             CLIENT_EVENT_CHANNEL_CAPACITY,
@@ -625,7 +628,8 @@ impl LodyClientRuntime {
                     EncryptionPolicy::Plaintext
                 }
             },
-            writer: None,
+            writer: matches!(mode, WorkspaceSecurityMode::Encrypted { .. })
+                .then(|| crate::e2ee_runtime::DEFAULT_WRITER_ID.to_owned()),
             remote_id: if read_only_offline { None } else { remote_id },
             ..NamespaceConfig::default()
         }
@@ -709,19 +713,27 @@ impl LodyClientRuntime {
                 None
             }
         };
-        let minted = match host_token {
-            Some(ref host_tok) => self
-                .control_backend
-                .streams_tokens()
-                .mint_streams_sync_token_with_host_auth(workspace_id, host_tok)
-                .await
-                .map(|tok| (tok, Some(host_tok.as_str()))),
-            None => self
-                .control_backend
-                .streams_tokens()
-                .mint_streams_sync_token(workspace_id)
-                .await
-                .map(|tok| (tok, None)),
+        let minted = if let WorkspaceSecurityMode::Encrypted { genesis_hash } = security_mode {
+            let grant = self
+                .e2ee_engine
+                .content_grant(workspace_id, genesis_hash)
+                .await?;
+            Ok((grant, host_token.as_deref()))
+        } else {
+            match host_token {
+                Some(ref host_tok) => self
+                    .control_backend
+                    .streams_tokens()
+                    .mint_streams_sync_token_with_host_auth(workspace_id, host_tok)
+                    .await
+                    .map(|tok| (tok, Some(host_tok.as_str()))),
+                None => self
+                    .control_backend
+                    .streams_tokens()
+                    .mint_streams_sync_token(workspace_id)
+                    .await
+                    .map(|tok| (tok, None)),
+            }
         };
         let (sync_url, auth_token) = match minted {
             Ok((tok, host_tok_opt)) => {

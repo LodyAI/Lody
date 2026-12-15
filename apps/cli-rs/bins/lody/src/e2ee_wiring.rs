@@ -272,6 +272,7 @@ pub fn resolve_custody_mode(host_env: &HostEnv) -> ControllerCustodyMode {
 
 fn build_network_policy(host_env: &HostEnv) -> BackendNetworkPolicy {
     BackendNetworkPolicy {
+        custom_ca_bundle_path: crate::env_ca_bundle_path(host_env),
         https_proxy: host_env.https_proxy.clone(),
         no_proxy: host_env.no_proxy.clone(),
         ..BackendNetworkPolicy::default()
@@ -282,7 +283,10 @@ fn resolve_profile_and_token(
     host_env: &HostEnv,
     network: &BackendNetworkPolicy,
 ) -> PortResult<(ServerProfile, Option<String>)> {
-    if let Some(profile) = load_server_profile(&host_env.data_dir)? {
+    if let Some(mut profile) = load_server_profile(&host_env.data_dir)? {
+        if profile.network.custom_ca_bundle_path.is_none() {
+            profile.network.custom_ca_bundle_path = network.custom_ca_bundle_path.clone();
+        }
         let token = load_server_bearer_token(&host_env.data_dir, &profile);
         return Ok((profile, token));
     }

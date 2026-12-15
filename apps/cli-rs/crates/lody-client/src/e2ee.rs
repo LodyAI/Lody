@@ -89,6 +89,15 @@ pub trait E2eeCloudRpcPort: Send + Sync {
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
 pub trait ClientE2eeEngine: Send + Sync {
+    /// Mint a scoped grant without exposing the device credential to RepoClient.
+    async fn content_grant(
+        &self,
+        _workspace: &WorkspaceId,
+        _genesis: &str,
+    ) -> PortResult<lody_ports::StreamsSyncToken> {
+        Err(PortError::capability_unavailable("e2ee_content_grant"))
+    }
+
     /// Returns the pinned [`WorkspaceSecurityMode`] for `workspace_id`, if known.
     fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode>;
 

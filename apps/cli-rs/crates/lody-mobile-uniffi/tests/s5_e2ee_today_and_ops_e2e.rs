@@ -1191,7 +1191,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     // 5. e2eeMachineOffer:
     //    - `create` issues 30-min offer with `expiresAt` + `offer` + `cliCommand` (`autoApproved: false`)
     //    - `poll` is strictly read-only (`status: "claimed"`, NEVER auto-approves / calls authorizeExisting)
-    //    - explicit `approve` triggers `e2eeMachinePairing:authorizeExisting`
+    //    - explicit `approve` signs a new device admission and delivers the epoch
     //    - pending `approve` fails closed, and `cancel` marks cancelled
     let base_event_ts = runtime_events
         .first()
@@ -1273,15 +1273,42 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         .expect("claimSecret hex")
         .try_into()
         .expect("32-byte secret");
-    let claimed_material = lody_core::e2ee::machine_pairing::LocalE2eePrepareResponseV2 {
-        machine_id: "mach-cloud-1".to_string(),
-        pairing_session_id: psid_arr,
-        device_id: [0x22; 32],
-        possession_evidence: vec![0xaa, 0xbb, 0xcc],
-        credential_hash: [0x33; 32],
-        binding_signature: [0x44; 96],
-        protection: lody_core::e2ee::machine_pairing::MachineKeyProtection::OsKeystore,
+    use loro_e2ee::loro_e2ee_core::{
+        ProtocolProfile as Profile,
+        pq_sig::SignatureSeed,
+        protocol::{epoch::custody::NodeDeviceSecrets, pairing::KeyBundle},
     };
+    let secrets = NodeDeviceSecrets {
+        transport_seed: [33; 32],
+        encryption_seed: [44; 32],
+        signature_seed: [55; 32],
+    };
+    let identity = secrets.derive_identity(&Profile::LODY_V1).unwrap();
+    let membership = srv.state.lock().unwrap().machine_offers[&offer_id]["offer"]["membershipId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claimed_material =
+        lody_core::e2ee::machine_pairing::LocalE2eePrepareResponseV2::build_signed(
+            "mach-cloud-1".to_string(),
+            gid_arr,
+            loro_e2ee::from_hex(&membership)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            psid_arr,
+            KeyBundle {
+                control_public_key: identity.control_public_key,
+                signing_public_key: identity.signing_public_key,
+                encryption_public_key: identity.encryption_public_key,
+                transport_public_key: identity.transport_public_key,
+            },
+            [0x33; 32],
+            lody_core::e2ee::machine_pairing::MachineKeyProtection::OsKeystore,
+            &SignatureSeed::from_bytes(secrets.signature_seed),
+            &Profile::LODY_V1,
+        )
+        .unwrap();
     let valid_claim_mac = lody_core::e2ee::machine_pairing::remote_machine_claim_mac_v1(
         &secret_arr,
         &psid_arr,
@@ -1360,7 +1387,8 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         "poll MUST be strictly read-only and never auto-approve claimed machine"
     );
 
-    // Explicit user `approve` triggers `e2eeMachinePairing:authorizeExisting`.
+    // Only the explicit approval may append the admission and deliver the epoch.
+    srv.state.lock().unwrap().called_paths.clear();
     let offer_approved: Value = serde_json::from_str(
         &admin
             .runtime_call(
@@ -1381,14 +1409,10 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     assert_eq!(offer_approved["machineId"], "mach-cloud-1");
     assert_eq!(offer_approved["expiresAt"].as_u64(), Some(expires_at));
     assert_eq!(offer_approved["autoApproved"], false);
-    assert!(
-        srv.state
-            .lock()
-            .expect("state")
-            .called_paths
-            .contains(&"e2eeMachinePairing:authorizeExisting".to_string()),
-        "explicit approve must call e2eeMachinePairing:authorizeExisting"
-    );
+    let calls = srv.state.lock().unwrap().called_paths.clone();
+    assert!(calls.contains(&"e2eeWorkspaces:appendRecord".to_string()));
+    assert!(calls.contains(&"e2eeMailbox:put".to_string()));
+    assert!(!calls.contains(&"e2eeMachinePairing:authorizeExisting".to_string()));
 
     // Second offer: approving before claim fails closed; cancel marks cancelled.
     let offer2_created: Value = serde_json::from_str(

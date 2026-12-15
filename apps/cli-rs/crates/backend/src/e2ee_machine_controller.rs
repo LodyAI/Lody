@@ -263,7 +263,7 @@ pub struct E2eeMachineControllerConfig {
     pub clock: Arc<dyn ClockPort>,
     pub keyring_bridge: Arc<dyn E2eeKeyringBridgePort>,
     pub wipe_fence: Arc<dyn E2eeWipeFencePort>,
-    /// Poll interval in ms used by `pair_remote_offer` between `inspect` checks.
+    /// Poll interval in ms used by `pair_remote_offer` between idempotent claim checks.
     pub remote_pair_poll_interval_ms: u64,
     /// Maximum poll attempts in `pair_remote_offer`.
     pub remote_pair_max_polls: usize,
@@ -1579,7 +1579,7 @@ impl E2eeMachineLifecycleController {
             SecretString::new(cred_hex.to_string()),
         );
 
-        // Poll inspect until Admitted or Ready (or terminal rejection/expiry).
+        // A claimant has no workspace access until admission. Re-submit the same signed claim.
         let max_polls = self.cfg.remote_pair_max_polls.max(1);
         let mut status = claim_status;
         for attempt in 0..max_polls {
@@ -1620,7 +1620,7 @@ impl E2eeMachineLifecycleController {
                     }
                     status = self
                         .machine_backend
-                        .pairing_inspect(&access, offer.pairing_session_id)
+                        .pairing_claim(claim_base, &claim_req)
                         .await
                         .map_err(map_remote_pairing_error)?;
                     if let Some(secret) = command.claim_secret.as_ref()

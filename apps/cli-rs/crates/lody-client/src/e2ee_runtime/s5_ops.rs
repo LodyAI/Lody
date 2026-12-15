@@ -48,6 +48,7 @@ const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
 pub(crate) struct PendingMachineOfferState {
     pub(crate) workspace_id: String,
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
+    pub(crate) displayed_mac: Option<String>,
     pub(crate) expires_at: u64,
 }
 
@@ -1336,6 +1337,7 @@ impl LoroE2eeRuntimeEngine {
                     PendingMachineOfferState {
                         workspace_id: p.workspace_id.clone(),
                         claim_secret: claim_secret_bytes,
+                        displayed_mac: None,
                         expires_at: expires_at_ms,
                     },
                 );
@@ -1407,14 +1409,12 @@ impl LoroE2eeRuntimeEngine {
 
                 // Strictly read-only: NEVER call `authorizeExisting` or set `autoApproved: true` during poll.
                 if status_str == "claimed" {
-                    if reply.get("claimMac").and_then(Value::as_str).is_some()
-                        && !verify_machine_claim_mac(
-                            &pending.claim_secret,
-                            &mat.scope.group_id,
-                            &offer_id,
-                            &reply,
-                        )
-                    {
+                    if !verify_machine_claim_mac(
+                        &pending.claim_secret,
+                        &mat.scope.group_id,
+                        &offer_id,
+                        &reply,
+                    ) {
                         return encode_s5(
                             "e2eeMachineOffer",
                             E2eeMachineOfferResult {
@@ -1429,6 +1429,21 @@ impl LoroE2eeRuntimeEngine {
                                 auto_approved: Some(false),
                             },
                         );
+                    }
+                    let mac = reply["claimMac"].as_str().ok_or_else(|| {
+                        PortError::new(PortErrorKind::Forbidden, "missing claim MAC")
+                    })?;
+                    let mut offers = self.pending_machine_offers.lock().await;
+                    let current = offers
+                        .get_mut(&offer_id)
+                        .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "offer closed"))?;
+                    if current.displayed_mac.get_or_insert_with(|| mac.to_owned()) != mac
+                        || self.clock.now_epoch_ms().as_u64() >= current.expires_at
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "machine claim changed or expired",
+                        ));
                     }
                     return encode_s5(
                         "e2eeMachineOffer",
@@ -1547,14 +1562,12 @@ impl LoroE2eeRuntimeEngine {
                             "claimed machine offer missing machineId",
                         )
                     })?;
-                if reply.get("claimMac").and_then(Value::as_str).is_some()
-                    && !verify_machine_claim_mac(
-                        &pending.claim_secret,
-                        &mat.scope.group_id,
-                        &offer_id,
-                        &reply,
-                    )
-                {
+                if !verify_machine_claim_mac(
+                    &pending.claim_secret,
+                    &mat.scope.group_id,
+                    &offer_id,
+                    &reply,
+                ) {
                     return encode_s5(
                         "e2eeMachineOffer",
                         E2eeMachineOfferResult {
@@ -1570,21 +1583,23 @@ impl LoroE2eeRuntimeEngine {
                         },
                     );
                 }
-                drop(
-                    cloud
-                        .call_convex(
-                            "mutation",
-                            "e2eeMachinePairing:authorizeExisting",
-                            Some(&p.workspace_id),
-                            json!({
-                                "workspaceId": p.workspace_id,
-                                "credential": mat.credential_hex.as_str(),
-                                "pairingSessionId": offer_id,
-                                "machineId": resolved_machine_id,
-                            }),
-                        )
-                        .await?,
-                );
+                let target: LocalE2eePrepareResponseV2 =
+                    serde_json::from_value(reply["material"].clone()).map_err(|_| {
+                        PortError::new(PortErrorKind::Forbidden, "invalid machine claim")
+                    })?;
+                let now = self.clock.now_epoch_ms().as_u64();
+                if now >= pending.expires_at
+                    || expires_at.is_some_and(|t| now >= t)
+                    || pending.displayed_mac.as_deref() != reply["claimMac"].as_str()
+                    || target.machine_id != resolved_machine_id
+                    || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "machine claim changed or expired",
+                    ));
+                }
+                Box::pin(self.admit_machine(&ws, &mat, &offer_id, &target)).await?;
                 self.pending_machine_offers.lock().await.remove(&offer_id);
                 encode_s5(
                     "e2eeMachineOffer",

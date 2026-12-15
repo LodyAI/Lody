@@ -14,7 +14,7 @@ use crate::cloud_link::{
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::LoroStreamsAuthToken;
 use crate::loro_streams::{
-    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, presence_stream_url,
+    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url_in_bucket, presence_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
@@ -1539,7 +1539,13 @@ impl CloudCoordinator {
         let room = DataPlaneRoom::FlockDoc {
             flock_doc_id: flock_doc_id.clone(),
         };
-        let stream_url = durable_stream_url(&gateway_base_url, &flock_doc_id);
+        let Ok(stream_url) = durable_stream_url_in_bucket(
+            &gateway_base_url,
+            self.workspace_bucket_id(&workspace_id),
+            &flock_doc_id,
+        ) else {
+            return;
+        };
         let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, true);
         self.ctx
             .sync_port
@@ -2142,9 +2148,21 @@ impl CloudCoordinator {
     ) -> PortResult<()> {
         let snap = link.auth.current_or_proactive_refresh(self).await?;
         let workspace_id = link.workspace_id.as_str();
-        let presence_url = presence_stream_url(&snap.gateway_base_url, workspace_id);
+        let mode = self.workspace_stream_mode(workspace_id);
+        let presence_url = format!(
+            "{}?ephemeral=presence",
+            crate::loro_streams::meta_stream_url_in_bucket(
+                &snap.gateway_base_url,
+                mode.bucket_id(),
+                workspace_id
+            )?
+        );
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        let resources = self.machine_resources().await;
+        // Encrypted workspace presence permits only kind, machineId, instanceId and updatedAt.
+        let resources = match mode {
+            WorkspaceStreamMode::Plaintext => self.machine_resources().await,
+            WorkspaceStreamMode::Encrypted => None,
+        };
         if let Some(b64) = self.ctx.sync_port.encode_cloud_machine_presence(
             &self.ctx.machine_id,
             &self.presence_instance_id,
@@ -2173,6 +2191,9 @@ impl CloudCoordinator {
                 machine_id: self.ctx.machine_id.clone(),
                 online: true,
             });
+        }
+        if mode == WorkspaceStreamMode::Encrypted {
+            return Ok(());
         }
         let active_sessions: Vec<(String, Value)> = {
             let map = self.active_session_presence.lock();
@@ -2333,6 +2354,10 @@ impl CloudCoordinator {
             }
         });
 
+        self.spawn_machine_heartbeat(link);
+    }
+
+    fn spawn_machine_heartbeat(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
         let hb_coord = Arc::clone(self);
         let hb_link = Arc::clone(&link);
         link.spawn(async move {
@@ -2340,7 +2365,11 @@ impl CloudCoordinator {
                 0x5052_4553_4842_5431,
                 &[&hb_coord.ctx.machine_id, &hb_link.workspace_id],
             );
-            let max_backoff_ms = u64::try_from(PRESENCE_HEARTBEAT_INTERVAL.as_millis())
+            let interval = match hb_coord.workspace_stream_mode(&hb_link.workspace_id) {
+                WorkspaceStreamMode::Encrypted => Duration::from_secs(30),
+                WorkspaceStreamMode::Plaintext => PRESENCE_HEARTBEAT_INTERVAL,
+            };
+            let max_backoff_ms = u64::try_from(interval.as_millis())
                 .unwrap_or(15_000)
                 .max(300);
             let mut backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
@@ -2354,7 +2383,7 @@ impl CloudCoordinator {
                         .is_workspace_online(&hb_link.workspace_id)
                 {
                     backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
-                    PRESENCE_HEARTBEAT_INTERVAL
+                    interval
                 } else {
                     let now_mono = hb_coord.ctx.clock.now_monotonic_ms().as_u64();
                     backoff.on_connection_closed(None, now_mono, None)

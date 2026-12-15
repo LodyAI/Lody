@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 /// [`AuthTokenProvider`] bridging [`ClientHostBridge::current_auth_token`] and
 /// [`LodyControlBackend::streams_tokens`] for [`loro_repo_client::RepoClient`].
 pub struct LodyAuthTokenProvider {
+    engine: Option<std::sync::Weak<dyn crate::e2ee::ClientE2eeEngine>>,
     server_id: RwLock<ServerId>,
     control_backend: Arc<dyn LodyControlBackend>,
     host_bridge: Arc<dyn ClientHostBridge>,
@@ -25,11 +26,17 @@ impl LodyAuthTokenProvider {
     ) -> Self {
         let initial_server_id = control_backend.profile().server_id.clone();
         Self {
+            engine: None,
             server_id: RwLock::new(initial_server_id),
             control_backend,
             host_bridge,
             clock,
         }
+    }
+
+    pub(crate) fn with_security(mut self, engine: &Arc<dyn crate::e2ee::ClientE2eeEngine>) -> Self {
+        self.engine = Some(Arc::downgrade(engine));
+        self
     }
 
     /// Updates the active [`ServerId`] used when querying [`ClientHostBridge::current_auth_token`].
@@ -83,14 +90,41 @@ impl AuthTokenProvider for LodyAuthTokenProvider {
                     })?,
             );
 
-            let sync_token = self
-                .control_backend
-                .streams_tokens()
-                .mint_streams_sync_token_with_host_auth(&workspace_id, &active_host_token)
-                .await
-                .map_err(|err| {
-                    ClientError::Rejected(format!("streams sync token mint failed: {err}"))
-                })?;
+            let sync_token = match &self.engine {
+                Some(weak) => {
+                    let engine = weak
+                        .upgrade()
+                        .ok_or_else(|| ClientError::Rejected("security context closed".into()))?;
+                    match engine.workspace_security_mode(&workspace_id) {
+                        lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash } => Some(
+                            engine
+                                .content_grant(&workspace_id, &genesis_hash)
+                                .await
+                                .map_err(|_| {
+                                    ClientError::Rejected("encrypted grant unavailable".into())
+                                })?,
+                        ),
+                        lody_ports::WorkspaceSecurityMode::Plaintext => None,
+                        lody_ports::WorkspaceSecurityMode::Unknown => {
+                            return Err(ClientError::Rejected(
+                                "unknown workspace security mode".into(),
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
+            let sync_token = match sync_token {
+                Some(grant) => grant,
+                None => self
+                    .control_backend
+                    .streams_tokens()
+                    .mint_streams_sync_token_with_host_auth(&workspace_id, &active_host_token)
+                    .await
+                    .map_err(|err| {
+                        ClientError::Rejected(format!("streams sync token mint failed: {err}"))
+                    })?,
+            };
 
             let minted_token = Zeroizing::new(sync_token.token.trim().to_string());
             if minted_token.is_empty() {
