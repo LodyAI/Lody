@@ -18,7 +18,7 @@ import {
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -354,26 +354,97 @@ function readDaemonFailureContext(dataDir) {
   return parts.length > 0 ? `\n${parts.join('\n')}` : '';
 }
 
-function runLody(binary, args, env) {
-  const res = spawnSync(binary, args, {
-    env,
-    encoding: 'utf8',
-    timeout: 60_000,
-    windowsHide: true,
+async function runLody(binary, args, env, timeoutMs = 60_000) {
+  const startedAt = Date.now();
+  return await new Promise((resolve, reject) => {
+    const child = spawn(binary, args, {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let exitState = null;
+    let settled = false;
+    let pipeHangTimer = null;
+
+    child.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+
+    const finishErr = async (reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      if (pipeHangTimer) clearTimeout(pipeHangTimer);
+      try {
+        if (exitState === null) child.kill('SIGKILL');
+      } catch {}
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const diag = readDaemonFailureContext(env?.LODY_DATA_DIR);
+      let stateProbe = '';
+      try {
+        const metaPath = env?.LODY_DATA_DIR
+          ? path.join(env.LODY_DATA_DIR, 'run', 'daemon.json')
+          : null;
+        if (metaPath && existsSync(metaPath)) {
+          const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+          if (meta?.socketPath) {
+            const probe = await Promise.race([
+              daemonIpcRequest(meta.socketPath, 'GET', '/state', meta.token),
+              new Promise((_, rej) =>
+                setTimeout(() => rej(new Error('node /state probe timed out after 3s')), 3000)
+              ),
+            ]);
+            stateProbe = `\nnode /state probe: status=${probe.status} body=${probe.body}`;
+          }
+        }
+      } catch (probeErr) {
+        stateProbe = `\nnode /state probe error: ${probeErr instanceof Error ? probeErr.message : String(probeErr)}`;
+      }
+      reject(
+        new Error(
+          `lody ${args.join(' ')} ${reason} (exit=${JSON.stringify(exitState)}, elapsedMs=${Date.now() - startedAt}):\nstdout: ${stdout}\nstderr: ${stderr}${diag}${stateProbe}`
+        )
+      );
+    };
+
+    const overallTimer = setTimeout(() => {
+      void finishErr(`timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
+
+    child.once('error', (err) => {
+      void finishErr(`spawn error (${err.code ?? err.message})`);
+    });
+
+    child.once('exit', (code, signal) => {
+      exitState = { code, signal, atMs: Date.now() - startedAt };
+      pipeHangTimer = setTimeout(() => {
+        void finishErr('exited but stdio pipes remained open for 3000ms');
+      }, 3000);
+    });
+
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      clearTimeout(overallTimer);
+      if (pipeHangTimer) clearTimeout(pipeHangTimer);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const effectiveCode = code ?? exitState?.code ?? null;
+      if (effectiveCode !== 0) {
+        settled = true;
+        const diag = readDaemonFailureContext(env?.LODY_DATA_DIR);
+        reject(
+          new Error(
+            `lody ${args.join(' ')} failed (code=${effectiveCode}, signal=${signal}):\nstdout: ${stdout}\nstderr: ${stderr}${diag}`
+          )
+        );
+        return;
+      }
+      settled = true;
+      resolve(stdout.trim());
+    });
   });
-  if (res.error) {
-    const diag = readDaemonFailureContext(env?.LODY_DATA_DIR);
-    throw new Error(
-      `lody ${args.join(' ')} spawn error (${res.error.code ?? res.error.message}):\nstdout: ${res.stdout ?? ''}\nstderr: ${res.stderr ?? ''}${diag}`
-    );
-  }
-  if (res.status !== 0) {
-    const diag = readDaemonFailureContext(env?.LODY_DATA_DIR);
-    throw new Error(
-      `lody ${args.join(' ')} failed (${res.status}):\nstdout: ${res.stdout}\nstderr: ${res.stderr}${diag}`
-    );
-  }
-  return res.stdout.trim();
 }
 
 function daemonIpcRequest(socketPath, method, reqPath, token, body) {
@@ -752,16 +823,18 @@ export async function runSmoke({
   });
 
   try {
-    runLody(standaloneBin, ['--version'], smokeEnv);
-    runLody(standaloneBin, ['--help'], smokeEnv);
+    await runLody(standaloneBin, ['--version'], smokeEnv);
+    await runLody(standaloneBin, ['--help'], smokeEnv);
 
     // Phase 1: Cold start (no system Node, clean LODY_DATA_DIR, real Node tarball/zip via local mirror).
-    runLody(standaloneBin, ['daemon', 'start'], smokeEnv);
+    await runLody(standaloneBin, ['daemon', 'start'], smokeEnv);
     const daemonMeta = JSON.parse(readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8'));
     if (!daemonMeta?.controlSocketPath || !daemonMeta?.socketPath || !daemonMeta?.pid) {
       throw new Error(`daemon.json missing expected sockets or pid: ${JSON.stringify(daemonMeta)}`);
     }
-    const statusJson = JSON.parse(runLody(standaloneBin, ['daemon', 'status', '--json'], smokeEnv));
+    const statusJson = JSON.parse(
+      await runLody(standaloneBin, ['daemon', 'status', '--json'], smokeEnv)
+    );
     if (statusJson.pid !== daemonMeta.pid) {
       throw new Error(`Unexpected daemon status pid: ${JSON.stringify(statusJson)}`);
     }
@@ -780,9 +853,11 @@ export async function runSmoke({
       throw new Error(`GET /state missing machineId: ${stateRes.body}`);
     }
 
-    runLody(standaloneBin, ['project', 'add', projectDir, '--json'], smokeEnv);
-    runLody(standaloneBin, ['project', 'list', '--json'], smokeEnv);
-    const sessionList = JSON.parse(runLody(standaloneBin, ['session', 'list', '--json'], smokeEnv));
+    await runLody(standaloneBin, ['project', 'add', projectDir, '--json'], smokeEnv);
+    await runLody(standaloneBin, ['project', 'list', '--json'], smokeEnv);
+    const sessionList = JSON.parse(
+      await runLody(standaloneBin, ['session', 'list', '--json'], smokeEnv)
+    );
     const workspaceId = sessionList.workspaceId;
     if (!workspaceId) {
       throw new Error(`Missing workspaceId in session list: ${JSON.stringify(sessionList)}`);
@@ -881,7 +956,7 @@ export async function runSmoke({
 
     // Phase 2: Offline reuse + bundle corruption recovery (mirror stopped, unreachable closed port).
     const coldNodeStat = statSync(managedNodePath);
-    runLody(standaloneBin, ['daemon', 'stop'], smokeEnv);
+    await runLody(standaloneBin, ['daemon', 'stop'], smokeEnv);
     mirrorActive = false;
     await closeServer(mirrorServer);
     const offlinePort = await allocateClosedPort();
@@ -897,7 +972,7 @@ export async function runSmoke({
     writeFileSync(path.join(bundleDir, 'minimax-acp.js'), '');
     rmSync(path.join(bundleDir, '.lody-ready'), { force: true });
 
-    runLody(standaloneBin, ['daemon', 'start'], offlineEnv);
+    await runLody(standaloneBin, ['daemon', 'start'], offlineEnv);
     const offlineMeta = JSON.parse(readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8'));
 
     const offlineSessionId = 'smoke-minimax-offline-2';
@@ -985,7 +1060,7 @@ export async function runSmoke({
       );
     }
 
-    runLody(standaloneBin, ['daemon', 'stop'], offlineEnv);
+    await runLody(standaloneBin, ['daemon', 'stop'], offlineEnv);
     console.log(
       `Smoke verification passed for ${binary} (${distSpec.key}, managed Node v${NODE_VERSION} at ${managedNodePath}, preview + minimax offline reuse verified)`
     );
