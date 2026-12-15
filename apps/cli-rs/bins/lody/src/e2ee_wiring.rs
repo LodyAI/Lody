@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use lody_app::{LocalE2eeControlPort, RemoteE2eeRpcEnvelope};
+use lody_app::{ApplicationService, LocalE2eeControlPort, RemoteE2eeRpcEnvelope};
 use lody_backend::{
     CloudSyncBridge, ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
     E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeRpcEnvelope,
@@ -23,10 +23,11 @@ use lody_ports::{
     PortErrorKind, PortResult, WorkspaceId,
 };
 use lody_runtime::e2ee_gateway::{
-    ContinuationSourceTurn, HumanExecutionRoot, LedgerE2eeWorkspaceTrust, MachineKeyProvider,
-    MachineSharingReadPort, MemberDerivationReservation, RealtimeClaimPermit, RealtimeClaimResult,
-    RealtimeJournalRecord, RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey,
-    VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
+    ContinuationSourceTurn, DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor,
+    HumanExecutionRoot, LedgerE2eeWorkspaceTrust, MachineKeyProvider, MachineSharingReadPort,
+    MemberDerivationReservation, RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord,
+    RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot,
+    VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
 };
 use lody_runtime::{
     ContinuationProvenancePort, DaemonRuntime, E2eeWorkspaceTrustPort, MemberDerivationQuota,
@@ -49,7 +50,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -71,6 +72,8 @@ pub struct WiredE2eeBundle {
     pub local_control: Arc<dyn LocalE2eeControlPort>,
     network: BackendNetworkPolicy,
     machine_id: String,
+    effective_data_dir: PathBuf,
+    business_rpc_executor: Mutex<Option<Arc<dyn E2eeBusinessRpcExecutor>>>,
     clock: Arc<dyn ClockPort>,
 }
 
@@ -146,6 +149,8 @@ impl WiredE2eeBundle {
             local_control,
             network,
             machine_id,
+            effective_data_dir: effective_data_dir.to_path_buf(),
+            business_rpc_executor: Mutex::new(None),
             clock,
         })
     }
@@ -160,6 +165,17 @@ impl WiredE2eeBundle {
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
         self.keyring_bridge.attach_hub(engine_hub);
+        let executor: Arc<dyn E2eeBusinessRpcExecutor> =
+            Arc::new(DaemonE2eeBusinessRpcExecutor::new(
+                Arc::new(runtime.clone()) as Arc<dyn ApplicationService>,
+                runtime.code_collab_rpc(),
+                MachineId(self.machine_id.clone()),
+                Some(self.effective_data_dir.clone()),
+            ));
+        runtime
+            .e2ee_gateway()
+            .set_business_rpc_executor(Arc::clone(&executor));
+        *self.business_rpc_executor.lock() = Some(executor);
         runtime.set_local_e2ee_control(Arc::clone(&self.local_control));
         runtime.set_realtime_journal(Arc::clone(&self.realtime_journal));
         runtime.set_member_derivation_quota(Arc::clone(&self.quota));

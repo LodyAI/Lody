@@ -45,9 +45,14 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
+
+#[path = "e2ee_gateway_dispatch.rs"]
+pub mod e2ee_gateway_dispatch;
+
+pub use e2ee_gateway_dispatch::DaemonE2eeBusinessRpcExecutor;
 
 /// Verified workspace-level E2EE cryptographic trust anchor sourced from the ledger.
 #[derive(Debug, Clone)]
@@ -399,6 +404,22 @@ pub struct AuthorizedRemoteE2eeRequest {
     pub sorbet_config_id: Option<String>,
 }
 
+/// Executes a business RPC after the gateway has authenticated the device and applied policy.
+/// Implementations must use the supplied verified principal and workspace as the authority
+/// context; request parameters are data only.
+#[async_trait]
+pub trait E2eeBusinessRpcExecutor: Send + Sync {
+    /// Executes an admitted method with its original parameters, excluding the separately
+    /// authenticated execution-intent envelope fields.
+    async fn execute(
+        &self,
+        principal: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value>;
+}
+
 fn decode_hex_32(raw: &str, field: &str) -> PortResult<[u8; 32]> {
     let trimmed = raw.trim();
     if trimmed.len() != 64
@@ -490,6 +511,7 @@ pub struct E2eeRemoteRpcGateway {
     e2ee_remote_control_enabled: AtomicBool,
     realtime_journal: RwLock<Option<Arc<RealtimeJournal>>>,
     member_derivation_quota: RwLock<Option<Arc<MemberDerivationQuota>>>,
+    business_rpc_executor: RwLock<Option<Weak<dyn E2eeBusinessRpcExecutor>>>,
 }
 
 impl E2eeRemoteRpcGateway {
@@ -516,7 +538,13 @@ impl E2eeRemoteRpcGateway {
             e2ee_remote_control_enabled: AtomicBool::new(true),
             realtime_journal: RwLock::new(None),
             member_derivation_quota: RwLock::new(None),
+            business_rpc_executor: RwLock::new(None),
         }
+    }
+
+    /// Binds the optional business RPC executor used after E2EE authorization.
+    pub fn set_business_rpc_executor(&self, executor: Arc<dyn E2eeBusinessRpcExecutor>) {
+        *self.business_rpc_executor.write() = Some(Arc::downgrade(&executor));
     }
 
     /// Replaces the active [`E2eeWorkspaceTrustPort`] implementation.
@@ -962,10 +990,15 @@ impl E2eeRemoteRpcGateway {
                 E2eeFeatureTarget::Project { local_project_id } => local_project_id.clone(),
                 E2eeFeatureTarget::Machine => self.machine_id.0.clone(),
             };
+            let mut intent_params = request.params.clone();
+            if let Some(params) = intent_params.as_object_mut() {
+                params.remove("e2eeIntent");
+                params.remove("e2ee_intent");
+            }
             let content_digest = canonical_intent_digest(&json!({
                 "v": 1,
                 "method": &request.method,
-                "params": &request.params,
+                "params": intent_params,
             }))?;
             let subject = ExecutionIntentSubject {
                 kind: intent.kind,
@@ -1181,36 +1214,34 @@ impl E2eeRemoteRpcGateway {
                     "type": "machine/ping_response",
                     "machineId": self.machine_id.0,
                     "requestId": request.request_id,
-                    "ok": true,
+                    "success": true,
+                    "message": "pong",
                 })),
-                "machine/status" => Ok(json!({
-                    "type": "machine/status_response",
-                    "machineId": self.machine_id.0,
-                    "ok": true,
-                })),
-                "session/live-status"
-                | "session/cancel"
-                | "session/steer"
-                | "session/fork"
-                | "session/generate-title"
-                | "plugin/control" => {
-                    let session_id = request
-                        .params
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    Ok(json!({
-                        "type": format!("{}_response", request.method),
-                        "workspaceId": request.workspace_id.0,
-                        "machineId": self.machine_id.0,
-                        "sessionId": session_id,
-                        "requestId": request.request_id,
-                        "ok": true,
-                    }))
+                other => {
+                    let executor = self
+                        .business_rpc_executor
+                        .read()
+                        .as_ref()
+                        .and_then(Weak::upgrade);
+                    match executor {
+                        Some(executor) => {
+                            let mut params = request.params.clone();
+                            if let Some(params) = params.as_object_mut() {
+                                params.remove("e2eeIntent");
+                                params.remove("e2ee_intent");
+                            }
+                            executor
+                                .execute(
+                                    &authorized.principal,
+                                    &request.workspace_id,
+                                    other,
+                                    &params,
+                                )
+                                .await
+                        }
+                        None => Err(PortError::capability_unavailable("e2eeBusinessRpc")),
+                    }
                 }
-                other => Err(PortError::capability_unavailable(&format!(
-                    "e2eeRpc:{other}"
-                ))),
             }
         };
 
