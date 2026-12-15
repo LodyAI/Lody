@@ -1,3 +1,10 @@
+#[path = "mcp_feedback_runtime.rs"]
+mod mcp_feedback_runtime;
+#[path = "mcp_simulator_runtime.rs"]
+mod mcp_simulator_runtime;
+#[path = "mcp_today_runtime.rs"]
+mod mcp_today_runtime;
+
 use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
     revoke_preview_candidate_in_workspace,
@@ -443,6 +450,90 @@ impl ApplicationService for DaemonRuntime {
             session_id,
             kind,
             items,
+        )
+    }
+
+    fn today_read(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        args: Value,
+    ) -> PortResult<Value> {
+        mcp_today_runtime::handle_today_read(self, caller, workspace_id, action, args)
+    }
+
+    fn today_edit(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        args: Value,
+    ) -> PortResult<Value> {
+        mcp_today_runtime::handle_today_edit(self, caller, workspace_id, action, args)
+    }
+
+    fn submit_agent_feedback(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        feedback: &str,
+        cli_version: &str,
+    ) -> PortResult<Value> {
+        mcp_feedback_runtime::handle_submit_agent_feedback(
+            self,
+            caller,
+            workspace_id,
+            session_id,
+            feedback,
+            cli_version,
+        )
+    }
+
+    fn simulator_preview_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        platform: &str,
+        command: Value,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_simulator_preview_control(
+            self,
+            caller,
+            workspace_id,
+            session_id,
+            platform,
+            command,
+        )
+    }
+
+    fn propose_schedule_with_options(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        request_id: String,
+        title: String,
+        prompt_text: String,
+        rule: Value,
+        destination: Option<Value>,
+        target: Option<Value>,
+    ) -> PortResult<lody_ports::ScheduleProposalOutcome> {
+        self.block_on_sync(
+            "tokio runtime unavailable for schedule proposal",
+            self.handle_propose_schedule_with_options(
+                caller,
+                workspace_id,
+                invoking_session_id,
+                request_id,
+                title,
+                prompt_text,
+                rule,
+                destination,
+                target,
+            ),
         )
     }
 }

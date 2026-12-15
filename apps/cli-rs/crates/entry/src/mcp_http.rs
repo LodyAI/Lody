@@ -1335,6 +1335,43 @@ async fn execute_tool_call(
                     true,
                 );
             };
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback {
+                let mut err_obj = serde_json::Map::new();
+                err_obj.insert("ok".into(), Value::Bool(false));
+                err_obj.insert("code".into(), Value::String("INVALID_INPUT".to_string()));
+                err_obj.insert(
+                    "error".into(),
+                    Value::String(
+                        "host_not_loopback: preview candidate host must be a loopback address (localhost, 127.0.0.0/8, or ::1)".to_string(),
+                    ),
+                );
+                return mcp_tool_result(&Value::Object(err_obj), true);
+            }
+            let protocol = args
+                .get("protocol")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("http");
+            if protocol != "http" && protocol != "https" {
+                let mut err_obj = serde_json::Map::new();
+                err_obj.insert("ok".into(), Value::Bool(false));
+                err_obj.insert("code".into(), Value::String("INVALID_INPUT".to_string()));
+                err_obj.insert(
+                    "error".into(),
+                    Value::String(
+                        "invalid_protocol: protocol must be 'http' or 'https'".to_string(),
+                    ),
+                );
+                return mcp_tool_result(&Value::Object(err_obj), true);
+            }
             let Some(port) = args
                 .get("port")
                 .and_then(Value::as_u64)
@@ -1351,11 +1388,7 @@ async fn execute_tool_call(
                 session_id: ctx.session_id.clone(),
                 host: host.to_string(),
                 port,
-                protocol: args
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("http")
-                    .to_string(),
+                protocol: protocol.to_string(),
                 path: args
                     .get("path")
                     .and_then(Value::as_str)
@@ -2518,6 +2551,84 @@ mod tests {
         }))
         .expect("deserialize McpCreateRequest");
         assert_eq!(deserialized_create.source_turn_id, None);
+
+        shutdown.cancel();
+        task.await.expect("mcp task join");
+    }
+
+    #[tokio::test]
+    async fn report_preview_candidate_rejects_non_loopback_and_accepts_loopback() {
+        let svc = Arc::new(RecordingMcpAppService::new());
+        let shutdown = CancellationToken::new();
+        let (endpoint, task) =
+            start_mcp_http_server(svc.clone(), "m-local", "test-ver", shutdown.clone())
+                .await
+                .expect("spawn mcp");
+
+        let headers = encode_mcp_context_headers(&McpRequestContext {
+            session_id: SessionId("sess-prev".to_string()),
+            workspace_id: WorkspaceId("ws-prev".to_string()),
+            machine_id: "m-local".to_string(),
+            workdir: "/tmp/ws-prev".to_string(),
+            source_turn_id: None,
+        });
+        let hdr_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        for bad_host in [
+            "0.0.0.0",
+            "169.254.169.254",
+            "8.8.8.8",
+            "example.com",
+            "[::]",
+        ] {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "lody_report_preview_candidate",
+                    "arguments": { "host": bad_host, "port": 3000 }
+                }
+            })
+            .to_string();
+            let (status, resp_str) =
+                post_mcp_http(&endpoint.url, &endpoint.token, &hdr_refs, &body).await;
+            assert_eq!(status, 200);
+            let resp: Value = serde_json::from_str(&resp_str).expect("json");
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "expected non-loopback host {bad_host} to be rejected: {resp}"
+            );
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.contains("host_not_loopback"),
+                "expected host_not_loopback for {bad_host}, got {text}"
+            );
+        }
+
+        for good_host in ["localhost", "127.0.0.1", "[::1]"] {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "lody_report_preview_candidate",
+                    "arguments": { "host": good_host, "port": 3000, "protocol": "http" }
+                }
+            })
+            .to_string();
+            let (status, resp_str) =
+                post_mcp_http(&endpoint.url, &endpoint.token, &hdr_refs, &body).await;
+            assert_eq!(status, 200);
+            let resp: Value = serde_json::from_str(&resp_str).expect("json");
+            assert!(
+                resp["result"]["isError"].as_bool() != Some(true),
+                "expected loopback host {good_host} to succeed: {resp}"
+            );
+        }
 
         shutdown.cancel();
         task.await.expect("mcp task join");

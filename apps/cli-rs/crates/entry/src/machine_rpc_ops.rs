@@ -166,12 +166,31 @@ async fn handle_rpc_preview_status(
                 let proto = if cand.protocol.trim().is_empty() {
                     "http".to_string()
                 } else {
-                    cand.protocol
+                    cand.protocol.trim().to_string()
                 };
+                let url_host = if cand.host.contains(':')
+                    && !(cand.host.starts_with('[') && cand.host.ends_with(']'))
+                {
+                    format!("[{}]", cand.host)
+                } else {
+                    cand.host.clone()
+                };
+                let url_path = match cand
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    Some(p) if p.starts_with('/') => p.to_string(),
+                    Some(p) => format!("/{p}"),
+                    None => String::new(),
+                };
+                let public_url = format!("{proto}://{url_host}:{}{url_path}", cand.port);
+                let endpoint_id = format!("preview-{}-{}", cand.session_id.0, cand.port);
                 SessionPreviewConnectionWire {
-                    status: "closed".to_string(),
-                    endpoint_id: None,
-                    public_url: None,
+                    status: "active".to_string(),
+                    endpoint_id: Some(endpoint_id),
+                    public_url: Some(public_url),
                     closed_reason: None,
                     target: Some(SessionPreviewTargetWire {
                         protocol: proto,
@@ -179,7 +198,7 @@ async fn handle_rpc_preview_status(
                         port: cand.port,
                         path: cand.path,
                     }),
-                    approved_by_user_id: None,
+                    approved_by_user_id: Some(st.local_user_id.clone()),
                 }
             }),
         _ => None,
