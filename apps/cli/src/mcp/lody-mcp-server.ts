@@ -34,6 +34,7 @@ import {
   normalizeBotActionSpecs,
   normalizeBotProactiveCard,
   readSessionBotId,
+  validateScheduleTrigger,
   verifyWorkspaceBotOwnership,
   type BotActionSpec,
   type BotCollabRequestDoc,
@@ -710,7 +711,7 @@ const BotTriggerToolInputSchema = z
         'Short human-readable trigger title in the user language (required for "propose").'
       ),
     config: ConnectorTriggerConfigSchema.optional().describe(
-      'Plugin-specific connector config (e.g. { pluginId: "github", repoFullName, events, ... } or { pluginId: "webhook", sourceLabel, eventFilter }). When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
+      'Plugin-specific connector config: { pluginId: "schedule", trigger } (cron/interval/once/manual), { pluginId: "github", repoFullName, events, ... }, or { pluginId: "webhook", sourceLabel, eventFilter }. When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
     ),
     repoFullName: z
       .string()
@@ -7508,10 +7509,10 @@ export function buildSessionToolServer(
         BOT_TRIGGER_TOOL_NAME,
         {
           summary:
-            'List mounted Bot triggers, propose a connector trigger (GitHub, Webhook, etc.) for user confirmation, or pause a trigger.',
+            'List mounted Bot triggers, propose a connector trigger (Schedule, GitHub, Webhook, etc.) for user confirmation, or pause a trigger.',
           title: 'Manage Bot triggers',
           description:
-            'Manage standing event triggers on this Bot. Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a connector trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). For time-based recurring triggers, use lody_schedule propose with destination { kind: "existing_session", sessionId } targeting this Bot. Ready to call directly without lody_help.',
+            'Manage standing triggers on this Bot (bound to this Bot across conversation resets and running in isolated background contexts). Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a Schedule, GitHub, or Webhook trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). Ready to call directly without lody_help.',
           inputSchema: BotTriggerToolInputSchema,
           exemptFromHelp: true,
         },
@@ -7602,6 +7603,9 @@ export function buildSessionToolServer(
                 'Provide either config ({ pluginId, ... }) or GitHub shorthand (repoFullName and events) when proposing a trigger'
               );
             }
+            if (config.pluginId === 'schedule') {
+              validateScheduleTrigger(config.trigger);
+            }
             const triggerId = args.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
             const recommendedMode = args.policyMode ?? 'summarize_and_notify';
             const basePayload: BotTriggerUpsertPayload = {
@@ -7624,13 +7628,19 @@ export function buildSessionToolServer(
               },
             };
             const summaryLine = `${formatConnectorTriggerSummary(config)} · ${args.instruction.slice(0, 160)}`;
+            const connectorNoun =
+              config.pluginId === 'schedule'
+                ? '定时连接器'
+                : config.pluginId === 'github'
+                  ? 'GitHub 监测连接器'
+                  : '事件连接器';
             const actions =
               recommendedMode === 'auto_delegate'
                 ? [
                     {
                       id: 'enable_delegate',
                       label: '启用并允许自动创建子对话',
-                      description: '开启此 GitHub 监测连接器，并允许条件满足时自动拉起子对话处理。',
+                      description: `开启此${connectorNoun}，并允许条件满足时自动拉起子对话处理。`,
                       tone: 'primary' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7641,7 +7651,7 @@ export function buildSessionToolServer(
                     {
                       id: 'enable_notify',
                       label: '仅作为提醒启用（不自动建子对话）',
-                      description: '开启监测但仅发送摘要提醒，每次由你确认是否派发子对话。',
+                      description: `开启此${connectorNoun}但仅发送摘要提醒，每次由你确认是否派发子对话。`,
                       tone: 'default' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7654,7 +7664,7 @@ export function buildSessionToolServer(
                     {
                       id: 'enable_notify',
                       label: '启用连接器（仅总结提醒）',
-                      description: '捕获新动态后在对话中为你总结提醒，默认不自动创建子对话。',
+                      description: `开启此${connectorNoun}并在触发后为你总结提醒，默认不自动创建子对话。`,
                       tone: 'primary' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7665,7 +7675,7 @@ export function buildSessionToolServer(
                     {
                       id: 'enable_delegate',
                       label: '启用并允许自动创建子对话',
-                      description: '除提醒外，允许该连接器在命中时直接创建子对话跟进处理。',
+                      description: `除提醒外，允许此${connectorNoun}在命中时直接创建子对话跟进处理。`,
                       tone: 'default' as const,
                       intent: {
                         kind: 'client_command' as const,

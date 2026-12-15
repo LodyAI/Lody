@@ -213,6 +213,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               cleanBody: cleanBodyText(item.body),
               ...(typeof item.html_url === 'string' ? { url: item.html_url } : {}),
               externalRefLabel: `${repo}#${number}`,
+              ...(number > 0 ? { subjectKey: `gh:${number}` } : {}),
             });
           }
         }
@@ -251,6 +252,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               cleanBody: cleanBodyText(item.body),
               ...(typeof item.html_url === 'string' ? { url: item.html_url } : {}),
               externalRefLabel: `${repo}${numLabel}`,
+              ...(numMatch?.[1] ? { subjectKey: `gh:${numMatch[1]}` } : {}),
             });
           }
         }
@@ -292,6 +294,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
                 cleanBody: cleanBodyText(item.body),
                 ...(typeof item.html_url === 'string' ? { url: item.html_url } : {}),
                 externalRefLabel: `${repo}#${number}`,
+                ...(number > 0 ? { subjectKey: `gh:${number}` } : {}),
               });
             }
 
@@ -315,6 +318,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
                   cleanBody: cleanBodyText(item.body),
                   ...(typeof item.html_url === 'string' ? { url: item.html_url } : {}),
                   externalRefLabel: `${repo}#${number}`,
+                  ...(number > 0 ? { subjectKey: `gh:${number}` } : {}),
                 });
               }
             }
@@ -343,6 +347,17 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             const actorObj = (run.actor ?? {}) as { login?: string; type?: string };
             const bot = isBotLogin(actorObj.login, actorObj.type);
             if (config.excludeBots && bot) continue;
+            const linkedPrNumber = Array.isArray(run.pull_requests)
+              ? (run.pull_requests as Array<{ number?: unknown }>).find(
+                  (pr) => typeof pr?.number === 'number' && pr.number > 0
+                )?.number
+              : undefined;
+            const ciSubjectKey =
+              typeof linkedPrNumber === 'number'
+                ? `gh:${linkedPrNumber}`
+                : branch
+                  ? `ci:${branch.slice(0, 120)}`
+                  : `ci:${name.slice(0, 120)}`;
             recordEvent('workflow_run.failed', {
               dedupKey: `github:${repo}:workflow_run.failed:${String(runId)}:${String(run.run_attempt ?? 1)}`,
               eventKind: 'workflow_run.failed',
@@ -353,7 +368,9 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               cleanBody:
                 typeof run.display_title === 'string' ? run.display_title.slice(0, 600) : undefined,
               ...(typeof run.html_url === 'string' ? { url: run.html_url } : {}),
-              externalRefLabel: `${repo} CI`,
+              externalRefLabel:
+                typeof linkedPrNumber === 'number' ? `${repo}#${linkedPrNumber}` : `${repo} CI`,
+              subjectKey: ciSubjectKey,
             });
           }
         }
@@ -388,6 +405,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               cleanBody: cleanBodyText(rel.body),
               ...(typeof rel.html_url === 'string' ? { url: rel.html_url } : {}),
               externalRefLabel: `${repo}@${tag}`,
+              subjectKey: `release:${tag.slice(0, 120)}`,
             });
           }
         }

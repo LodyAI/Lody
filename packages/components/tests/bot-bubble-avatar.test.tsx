@@ -656,6 +656,19 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
     expect(panel!.textContent).toContain('添加 GitHub 连接器');
     expect(panel!.textContent).toContain('仅总结提醒（默认）');
     expect(panel!.textContent).toContain('允许自动创建子对话');
+
+    const backFromGithub = panel!.querySelector<HTMLButtonElement>('button[aria-label]');
+    await act(async () => {
+      backFromGithub!.click();
+    });
+    const scheduleCardAgain = panel!.querySelector<HTMLButtonElement>(
+      '[data-connector-card="schedule"]'
+    );
+    await act(async () => {
+      scheduleCardAgain!.click();
+    });
+    expect(panel!.textContent).toContain('添加定时连接器');
+    expect(panel!.textContent).toContain('仅总结提醒（默认）');
   });
 
   it('renders BotTriggerReceiptRow collapsed for routine runs and expanded with decision card for needs_decision', async () => {

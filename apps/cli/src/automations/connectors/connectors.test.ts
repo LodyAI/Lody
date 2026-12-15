@@ -31,7 +31,10 @@ import { composeTestSessionDoc } from '../../../tests/session-doc-fixture';
 import { createDefaultConnectorRegistry, type ConnectorPluginRegistry } from './registry';
 import { BotTriggerService } from './service';
 
-function createTriggerHarness(options?: { registry?: ConnectorPluginRegistry }) {
+function createTriggerHarness(options?: {
+  registry?: ConnectorPluginRegistry;
+  maxConcurrentContextsPerTrigger?: number;
+}) {
   const coordinatorId = 'coord-1' as SessionId;
   const machineId = 'machine-1' as MachineId;
   const workspaceId = 'workspace-1' as WorkspaceId;
@@ -134,6 +137,9 @@ function createTriggerHarness(options?: { registry?: ConnectorPluginRegistry }) 
     nowMs: () => now,
     fetchImpl,
     registry: options?.registry,
+    ...(options?.maxConcurrentContextsPerTrigger !== undefined
+      ? { maxConcurrentContextsPerTrigger: options.maxConcurrentContextsPerTrigger }
+      : {}),
     credentialProviders: [
       {
         authKind: 'github',
@@ -154,10 +160,25 @@ function createTriggerHarness(options?: { registry?: ConnectorPluginRegistry }) 
     manager,
     service,
     responses,
-    findTriggerContextSession(triggerId: string): SessionMeta | undefined {
-      return [...metaMap.values()].find(
-        (m) => isBotBackgroundContextSession(m) && m.bot?.contextKey === `trigger:${triggerId}`
-      );
+    findTriggerContextSession(triggerId: string, subjectKey?: string): SessionMeta | undefined {
+      const expectedKey = subjectKey
+        ? `trigger:${triggerId}:${subjectKey}`
+        : `trigger:${triggerId}`;
+      return [...metaMap.values()].find((m) => {
+        if (!isBotBackgroundContextSession(m)) return false;
+        const key = m.bot?.contextKey;
+        if (!key) return false;
+        if (subjectKey) return key === expectedKey;
+        return key === expectedKey || key.startsWith(`${expectedKey}:`);
+      });
+    },
+    findTriggerContextSessions(triggerId: string): SessionMeta[] {
+      const prefix = `trigger:${triggerId}`;
+      return [...metaMap.values()].filter((m) => {
+        if (!isBotBackgroundContextSession(m)) return false;
+        const key = m.bot?.contextKey;
+        return key === prefix || Boolean(key?.startsWith(`${prefix}:`));
+      });
     },
     advanceBy(ms: number) {
       now += ms;
@@ -848,7 +869,8 @@ describe('BotTriggerService & pluggable connectors', () => {
     // Wake runs in background trigger context, Flock WorkItem is stored under botId, old/new main queues stay clean.
     const contextMeta = [...metaMap.values()].find(
       (m) =>
-        isBotBackgroundContextSession(m) && m.bot?.contextKey === 'trigger:trg_bot_survives_reset'
+        isBotBackgroundContextSession(m) &&
+        m.bot?.contextKey === 'trigger:trg_bot_survives_reset:gh:77'
     )!;
     expect(contextMeta).toBeDefined();
     expect(contextMeta.bot?.botId).toBe(botId);
@@ -1440,6 +1462,460 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(headers).toEqual({});
     expect(cursorStoreAccessed).toBe(false);
+
+    h.service.dispose();
+  });
+
+  it('runs Bot-native schedule connectors in ephemeral one-shot contexts across conversation resets and archives each run on settle', async () => {
+    const workspaceId = 'workspace-bot-schedule' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const botId: BotId = derivePrimaryBotId(workspaceId, 'user-owner');
+    const oldSessionId = 'bot-sched-old' as SessionId;
+    const newSessionId = 'bot-sched-new' as SessionId;
+    let now = Date.parse('2026-12-12T08:30:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'user-owner',
+      visibility: 'workspace',
+      name: 'ScheduleChief',
+      machineId,
+      activeSessionId: oldSessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        oldSessionId,
+        {
+          id: oldSessionId,
+          machineId,
+          userId: 'user-owner',
+          bot: { version: 1, botId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      openFlockDoc: (docId: string) => loroRepo.openFlockDoc(docId),
+      listDoc: async () =>
+        [...metaMap.values()].map((meta) => ({ docId: getSessionRoomId(meta.id), meta })),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+        else if (patch.id) metaMap.set(patch.id, patch as SessionMeta);
+      },
+      flush: async () => {},
+    };
+
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => {
+        let doc = docs.get(id);
+        if (!doc) {
+          doc = new SessionDocument(repo as never, id, async () => {}, logger);
+          composeTestSessionDoc(doc);
+          docs.set(id, doc);
+        }
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: 'user-owner',
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+    });
+
+    // Invalid cron fails fast on upsert.
+    const invalidRes = await service.handleAction(oldSessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_sched_bad',
+        title: 'Bad Cron',
+        enabled: true,
+        config: {
+          pluginId: 'schedule',
+          trigger: { kind: 'cron', expression: 'not-a-cron', timeZone: 'UTC' },
+        },
+        instruction: 'Check status.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+    expect(invalidRes.ok).toBe(false);
+
+    // Register a daily 09:00 UTC Bot-native schedule connector.
+    const upsertRes = await service.handleAction(oldSessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_sched_daily',
+        title: 'Morning Standup Check',
+        enabled: true,
+        config: {
+          pluginId: 'schedule',
+          trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+        },
+        instruction: 'Summarize open PRs and blockers.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+    expect(upsertRes.ok).toBe(true);
+
+    const statusRes = await service.handleAction(oldSessionId, { kind: 'status' });
+    expect(statusRes.connectors?.plugins.schedule?.status).toBe('builtin');
+
+    const scheduleContexts = () =>
+      [...metaMap.values()].filter(
+        (m) =>
+          isBotBackgroundContextSession(m) &&
+          m.bot?.contextKey?.startsWith('trigger:trg_sched_daily:')
+      );
+
+    // At 08:59 UTC: before due slot -> zero runs triggered.
+    now = Date.parse('2026-12-12T08:59:00.000Z');
+    await service.runPass();
+    expect(scheduleContexts()).toHaveLength(0);
+
+    // Reset Bot conversation to a brand-new activeSessionId before 09:00 UTC.
+    metaMap.set(oldSessionId, { ...metaMap.get(oldSessionId)!, isArchived: true });
+    metaMap.set(newSessionId, {
+      id: newSessionId,
+      machineId,
+      userId: 'user-owner',
+      bot: { version: 1, botId },
+      cliType: 'builtin',
+      agentType: 'claude',
+      status: SessionStatusFactory.idle(),
+      isArchived: false,
+    } as SessionMeta);
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'user-owner',
+      visibility: 'workspace',
+      name: 'ScheduleChief',
+      machineId,
+      activeSessionId: newSessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 2,
+    });
+
+    // At 09:00 UTC: fires immediately (no 10s coalesce wait) in a fresh ephemeral hidden context.
+    now = Date.parse('2026-12-12T09:00:00.000Z');
+    await service.runPass();
+    expect(scheduleContexts()).toHaveLength(1);
+    const firstRunCtx = scheduleContexts()[0]!;
+    expect(firstRunCtx.isArchived).toBe(false);
+    expect(firstRunCtx.bot?.botId).toBe(botId);
+
+    const newMainDoc = await manager.getOrCreateSessionDoc(newSessionId);
+    expect((await newMainDoc.getDocState()).mq).toHaveLength(0);
+
+    const firstRunDoc = await manager.getOrCreateSessionDoc(firstRunCtx.id);
+    const firstTurnId = (await firstRunDoc.getDocState()).mq[0]!.userTurnId;
+    await firstRunDoc.sessionData.commands.appendTurn({
+      id: `assistant:${firstTurnId}`,
+      role: 'assistant',
+      userTurnId: firstTurnId,
+      timestamp: new Date(now).toISOString(),
+      finished: true,
+      items: [
+        {
+          type: 'bot_message',
+          id: 'b-sched-1',
+          body: '早报：2 个 PR 待合并，CI 全部绿色。',
+          createdAt: now,
+        },
+      ],
+    } as never);
+
+    // Settling posts receipt to the NEW activeSessionId AND archives the one-shot context!
+    await service.handleTurnOutcome({
+      sessionId: firstRunCtx.id,
+      turnId: firstTurnId,
+      assistantTurnId: `assistant:${firstTurnId}`,
+      outcomeKind: 'succeeded',
+    });
+    expect(metaMap.get(firstRunCtx.id)?.isArchived).toBe(true);
+    const receiptEntries = (await newMainDoc.sessionData.history.readAll()).filter((entry) =>
+      entry.items?.some(
+        (item) => item.type === 'system_notice' && item.name === 'bot_trigger_receipt'
+      )
+    );
+    expect(receiptEntries).toHaveLength(1);
+    expect(
+      Object.values(readWorkspaceBotWorkItemsFromFlock(flockHandle.flock, botId))[0]
+    ).toMatchObject({
+      origin: 'trigger',
+      pluginId: 'schedule',
+      stage: 'done',
+    });
+
+    // Clicking "Run now" executes a fresh second one-shot context without clobbering tomorrow's slot.
+    now = Date.parse('2026-12-12T09:10:00.000Z');
+    const runNowRes = await service.handleAction(newSessionId, {
+      kind: 'run_now',
+      triggerId: 'trg_sched_daily',
+    });
+    expect(runNowRes.ok).toBe(true);
+    expect(runNowRes.matchedCount).toBe(1);
+    expect(scheduleContexts()).toHaveLength(2);
+    const manualRunCtx = scheduleContexts().find((m) => m.id !== firstRunCtx.id)!;
+    expect(manualRunCtx.isArchived).toBe(false);
+
+    // Advancing past misfire grace (3h late the next day at 12:00 UTC) skips the stale 09:00 slot.
+    now = Date.parse('2026-12-13T12:00:00.000Z');
+    await service.runPass();
+    expect(scheduleContexts()).toHaveLength(2);
+
+    // Next on-time slot (2026-12-14T09:00:00Z) fires cleanly again!
+    now = Date.parse('2026-12-14T09:00:00.000Z');
+    await service.runPass();
+    expect(scheduleContexts()).toHaveLength(3);
+
+    // One-time (`once`) schedule fires once and never fires again.
+    const onceRes = await service.handleAction(newSessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_sched_once',
+        title: 'Release Cut Reminder',
+        enabled: true,
+        config: {
+          pluginId: 'schedule',
+          trigger: { kind: 'once', at: '2026-12-14T10:00:00.000Z' },
+        },
+        instruction: 'Remind me to cut v1.2.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+    expect(onceRes.ok).toBe(true);
+    const onceContexts = () =>
+      [...metaMap.values()].filter(
+        (m) =>
+          isBotBackgroundContextSession(m) &&
+          m.bot?.contextKey?.startsWith('trigger:trg_sched_once:')
+      );
+    now = Date.parse('2026-12-14T10:00:00.000Z');
+    await service.runPass();
+    expect(onceContexts()).toHaveLength(1);
+    now = Date.parse('2026-12-14T11:00:00.000Z');
+    await service.runPass();
+    expect(onceContexts()).toHaveLength(1);
+
+    service.dispose();
+  });
+
+  it('partitions GitHub events by subjectKey into parallel isolated contexts, reuses PR contexts across comments/CI, and enforces concurrency caps', async () => {
+    const h = createTriggerHarness({ maxConcurrentContextsPerTrigger: 2 });
+
+    let phase: 'three_prs' | 'pr101_followups' = 'three_prs';
+    h.responses.set('/repos/LodyAI/Lody/pulls', () => {
+      if (phase === 'three_prs') {
+        return new Response(
+          JSON.stringify([
+            {
+              number: 101,
+              title: 'Add parallel trigger contexts',
+              created_at: '2026-11-26T02:01:05.000Z',
+              updated_at: '2026-11-26T02:01:05.000Z',
+              html_url: 'https://github.com/LodyAI/Lody/pull/101',
+              user: { login: 'alice', type: 'User' },
+              labels: [],
+              requested_reviewers: [],
+            },
+            {
+              number: 102,
+              title: 'Refactor workspace sync',
+              created_at: '2026-11-26T02:01:06.000Z',
+              updated_at: '2026-11-26T02:01:06.000Z',
+              html_url: 'https://github.com/LodyAI/Lody/pull/102',
+              user: { login: 'bob', type: 'User' },
+              labels: [],
+              requested_reviewers: [],
+            },
+            {
+              number: 103,
+              title: 'Fix mobile keyboard inset',
+              created_at: '2026-11-26T02:01:07.000Z',
+              updated_at: '2026-11-26T02:01:07.000Z',
+              html_url: 'https://github.com/LodyAI/Lody/pull/103',
+              user: { login: 'carol', type: 'User' },
+              labels: [],
+              requested_reviewers: [],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    h.responses.set('/repos/LodyAI/Lody/issues/comments', () => {
+      if (phase === 'pr101_followups') {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 5001,
+              body: 'Please also check edge cases on concurrency caps.',
+              created_at: '2026-11-26T02:02:15.000Z',
+              updated_at: '2026-11-26T02:02:15.000Z',
+              html_url: 'https://github.com/LodyAI/Lody/pull/101#issuecomment-5001',
+              issue_url: 'https://api.github.com/repos/LodyAI/Lody/issues/101',
+              user: { login: 'reviewer', type: 'User' },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    h.responses.set('/repos/LodyAI/Lody/actions/runs', () => {
+      if (phase === 'pr101_followups') {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 9001,
+                name: 'CI / Unit Tests',
+                head_branch: 'feat/parallel-contexts',
+                conclusion: 'failure',
+                html_url: 'https://github.com/LodyAI/Lody/actions/runs/9001',
+                created_at: '2026-11-26T02:02:20.000Z',
+                updated_at: '2026-11-26T02:02:20.000Z',
+                actor: { login: 'alice', type: 'User' },
+                pull_requests: [{ number: 101 }],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+    });
+
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_pr_parallel',
+        title: 'PR Review & CI Watch',
+        enabled: true,
+        config: {
+          pluginId: 'github',
+          repoFullName: 'LodyAI/Lody',
+          events: ['pr.opened', 'issue.commented', 'workflow_run.failed'],
+          excludeBots: true,
+          pollIntervalSec: 60,
+        },
+        instruction: 'Review PRs and track follow-up comments or CI failures.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+
+    // Poll & flush 3 distinct PRs with cap=2 -> PR #101 and PR #102 start in parallel, PR #103 waits.
+    h.advanceBy(61_000);
+    await h.service.runPass();
+    h.advanceBy(11_000);
+    await h.service.runPass();
+
+    const ctx101 = h.findTriggerContextSession('trg_pr_parallel', 'gh:101');
+    const ctx102 = h.findTriggerContextSession('trg_pr_parallel', 'gh:102');
+    const ctx103Before = h.findTriggerContextSession('trg_pr_parallel', 'gh:103');
+    expect(ctx101).toBeDefined();
+    expect(ctx102).toBeDefined();
+    expect(ctx101!.id).not.toBe(ctx102!.id);
+    expect(ctx103Before).toBeUndefined();
+
+    // Follow-up comment + failed CI linked to PR #101 arrive -> BOTH coalesce onto PR #101's context!
+    phase = 'pr101_followups';
+    h.advanceBy(61_000);
+    await h.service.runPass();
+    h.advanceBy(11_000);
+    await h.service.runPass();
+
+    const ctx101Doc = await h.manager.getOrCreateSessionDoc(ctx101!.id);
+    const ctx101Queue = (await ctx101Doc.getDocState()).mq;
+    expect(ctx101Queue).toHaveLength(2);
+    const followupHeader = parseBotTriggerWakePrompt(ctx101Queue[1]!.acpSessionConfig.prompt);
+    expect(followupHeader?.eventCount).toBe(2);
+    expect(followupHeader?.events.map((e) => e.eventKind).sort()).toEqual([
+      'issue.commented',
+      'workflow_run.failed',
+    ]);
+    // Still capped at 2 active contexts; PR #103 remains queued until one settles.
+    expect(h.findTriggerContextSession('trg_pr_parallel', 'gh:103')).toBeUndefined();
+
+    // Settle PR #102 -> concurrency slot opens and next runPass() dispatches PR #103 immediately!
+    const ctx102Doc = await h.manager.getOrCreateSessionDoc(ctx102!.id);
+    const pr102TurnId = (await ctx102Doc.getDocState()).mq[0]!.userTurnId;
+    await ctx102Doc.sessionData.commands.appendTurn({
+      id: `assistant:${pr102TurnId}`,
+      role: 'assistant',
+      userTurnId: pr102TurnId,
+      timestamp: new Date(h.now()).toISOString(),
+      finished: true,
+      items: [
+        { type: 'bot_message', id: 'b-pr102', body: 'PR #102 reviewed.', createdAt: h.now() },
+      ],
+    } as never);
+    await h.service.handleTurnOutcome({
+      sessionId: ctx102!.id,
+      turnId: pr102TurnId,
+      assistantTurnId: `assistant:${pr102TurnId}`,
+      outcomeKind: 'succeeded',
+    });
+
+    await h.service.runPass();
+    const ctx103After = h.findTriggerContextSession('trg_pr_parallel', 'gh:103');
+    expect(ctx103After).toBeDefined();
+    expect(ctx103After!.id).not.toBe(ctx101!.id);
+    expect(ctx103After!.id).not.toBe(ctx102!.id);
+
+    // Deleting the trigger archives all 3 per-subject context sessions.
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'delete',
+      triggerId: 'trg_pr_parallel',
+    });
+    expect(h.metaMap.get(ctx101!.id)?.isArchived).toBe(true);
+    expect(h.metaMap.get(ctx102!.id)?.isArchived).toBe(true);
+    expect(h.metaMap.get(ctx103After!.id)?.isArchived).toBe(true);
 
     h.service.dispose();
   });

@@ -3703,6 +3703,7 @@
   "bot.triggers.saveError": "Не удалось сохранить коннектор",
   "bot.triggers.schedule.defaultPrompt": "Проверь текущие задачи проекта и открытые pull request и пришли краткую сводку прогресса.",
   "bot.triggers.schedule.defaultTitle": "Плановая проверка",
+  "bot.triggers.schedule.editTitle": "Редактировать коннектор расписания",
   "bot.triggers.schedule.newTitle": "Добавить коннектор расписания",
   "bot.triggers.state.enabledDelegate": "Включён (автоделегирование)",
   "bot.triggers.state.enabledNotify": "Включён (только уведомление)",

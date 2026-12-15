@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "连接器保存失败",
   "bot.triggers.schedule.defaultPrompt": "检查当前项目任务进展与开放中的 Pull Request，给我一份简明的进度汇报。",
   "bot.triggers.schedule.defaultTitle": "定时巡检",
+  "bot.triggers.schedule.editTitle": "编辑定时连接器",
   "bot.triggers.schedule.newTitle": "添加定时连接器",
   "bot.triggers.state.enabledDelegate": "已启用（允许自动建子对话）",
   "bot.triggers.state.enabledNotify": "已启用（仅总结提醒）",

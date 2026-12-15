@@ -1,5 +1,6 @@
 import type { ConnectorPluginId, ConnectorTriggerConfig } from '@lody/shared';
 import { githubConnectorPlugin } from './github';
+import { scheduleConnectorPlugin } from './schedule';
 import type { ConnectorPluginRuntime } from './types';
 import { webhookConnectorPlugin } from './webhook';
 
@@ -38,6 +39,7 @@ export class ConnectorPluginRegistry {
 
 export function createDefaultConnectorRegistry(): ConnectorPluginRegistry {
   return new ConnectorPluginRegistry()
+    .register(scheduleConnectorPlugin)
     .register(githubConnectorPlugin)
     .register(webhookConnectorPlugin);
 }

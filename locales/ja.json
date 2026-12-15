@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "コネクタの保存に失敗しました",
   "bot.triggers.schedule.defaultPrompt": "現在のプロジェクトタスクとオープン中のプルリクエストを確認し、簡潔な進捗サマリーを送ってください。",
   "bot.triggers.schedule.defaultTitle": "定期チェック",
+  "bot.triggers.schedule.editTitle": "スケジュールコネクタを編集",
   "bot.triggers.schedule.newTitle": "スケジュールコネクタを追加",
   "bot.triggers.state.enabledDelegate": "有効（自動委任）",
   "bot.triggers.state.enabledNotify": "有効（通知のみ）",

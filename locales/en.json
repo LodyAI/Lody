@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "Failed to save connector",
   "bot.triggers.schedule.defaultPrompt": "Review current project tasks and open pull requests, and send me a concise progress summary.",
   "bot.triggers.schedule.defaultTitle": "Scheduled Check-in",
+  "bot.triggers.schedule.editTitle": "Edit Schedule Connector",
   "bot.triggers.schedule.newTitle": "Add Schedule Connector",
   "bot.triggers.state.enabledDelegate": "Enabled (auto-delegate)",
   "bot.triggers.state.enabledNotify": "Enabled (notify only)",

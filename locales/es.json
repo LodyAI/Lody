@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "No se pudo guardar el conector",
   "bot.triggers.schedule.defaultPrompt": "Revisa las tareas actuales del proyecto y los pull requests abiertos, y envíame un resumen conciso del progreso.",
   "bot.triggers.schedule.defaultTitle": "Revisión programada",
+  "bot.triggers.schedule.editTitle": "Editar conector de horario",
   "bot.triggers.schedule.newTitle": "Añadir conector de horario",
   "bot.triggers.state.enabledDelegate": "Activado (autodelegar)",
   "bot.triggers.state.enabledNotify": "Activado (solo notificar)",

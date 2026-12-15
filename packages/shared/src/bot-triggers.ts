@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 
 export const CONNECTOR_PLUGIN_IDS = [
   'schedule',
@@ -32,7 +33,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
   {
     id: 'schedule',
     category: 'builtin',
-    deliveryMode: 'push',
+    deliveryMode: 'poll',
     status: 'available',
     authKind: 'none',
     titleKey: 'bot.triggers.plugins.schedule.title',
@@ -138,7 +139,22 @@ export const WebhookTriggerConfigSchema = z
 
 export type WebhookTriggerConfig = z.infer<typeof WebhookTriggerConfigSchema>;
 
+/**
+ * Bot-native schedule trigger configuration reusing `ScheduleTrigger`
+ * (standard 5-field cron, interval, once, manual + IANA timeZone) while running
+ * inside `BotTriggerService`'s botId-bound isolated background context pipeline.
+ */
+export const ScheduleTriggerConfigSchema = z
+  .object({
+    pluginId: z.literal('schedule'),
+    trigger: ScheduleTriggerSchema,
+  })
+  .strict();
+
+export type ScheduleTriggerConfig = z.infer<typeof ScheduleTriggerConfigSchema>;
+
 export const ConnectorTriggerConfigSchema = z.discriminatedUnion('pluginId', [
+  ScheduleTriggerConfigSchema,
   GitHubTriggerConfigSchema,
   WebhookTriggerConfigSchema,
 ]);
@@ -179,8 +195,29 @@ export function schedulePolicyTriggerId(scheduleId: string): string {
   return `sched:${scheduleId}`;
 }
 
+function formatScheduleTriggerCompact(trigger: ScheduleTrigger): string {
+  switch (trigger.kind) {
+    case 'cron':
+      return `${trigger.expression} (${trigger.timeZone})`;
+    case 'interval': {
+      const mins = Math.round(trigger.everyMs / 60_000);
+      if (mins >= 60 && mins % 60 === 0) {
+        const hrs = mins / 60;
+        return hrs === 1 ? 'Every hour' : `Every ${hrs} hours`;
+      }
+      return mins <= 1 ? 'Every minute' : `Every ${mins} min`;
+    }
+    case 'once':
+      return `Once · ${trigger.at}`;
+    case 'manual':
+      return 'Manual';
+  }
+}
+
 export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): string {
   switch (config.pluginId) {
+    case 'schedule':
+      return formatScheduleTriggerCompact(config.trigger);
     case 'github': {
       const labelsSuffix =
         config.labels && config.labels.length > 0 ? ` [${config.labels.join(', ')}]` : '';
@@ -284,6 +321,13 @@ export const NormalizedTriggerEventSchema = z
     cleanBody: z.string().max(4000).optional(),
     url: z.string().trim().min(1).max(1024).optional(),
     externalRefLabel: z.string().trim().min(1).max(120).optional(),
+    /**
+     * Deterministic subject/thread routing key (e.g. `gh:101` for GitHub PR/Issue #101,
+     * `ci:main` for branch CI, `run:<slotMs>` for one-shot schedule runs).
+     * Events sharing a `subjectKey` coalesce and reuse the same isolated background context,
+     * while distinct subjects execute in parallel up to the trigger concurrency cap.
+     */
+    subjectKey: z.string().trim().min(1).max(160).optional(),
   })
   .strict();
 

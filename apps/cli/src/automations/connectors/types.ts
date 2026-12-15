@@ -68,8 +68,21 @@ export interface ConnectorPluginRuntime<
 > {
   readonly pluginId: ConnectorPluginId;
   readonly deliveryMode: ConnectorDeliveryMode;
-  /** Polling cadence for pull/hybrid plugins; omitted for pure push plugins. */
+  /**
+   * When true, each triggered run uses a fresh one-shot hidden background context
+   * that is archived immediately upon turn settlement (e.g. recurring schedules).
+   */
+  readonly ephemeralContext?: boolean;
+  /** Optional plugin-specific semantic validation run when saving a trigger config. */
+  validateConfig?(config: TConfig): void;
+  /** Polling cadence for fixed-interval poll/hybrid plugins. */
   getPollIntervalMs?(config: TConfig): number;
+  /**
+   * Exact next wall-clock timestamp (ms) when this plugin should next be evaluated
+   * (e.g. cron/interval/once schedule slots), or `null` when no future slot exists.
+   * When provided, takes precedence over fixed `getPollIntervalMs`.
+   */
+  getNextPollAt?(config: TConfig, cursor: TCursor | null, now: number): number | null;
   checkAuth(
     ctx: ConnectorHostContext,
     hints?: ConnectorWorkspaceHints
@@ -80,7 +93,8 @@ export interface ConnectorPluginRuntime<
     ctx: ConnectorHostContext,
     config: TConfig,
     cursor: TCursor | null,
-    now: number
+    now: number,
+    options?: { forceManual?: boolean }
   ): Promise<ConnectorPollResult<TCursor>>;
   /** Push-based event filter & deduplication when external events arrive via `ingestEvents`. */
   filterPushEvents?(

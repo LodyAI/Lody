@@ -7,10 +7,11 @@ import {
   getDeviceTimeZone,
   getServerNow,
   getSessionRoomId,
+  isTimedScheduleTrigger,
   normalizeBotTriggersMap,
   parseConnectorTriggerConfig,
-  resolveSessionConversationConfig,
   schedulePolicyTriggerId,
+  triggerToRecurrence,
   withScheduleRecurrenceTimeZone,
   type BotId,
   type ConnectorPluginId,
@@ -30,7 +31,6 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Switch } from '@lody/ui/switch';
@@ -64,7 +64,6 @@ import {
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
-import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
@@ -73,7 +72,6 @@ import {
   describeTrigger,
   scheduleRowTimeZone,
 } from '@/components/schedules/schedule-format';
-import { resolveScheduleProposalTarget } from '@/components/schedules/schedule-proposal-target';
 import { ScheduleRecurrenceEditor } from '@/components/schedules/schedule-recurrence-editor';
 import { useSchedules } from '@/hooks/use-schedules';
 import { useSessionDoc } from '@/hooks/use-session-doc';
@@ -715,13 +713,6 @@ type RoleOption = {
   readonly name: string;
 };
 
-type ScheduleSaveDraft = {
-  readonly title: string;
-  readonly recurrence: ScheduleRecurrence;
-  readonly prompt: string;
-  readonly policyMode: BotTriggerPolicyMode;
-};
-
 interface ConnectorPluginFormProps {
   readonly editDoc?: BotTriggerDoc;
   readonly pluginStatus?: ConnectorPluginStatus;
@@ -732,7 +723,6 @@ interface ConnectorPluginFormProps {
   readonly onDispatchTriggerAction: (
     action: BotTriggerAction
   ) => Promise<SessionBotTriggersResponse | null>;
-  readonly onSaveSchedule: (draft: ScheduleSaveDraft) => Promise<boolean>;
   readonly onSaved: () => void;
   readonly onCancel: () => void;
   readonly renderPermissionModeCards: (
@@ -1269,26 +1259,43 @@ function WebhookConnectorForm({
 }
 
 function ScheduleConnectorForm({
+  editDoc,
+  roles,
   machineTimeZone,
   saving,
   onSavingChange,
-  onSaveSchedule,
+  onDispatchTriggerAction,
   onSaved,
   onCancel,
   renderPermissionModeCards,
 }: ConnectorPluginFormProps) {
   const { t } = useTranslation();
-  const [title, setTitle] = useState('');
+  const parsed = useMemo(
+    () => (editDoc ? parseConnectorTriggerConfig(editDoc.configJson) : null),
+    [editDoc]
+  );
+  const existingTrigger = parsed?.pluginId === 'schedule' ? parsed.trigger : undefined;
+
+  const [title, setTitle] = useState(() => editDoc?.title ?? '');
   const [recurrence, setRecurrence] = useState<ScheduleRecurrence>(() =>
-    defaultScheduleRecurrence(machineTimeZone)
+    existingTrigger && isTimedScheduleTrigger(existingTrigger)
+      ? triggerToRecurrence(existingTrigger)
+      : defaultScheduleRecurrence(machineTimeZone)
   );
   const [prompt, setPrompt] = useState(() =>
-    t(
-      'bot.triggers.schedule.defaultPrompt',
-      'Review current project tasks and open pull requests, and send me a concise progress summary.'
-    )
+    editDoc
+      ? editDoc.instruction
+      : t(
+          'bot.triggers.schedule.defaultPrompt',
+          'Review current project tasks and open pull requests, and send me a concise progress summary.'
+        )
   );
-  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>('summarize_and_notify');
+  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>(
+    () => editDoc?.policyMode ?? 'summarize_and_notify'
+  );
+  const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
+    editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
 
   const handleSave = async () => {
     const cleanPrompt = prompt.trim();
@@ -1296,15 +1303,51 @@ function ScheduleConnectorForm({
       toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
       return;
     }
+    const resolvedTitle =
+      title.trim() || t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in');
+    const now = getServerNow();
+    let trigger;
+    try {
+      trigger = applyScheduleRecurrence(
+        withScheduleRecurrenceTimeZone(recurrence, machineTimeZone),
+        now,
+        existingTrigger
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+      return;
+    }
+
     onSavingChange(true);
     try {
-      const ok = await onSaveSchedule({
-        title: title.trim() || t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in'),
-        recurrence,
-        prompt: cleanPrompt,
-        policyMode,
+      const reply = await onDispatchTriggerAction({
+        kind: 'upsert',
+        payload: {
+          ...(editDoc ? { triggerId: editDoc.id } : {}),
+          title: resolvedTitle,
+          enabled: editDoc ? editDoc.enabled : true,
+          config: {
+            pluginId: 'schedule',
+            trigger,
+          },
+          instruction: cleanPrompt,
+          policy: {
+            mode: policyMode,
+            ...(policyMode === 'auto_delegate' && allowedRoles.length > 0
+              ? { allowedRoleIds: allowedRoles }
+              : {}),
+            maxChildrenPerRun: 2,
+          },
+        },
       });
-      if (ok) onSaved();
+      if (reply) {
+        toast.success(
+          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+            title: resolvedTitle,
+          })
+        );
+        onSaved();
+      }
     } finally {
       onSavingChange(false);
     }
@@ -1342,6 +1385,13 @@ function ScheduleConnectorForm({
           </div>
 
           {renderPermissionModeCards(policyMode, setPolicyMode)}
+
+          <AllowedRolesField
+            policyMode={policyMode}
+            roles={roles}
+            selectedIds={allowedRoles}
+            onChange={setAllowedRoles}
+          />
         </div>
       </div>
 
@@ -1386,7 +1436,9 @@ const CONNECTOR_PLUGIN_UI_REGISTRY: Partial<
   schedule: {
     newTitleKey: 'bot.triggers.schedule.newTitle',
     defaultNewTitle: 'Add Schedule Connector',
-    supportsEdit: false,
+    editTitleKey: 'bot.triggers.schedule.editTitle',
+    defaultEditTitle: 'Edit Schedule Connector',
+    supportsEdit: true,
     Form: ScheduleConnectorForm,
   },
 };
@@ -1440,7 +1492,6 @@ export function BotConnectorsPanel({
   const coordinatorSession = useAtomValue(
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))
   ) as SessionMeta | undefined;
-  const agents = useAtomValue(getAllAgentConfigAtom);
   const { roles } = useWorkspaceAgentRoles();
   const machines = useAtomValue(getMachineMetaMapAtom);
   const { doc: coordinatorDoc } = useSessionDoc(coordinatorSessionId, { syncEnabled: false });
@@ -1476,14 +1527,20 @@ export function BotConnectorsPanel({
 
     const items: UnifiedMountedItem[] = [];
     for (const doc of Object.values(triggersMap)) {
-      if (doc.pluginId === 'schedule' || doc.id.startsWith('sched:')) continue;
+      if (doc.id.startsWith('sched:')) continue;
       const liveCheckAt = Math.max(doc.lastCheckAt ?? 0, lastCheckAtByTriggerId[doc.id] ?? 0);
+      const parsedConfig =
+        doc.pluginId === 'schedule' ? parseConnectorTriggerConfig(doc.configJson) : null;
+      const localizedSummary =
+        parsedConfig?.pluginId === 'schedule'
+          ? describeTrigger(parsedConfig.trigger, t, i18n.language)
+          : (doc.summary ?? doc.instruction);
       items.push({
         kind: 'connector',
         id: doc.id,
         pluginId: doc.pluginId,
         title: doc.title,
-        summary: doc.summary ?? doc.instruction,
+        summary: localizedSummary,
         enabled: doc.enabled,
         policyMode: doc.policyMode,
         ...(liveCheckAt > 0 ? { lastCheckAt: liveCheckAt } : {}),
@@ -1601,106 +1658,6 @@ export function BotConnectorsPanel({
     setView({ kind: 'plugin', pluginId: plugin.id });
   };
 
-  const handleSaveSchedule = useCallback(
-    async (draft: ScheduleSaveDraft): Promise<boolean> => {
-      if (!runtime || !currentUser || !coordinatorSession) {
-        toast.error(t('bot.triggers.daemonUnavailable', 'Local daemon unavailable'));
-        return false;
-      }
-      try {
-        const history = await runtime.withSessionStore(coordinatorSessionId, (store) =>
-          readSessionHistoryMetadata(store.sessionData.history)
-        );
-        const runConfig = resolveSessionConversationConfig(history);
-        const scheduleId = uuid();
-        const now = getServerNow();
-        const trigger = applyScheduleRecurrence(
-          withScheduleRecurrenceTimeZone(draft.recurrence, machineTimeZone),
-          now
-        );
-        const resolved = resolveScheduleProposalTarget({
-          meta: {
-            proposalId: scheduleId,
-            title: draft.title,
-            prompt: draft.prompt,
-            rule: { kind: 'daily', hour: 9, minute: 0 },
-            destination: { kind: 'existing_session', sessionId: coordinatorSessionId },
-          },
-          conversation: {
-            session: coordinatorSession,
-            runConfig: {
-              modeId: runConfig.modeId,
-              modelId: runConfig.modelId,
-              configOptionValues: runConfig.configOptionValues,
-            },
-          },
-          agents,
-          roles,
-        });
-        if (!resolved.ok) {
-          toast.error(t('schedules.saveError', 'The schedule could not be saved.'));
-          return false;
-        }
-        const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        await runtime.withScheduleStore(
-          scheduleId,
-          () =>
-            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
-            }).save({
-              scheduleId,
-              activationId: uuid(),
-              activityId: `bot-trigger-${scheduleId}`,
-              actorId: currentUser.id,
-              now,
-              create: true,
-              draft: {
-                title: draft.title,
-                prompt: draft.prompt,
-                trigger,
-                machineId: resolved.target.agentConfig.machineId,
-                agent: resolved.target.agent,
-                ...(resolved.target.project ? { project: resolved.target.project } : {}),
-                destination: { kind: 'existing_session', sessionId: coordinatorSessionId },
-                misfirePolicy: { kind: 'run_once' },
-                overlapPolicy: 'queue_one',
-                retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
-              },
-            }),
-          { create: true }
-        );
-        await dispatchTriggerAction({
-          kind: 'set_policy',
-          triggerId: schedulePolicyTriggerId(scheduleId),
-          scheduleId,
-          title: draft.title,
-          policy: { mode: draft.policyMode, maxChildrenPerRun: 2 },
-        });
-        toast.success(
-          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
-            title: draft.title,
-          })
-        );
-        return true;
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : String(error));
-        return false;
-      }
-    },
-    [
-      agents,
-      coordinatorSession,
-      coordinatorSessionId,
-      currentUser,
-      dispatchTriggerAction,
-      machineTimeZone,
-      roles,
-      runtime,
-      t,
-    ]
-  );
-
   const handleToggleItem = async (item: UnifiedMountedItem) => {
     setBusyId(item.id);
     try {
@@ -1761,9 +1718,11 @@ export function BotConnectorsPanel({
         const reply = await dispatchTriggerAction({ kind: 'run_now', triggerId: item.id });
         if (reply) {
           toast.success(
-            t('bot.triggers.checkedToast', 'Checked “{{title}}” for new events', {
-              title: item.title,
-            })
+            item.pluginId === 'schedule'
+              ? t('schedules.runStarted', 'Run requested for “{{title}}”.', { title: item.title })
+              : t('bot.triggers.checkedToast', 'Checked “{{title}}” for new events', {
+                  title: item.title,
+                })
           );
         }
       } else if (runtime && currentUser) {
@@ -2072,7 +2031,6 @@ export function BotConnectorsPanel({
           saving={saving}
           onSavingChange={setSaving}
           onDispatchTriggerAction={dispatchTriggerAction}
-          onSaveSchedule={handleSaveSchedule}
           onSaved={() => setView({ kind: 'list' })}
           onCancel={handleBack}
           renderPermissionModeCards={renderPermissionModeCards}
@@ -2112,7 +2070,7 @@ export function BotConnectorsPanel({
                     item.kind === 'schedule' || manifest?.deliveryMode !== 'push';
                   const metaParts: string[] = [];
                   if (item.kind === 'connector') {
-                    if (item.lastCheckAt) {
+                    if (item.lastCheckAt && item.pluginId !== 'schedule') {
                       metaParts.push(
                         t('bot.triggers.meta.lastChecked', 'Checked {{time}}', {
                           time: formatLocalizedRelativeTime(item.lastCheckAt, t, stableNow),
@@ -2196,16 +2154,16 @@ export function BotConnectorsPanel({
                               disabled={isBusy}
                               onClick={() => void handleRunNow(item)}
                               title={
-                                item.kind === 'connector'
-                                  ? t('bot.triggers.checkNow', 'Check now')
-                                  : t('bot.triggers.runNow', 'Run now')
+                                item.pluginId === 'schedule'
+                                  ? t('bot.triggers.runNow', 'Run now')
+                                  : t('bot.triggers.checkNow', 'Check now')
                               }
                               {...stylex.props(styles.iconActionBtn)}
                             >
-                              {item.kind === 'connector' ? (
-                                <RefreshCw size={13} />
-                              ) : (
+                              {item.pluginId === 'schedule' ? (
                                 <Play size={13} />
+                              ) : (
+                                <RefreshCw size={13} />
                               )}
                             </button>
                           ) : null}

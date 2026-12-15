@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "連接器儲存失敗",
   "bot.triggers.schedule.defaultPrompt": "檢視目前的專案任務進度與開啟中的 Pull Request，並提供一份簡明的進度摘要。",
   "bot.triggers.schedule.defaultTitle": "定時巡檢",
+  "bot.triggers.schedule.editTitle": "編輯排程連接器",
   "bot.triggers.schedule.newTitle": "新增排程連接器",
   "bot.triggers.state.enabledDelegate": "已啟用（允許自動委派）",
   "bot.triggers.state.enabledNotify": "已啟用（僅摘要通知）",

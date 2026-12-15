@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "커넥터 저장 실패",
   "bot.triggers.schedule.defaultPrompt": "현재 프로젝트 작업과 열려 있는 Pull Request를 검토하고 간결한 진행 상황 요약을 보내 주세요.",
   "bot.triggers.schedule.defaultTitle": "정기 점검",
+  "bot.triggers.schedule.editTitle": "일정 커넥터 편집",
   "bot.triggers.schedule.newTitle": "일정 커넥터 추가",
   "bot.triggers.state.enabledDelegate": "활성화됨 (자동 위임)",
   "bot.triggers.state.enabledNotify": "활성화됨 (알림만)",

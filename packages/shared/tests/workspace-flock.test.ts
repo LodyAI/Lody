@@ -52,7 +52,12 @@ import {
   resolveBotWorkItemNumbers,
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
-import type { BotTriggerDoc } from '../src/bot-triggers';
+import {
+  ConnectorTriggerConfigSchema,
+  NormalizedTriggerEventSchema,
+  formatConnectorTriggerSummary,
+  type BotTriggerDoc,
+} from '../src/bot-triggers';
 import { selectPrunableCollabRequestIds, type BotCollabRequestDoc } from '../src/bot-requests';
 import {
   BOT_AVATAR_URL_MAX_CHARS,
@@ -931,5 +936,44 @@ describe('WorkspaceBot first-class catalog rows', () => {
       'req-1',
       'req-3',
     ]);
+  });
+
+  it('validates ScheduleTriggerConfig, formats schedule summaries, and preserves normalized event subjectKey', () => {
+    const cronConfig = ConnectorTriggerConfigSchema.parse({
+      pluginId: 'schedule',
+      trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
+    });
+    expect(formatConnectorTriggerSummary(cronConfig)).toBe('0 9 * * 1-5 (Asia/Shanghai)');
+
+    const intervalConfig = ConnectorTriggerConfigSchema.parse({
+      pluginId: 'schedule',
+      trigger: {
+        kind: 'interval',
+        everyMs: 30 * 60_000,
+        anchorAt: '2026-12-12T00:00:00.000Z',
+      },
+    });
+    expect(formatConnectorTriggerSummary(intervalConfig)).toBe('Every 30 min');
+
+    const onceConfig = ConnectorTriggerConfigSchema.parse({
+      pluginId: 'schedule',
+      trigger: { kind: 'once', at: '2026-12-15T10:00:00.000Z' },
+    });
+    expect(formatConnectorTriggerSummary(onceConfig)).toBe('Once · 2026-12-15T10:00:00.000Z');
+
+    const manualConfig = ConnectorTriggerConfigSchema.parse({
+      pluginId: 'schedule',
+      trigger: { kind: 'manual' },
+    });
+    expect(formatConnectorTriggerSummary(manualConfig)).toBe('Manual');
+
+    const normalized = NormalizedTriggerEventSchema.parse({
+      dedupKey: 'gh:pr:101',
+      eventKind: 'pr.opened',
+      occurredAt: 1_700_000_000_000,
+      title: '[PR #101] Add parallel contexts',
+      subjectKey: 'gh:101',
+    });
+    expect(normalized.subjectKey).toBe('gh:101');
   });
 });

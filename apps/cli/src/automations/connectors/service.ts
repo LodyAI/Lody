@@ -51,7 +51,11 @@ import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { OrchestrationConnection, type DatabaseLocation } from '@/orchestration/platform/database';
 import { createSessionBackend } from '@/session/session-backend';
 import type { Logger } from '@/utils/logger';
-import { createDefaultConnectorRegistry, type ConnectorPluginRegistry } from './registry';
+import {
+  createDefaultConnectorRegistry,
+  type AnyConnectorPluginRuntime,
+  type ConnectorPluginRegistry,
+} from './registry';
 import type {
   ConnectorAuthKind,
   ConnectorCredentialProvider,
@@ -62,12 +66,16 @@ import type {
 } from './types';
 
 const COALESCE_WINDOW_MS = 10_000;
+const DEFERRED_RETRY_MS = 5_000;
 const TICK_MIN_SLEEP_MS = 2_000;
 const TICK_IDLE_SLEEP_MS = 30_000;
 const MAX_PENDING_EVENTS_PER_BATCH = 25;
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_TRIGGER_CONTEXT_MAX_TURNS = 10;
 const DEFAULT_TRIGGER_CONTEXT_MAX_AGE_MS = 24 * 60 * 60_000;
+const DEFAULT_MAX_CONCURRENT_CONTEXTS_PER_TRIGGER = 3;
+const DEFAULT_MAX_IDLE_CONTEXTS_PER_TRIGGER = 24;
+const DEFAULT_SUBJECT_KEY = 'default';
 
 type StoredTriggerRow = {
   id: string;
@@ -101,6 +109,8 @@ type StoredTurnPolicyRow = {
   bot_session_id: string;
   primary_session_id: string | null;
   trigger_id: string;
+  subject_key: string | null;
+  ephemeral_context: number;
   work_item_id: string | null;
   plugin_id: string | null;
   trigger_title: string | null;
@@ -110,6 +120,15 @@ type StoredTurnPolicyRow = {
   dispatched_children: number;
   settled_at: number | null;
   created_at: number;
+};
+
+type StoredTriggerContextRow = {
+  trigger_id: string;
+  subject_key: string;
+  context_session_id: string;
+  turn_count: number;
+  created_at: number;
+  last_used_at: number;
 };
 
 function parsePolicy(raw: string | null | undefined): BotTriggerPolicy {
@@ -233,6 +252,10 @@ export interface BotTriggerServiceDeps {
   triggerContextMaxAgeMs?: number;
   /** Max settled (`done`/accepted/archived) trigger WorkItems retained per Bot (default 40). */
   triggerWorkItemRetentionLimit?: number;
+  /** Max parallel per-subject background contexts running concurrently per trigger (default 3). */
+  maxConcurrentContextsPerTrigger?: number;
+  /** Max retained idle per-subject context sessions per trigger before archiving oldest (default 24). */
+  maxIdleContextsPerTrigger?: number;
 }
 
 export class BotTriggerService {
@@ -244,6 +267,8 @@ export class BotTriggerService {
   private readonly triggerContextMaxTurns: number;
   private readonly triggerContextMaxAgeMs: number;
   private readonly triggerWorkItemRetentionLimit: number;
+  private readonly maxConcurrentContextsPerTrigger: number;
+  private readonly maxIdleContextsPerTrigger: number;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private runningPass = false;
   private started = false;
@@ -263,6 +288,16 @@ export class BotTriggerService {
     this.triggerWorkItemRetentionLimit = Math.max(
       0,
       Math.floor(deps.triggerWorkItemRetentionLimit ?? BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT)
+    );
+    this.maxConcurrentContextsPerTrigger = Math.max(
+      1,
+      Math.floor(
+        deps.maxConcurrentContextsPerTrigger ?? DEFAULT_MAX_CONCURRENT_CONTEXTS_PER_TRIGGER
+      )
+    );
+    this.maxIdleContextsPerTrigger = Math.max(
+      1,
+      Math.floor(deps.maxIdleContextsPerTrigger ?? DEFAULT_MAX_IDLE_CONTEXTS_PER_TRIGGER)
     );
     for (const provider of deps.credentialProviders ?? []) {
       this.credentialProviders.set(provider.authKind, provider);
@@ -316,6 +351,8 @@ export class BotTriggerService {
         bot_session_id TEXT NOT NULL,
         primary_session_id TEXT,
         trigger_id TEXT NOT NULL,
+        subject_key TEXT,
+        ephemeral_context INTEGER NOT NULL DEFAULT 0,
         work_item_id TEXT,
         plugin_id TEXT,
         trigger_title TEXT,
@@ -326,6 +363,18 @@ export class BotTriggerService {
         settled_at INTEGER,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS bot_trigger_contexts (
+        trigger_id TEXT NOT NULL,
+        subject_key TEXT NOT NULL,
+        context_session_id TEXT NOT NULL,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL,
+        PRIMARY KEY (trigger_id, subject_key)
+      );
+      CREATE INDEX IF NOT EXISTS bot_trigger_contexts_used
+        ON bot_trigger_contexts(trigger_id, last_used_at);
     `);
 
     this.ensureColumn('bot_triggers', 'bot_id', 'TEXT');
@@ -334,6 +383,8 @@ export class BotTriggerService {
     this.ensureColumn('bot_triggers', 'context_created_at', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('bot_trigger_turns', 'bot_id', 'TEXT');
     this.ensureColumn('bot_trigger_turns', 'primary_session_id', 'TEXT');
+    this.ensureColumn('bot_trigger_turns', 'subject_key', 'TEXT');
+    this.ensureColumn('bot_trigger_turns', 'ephemeral_context', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('bot_trigger_turns', 'work_item_id', 'TEXT');
     this.ensureColumn('bot_trigger_turns', 'plugin_id', 'TEXT');
     this.ensureColumn('bot_trigger_turns', 'trigger_title', 'TEXT');
@@ -344,6 +395,8 @@ export class BotTriggerService {
     this.connection.raw.exec(`
       CREATE INDEX IF NOT EXISTS bot_triggers_bot
         ON bot_triggers(bot_id);
+      CREATE INDEX IF NOT EXISTS bot_trigger_turns_active
+        ON bot_trigger_turns(trigger_id, settled_at);
     `);
   }
 
@@ -688,6 +741,23 @@ export class BotTriggerService {
     return acceptedCount;
   }
 
+  private computeNextPollAt(
+    runtime: AnyConnectorPluginRuntime,
+    config: ConnectorTriggerConfig,
+    cursor: unknown,
+    now: number
+  ): number {
+    if (typeof runtime.getNextPollAt === 'function') {
+      const dueAt = runtime.getNextPollAt(config, cursor, now);
+      return typeof dueAt === 'number' && Number.isFinite(dueAt) && dueAt > 0 ? dueAt : 0;
+    }
+    if (typeof runtime.pollDelta === 'function') {
+      const pollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
+      return now + pollMs;
+    }
+    return 0;
+  }
+
   async handleAction(
     botSessionId: SessionId,
     action: BotTriggerAction
@@ -722,6 +792,7 @@ export class BotTriggerService {
           if (!runtime) {
             throw new Error(`Unsupported connector plugin: ${payload.config.pluginId}`);
           }
+          runtime.validateConfig?.(payload.config);
           const now = this.now();
           const triggerId = payload.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
           const existing = this.getRow(triggerId);
@@ -734,9 +805,8 @@ export class BotTriggerService {
             existing && !configChanged && existing.cursor_json
               ? JSON.parse(existing.cursor_json)
               : runtime.seedCursor(payload.config, now);
-          const supportsPoll = typeof runtime.pollDelta === 'function';
-          const pollMs = supportsPoll
-            ? (runtime.getPollIntervalMs?.(payload.config) ?? DEFAULT_POLL_INTERVAL_MS)
+          const nextPollAt = payload.enabled
+            ? this.computeNextPollAt(runtime, payload.config, cursor, now)
             : 0;
 
           const row: StoredTriggerRow = {
@@ -757,7 +827,7 @@ export class BotTriggerService {
             cursor_json: JSON.stringify(cursor),
             pending_events_json: '[]',
             coalesce_due_at: 0,
-            next_poll_at: payload.enabled && supportsPoll ? now + pollMs : 0,
+            next_poll_at: nextPollAt,
             last_check_at: existing?.last_check_at ?? null,
             last_triggered_at: existing?.last_triggered_at ?? null,
             last_error: null,
@@ -801,8 +871,8 @@ export class BotTriggerService {
 
           await this.syncTriggerDoc(row);
           await this.syncPushSubscriptionForRow(row);
-          if (payload.enabled && supportsPoll) {
-            this.scheduleNextTick(TICK_MIN_SLEEP_MS);
+          if (nextPollAt > 0) {
+            this.scheduleNextTick(Math.max(TICK_MIN_SLEEP_MS, nextPollAt - now));
           }
           return {
             type: 'session/bot-triggers_response',
@@ -819,13 +889,24 @@ export class BotTriggerService {
           }
           const now = this.now();
           let cursorJson = existing.cursor_json;
-          let supportsPoll = false;
+          let nextPollAt = 0;
           if (existing.config_json) {
             const parsed = ConnectorTriggerConfigSchema.safeParse(JSON.parse(existing.config_json));
             const runtime = parsed.success ? this.registry.get(parsed.data.pluginId) : undefined;
-            supportsPoll = typeof runtime?.pollDelta === 'function';
-            if (action.enabled && runtime && parsed.success && !cursorJson) {
-              cursorJson = JSON.stringify(runtime.seedCursor(parsed.data, now));
+            if (action.enabled && runtime && parsed.success) {
+              // Schedule-like plugins with exact next-slot calculation re-seed from `now` on re-enable
+              // so pausing never fires stale slots from while disabled.
+              const cursor =
+                !cursorJson || typeof runtime.getNextPollAt === 'function'
+                  ? runtime.seedCursor(parsed.data, now)
+                  : JSON.parse(cursorJson);
+              cursorJson = JSON.stringify(cursor);
+              nextPollAt =
+                typeof runtime.getNextPollAt === 'function'
+                  ? this.computeNextPollAt(runtime, parsed.data, cursor, now)
+                  : typeof runtime.pollDelta === 'function'
+                    ? now + 5_000
+                    : 0;
             }
           }
           this.connection.withImmediate(() => {
@@ -840,7 +921,7 @@ export class BotTriggerService {
                 botSessionId,
                 action.enabled ? 1 : 0,
                 cursorJson,
-                action.enabled && supportsPoll ? now + 5_000 : 0,
+                nextPollAt,
                 now,
                 existing.id
               );
@@ -848,7 +929,9 @@ export class BotTriggerService {
           const updated = this.getRow(existing.id)!;
           await this.syncTriggerDoc(updated);
           await this.syncPushSubscriptionForRow(updated);
-          if (action.enabled && supportsPoll) this.scheduleNextTick(TICK_MIN_SLEEP_MS);
+          if (nextPollAt > 0) {
+            this.scheduleNextTick(Math.max(TICK_MIN_SLEEP_MS, nextPollAt - now));
+          }
           return {
             type: 'session/bot-triggers_response',
             sessionId: botSessionId,
@@ -863,12 +946,29 @@ export class BotTriggerService {
             throw new Error('Trigger belongs to another Bot');
           }
           await this.stopPushSubscription(action.triggerId);
+          const contextSessionIdsToArchive = new Set<SessionId>();
+          if (existing?.context_session_id) {
+            contextSessionIdsToArchive.add(existing.context_session_id as SessionId);
+          }
           this.connection.withImmediate(() => {
+            const contextRows = this.connection.raw
+              .prepare(`SELECT context_session_id FROM bot_trigger_contexts WHERE trigger_id = ?`)
+              .all(action.triggerId) as Array<{ context_session_id: string }>;
+            for (const ctxRow of contextRows) {
+              if (ctxRow.context_session_id) {
+                contextSessionIdsToArchive.add(ctxRow.context_session_id as SessionId);
+              }
+            }
+            this.connection.raw
+              .prepare(`DELETE FROM bot_trigger_contexts WHERE trigger_id = ?`)
+              .run(action.triggerId);
             this.connection.raw
               .prepare(`DELETE FROM bot_triggers WHERE id = ?`)
               .run(action.triggerId);
           });
-          await this.archiveContextSession(existing?.context_session_id as SessionId | null);
+          for (const contextSessionId of contextSessionIdsToArchive) {
+            await this.archiveContextSession(contextSessionId);
+          }
           await this.removeTriggerDoc(
             existing?.bot_session_id ?? botSessionId,
             action.triggerId,
@@ -964,7 +1064,10 @@ export class BotTriggerService {
           if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
             throw new Error('Trigger not found');
           }
-          const matchedCount = await this.evaluateTriggerRow(existing, { immediateFlush: true });
+          const matchedCount = await this.evaluateTriggerRow(existing, {
+            immediateFlush: true,
+            forceManual: true,
+          });
           const refreshed = this.getRow(existing.id);
           return {
             type: 'session/bot-triggers_response',
@@ -1100,7 +1203,7 @@ export class BotTriggerService {
 
   private async evaluateTriggerRow(
     row: StoredTriggerRow,
-    options: { immediateFlush: boolean }
+    options: { immediateFlush: boolean; forceManual?: boolean }
   ): Promise<number> {
     if (!row.config_json) return 0;
     const configParsed = ConnectorTriggerConfigSchema.safeParse(JSON.parse(row.config_json));
@@ -1120,7 +1223,7 @@ export class BotTriggerService {
     }
 
     const now = this.now();
-    const pollIntervalMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
+    const backoffPollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
     const prevCursor = row.cursor_json ? (JSON.parse(row.cursor_json) as unknown) : null;
 
     try {
@@ -1128,7 +1231,8 @@ export class BotTriggerService {
         this.hostContext(row.bot_session_id as SessionId),
         config,
         prevCursor,
-        now
+        now,
+        options.forceManual ? { forceManual: true } : undefined
       );
 
       const existingPending = parsePendingEvents(row.pending_events_json);
@@ -1141,14 +1245,16 @@ export class BotTriggerService {
         }
       }
       const bounded = merged.slice(-MAX_PENDING_EVENTS_PER_BATCH);
+      const flushImmediately = options.immediateFlush || Boolean(runtime.ephemeralContext);
       const coalesceDue =
         bounded.length === 0
           ? 0
-          : options.immediateFlush
+          : flushImmediately
             ? now
             : row.coalesce_due_at > 0
               ? row.coalesce_due_at
               : now + COALESCE_WINDOW_MS;
+      const nextPollAt = row.enabled ? this.computeNextPollAt(runtime, config, nextCursor, now) : 0;
 
       const hadError = Boolean(row.last_error);
       this.connection.withImmediate(() => {
@@ -1162,7 +1268,7 @@ export class BotTriggerService {
             JSON.stringify(nextCursor),
             JSON.stringify(bounded),
             coalesceDue,
-            row.enabled ? now + pollIntervalMs : 0,
+            nextPollAt,
             now,
             hadError ? now : row.updated_at,
             row.id
@@ -1171,7 +1277,7 @@ export class BotTriggerService {
 
       const refreshed = this.getRow(row.id);
       if (refreshed) {
-        if (options.immediateFlush && bounded.length > 0) {
+        if (flushImmediately && bounded.length > 0) {
           await this.flushPendingBatch(refreshed);
         } else if (hadError) {
           // Only project back to Workspace Flock when durable error state actually cleared.
@@ -1190,7 +1296,7 @@ export class BotTriggerService {
              WHERE id = ?`
           )
           .run(
-            row.enabled ? now + pollIntervalMs : 0,
+            row.enabled ? now + backoffPollMs : 0,
             now,
             errMsg,
             errorChanged ? now : row.updated_at,
@@ -1205,52 +1311,140 @@ export class BotTriggerService {
     }
   }
 
+  private getTriggerContextRow(
+    triggerId: string,
+    subjectKey: string
+  ): StoredTriggerContextRow | undefined {
+    return this.connection.raw
+      .prepare(`SELECT * FROM bot_trigger_contexts WHERE trigger_id = ? AND subject_key = ?`)
+      .get(triggerId, subjectKey) as StoredTriggerContextRow | undefined;
+  }
+
+  private async pruneExcessIdleContexts(triggerId: string, keepSubjectKey: string): Promise<void> {
+    const contextRows = this.connection.raw
+      .prepare(`SELECT * FROM bot_trigger_contexts WHERE trigger_id = ? ORDER BY last_used_at ASC`)
+      .all(triggerId) as StoredTriggerContextRow[];
+    if (contextRows.length <= this.maxIdleContextsPerTrigger) return;
+
+    const activeRows = this.connection.raw
+      .prepare(
+        `SELECT DISTINCT COALESCE(subject_key, ?) AS subject_key
+         FROM bot_trigger_turns
+         WHERE trigger_id = ? AND settled_at IS NULL`
+      )
+      .all(DEFAULT_SUBJECT_KEY, triggerId) as Array<{ subject_key: string }>;
+    const activeSubjects = new Set(activeRows.map((r) => r.subject_key));
+    activeSubjects.add(keepSubjectKey);
+
+    let excess = contextRows.length - this.maxIdleContextsPerTrigger;
+    const toRemove: StoredTriggerContextRow[] = [];
+    for (const ctxRow of contextRows) {
+      if (excess <= 0) break;
+      if (activeSubjects.has(ctxRow.subject_key)) continue;
+      toRemove.push(ctxRow);
+      excess -= 1;
+    }
+    if (toRemove.length === 0) return;
+
+    this.connection.withImmediate(() => {
+      const delStmt = this.connection.raw.prepare(
+        `DELETE FROM bot_trigger_contexts WHERE trigger_id = ? AND subject_key = ?`
+      );
+      for (const ctxRow of toRemove) {
+        delStmt.run(triggerId, ctxRow.subject_key);
+      }
+    });
+    for (const ctxRow of toRemove) {
+      await this.archiveContextSession(ctxRow.context_session_id as SessionId);
+    }
+  }
+
   /**
    * Resolves or creates a dedicated hidden background Bot session (`contextKind: 'trigger'`)
-   * for `row`, keeping external trigger execution isolated from the user's primary Bot chat
-   * and rotating the context once it hits turn or age limits so external payloads never
-   * accumulate unboundedly in the resumed ACP transcript.
+   * for `(row, subjectKey)`, keeping external trigger execution isolated from the user's primary
+   * Bot chat.
+   *
+   * - Ephemeral plugins (e.g. `schedule`) always get a fresh one-shot session archived on settle.
+   * - Stateful plugins (e.g. `github`, `webhook`) reuse one context per `subjectKey` (so different
+   *   PRs/issues run in parallel while follow-ups on the same PR share history) and rotate once
+   *   turn or age limits are reached.
    */
   private async ensureTriggerContextSession(
     row: StoredTriggerRow,
     primaryMeta: SessionMeta,
-    botId: BotId | null
+    botId: BotId | null,
+    subjectKey: string,
+    ephemeral: boolean
   ): Promise<{ sessionId: SessionId; meta: SessionMeta }> {
     const now = this.now();
-    const existingContextId = row.context_session_id as SessionId | null;
-    if (existingContextId) {
-      const existingRecord = await this.deps.manager.repo
-        .getDocMeta(getSessionRoomId(existingContextId))
-        .catch(() => undefined);
-      const existingMeta = existingRecord?.meta as SessionMeta | undefined;
-      if (
-        existingRecord &&
-        existingMeta &&
-        !isLoroRepoDocDeleted(existingRecord) &&
-        !existingMeta.isArchived
-      ) {
-        const effectiveCreatedAt =
-          row.context_created_at > 0
-            ? row.context_created_at
-            : Date.parse(existingMeta.createdAt) || now;
-        const turnsExhausted = row.context_turn_count >= this.triggerContextMaxTurns;
-        const ageExhausted = now - effectiveCreatedAt >= this.triggerContextMaxAgeMs;
-        if (!turnsExhausted && !ageExhausted) {
-          if (row.context_created_at <= 0) {
+    const isDefaultSubject = subjectKey === DEFAULT_SUBJECT_KEY;
+    const contextKey = isDefaultSubject ? `trigger:${row.id}` : `trigger:${row.id}:${subjectKey}`;
+
+    if (!ephemeral) {
+      let existingCtx = this.getTriggerContextRow(row.id, subjectKey);
+      if (!existingCtx && isDefaultSubject && row.context_session_id) {
+        existingCtx = {
+          trigger_id: row.id,
+          subject_key: subjectKey,
+          context_session_id: row.context_session_id,
+          turn_count: row.context_turn_count,
+          created_at: row.context_created_at,
+          last_used_at: row.updated_at || now,
+        };
+      }
+
+      if (existingCtx) {
+        const existingContextId = existingCtx.context_session_id as SessionId;
+        const existingRecord = await this.deps.manager.repo
+          .getDocMeta(getSessionRoomId(existingContextId))
+          .catch(() => undefined);
+        const existingMeta = existingRecord?.meta as SessionMeta | undefined;
+        if (
+          existingRecord &&
+          existingMeta &&
+          !isLoroRepoDocDeleted(existingRecord) &&
+          !existingMeta.isArchived
+        ) {
+          const effectiveCreatedAt =
+            existingCtx.created_at > 0
+              ? existingCtx.created_at
+              : Date.parse(existingMeta.createdAt) || now;
+          const turnsExhausted = existingCtx.turn_count >= this.triggerContextMaxTurns;
+          const ageExhausted = now - effectiveCreatedAt >= this.triggerContextMaxAgeMs;
+          if (!turnsExhausted && !ageExhausted) {
             this.connection.withImmediate(() => {
               this.connection.raw
-                .prepare(`UPDATE bot_triggers SET context_created_at = ? WHERE id = ?`)
-                .run(effectiveCreatedAt, row.id);
+                .prepare(
+                  `INSERT INTO bot_trigger_contexts (
+                     trigger_id, subject_key, context_session_id, turn_count, created_at, last_used_at
+                   ) VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(trigger_id, subject_key) DO UPDATE SET
+                     created_at = excluded.created_at,
+                     last_used_at = excluded.last_used_at`
+                )
+                .run(
+                  row.id,
+                  subjectKey,
+                  existingContextId,
+                  existingCtx.turn_count,
+                  effectiveCreatedAt,
+                  now
+                );
+              if (isDefaultSubject && row.context_created_at <= 0) {
+                this.connection.raw
+                  .prepare(`UPDATE bot_triggers SET context_created_at = ? WHERE id = ?`)
+                  .run(effectiveCreatedAt, row.id);
+              }
             });
+            return { sessionId: existingContextId, meta: existingMeta };
           }
-          return { sessionId: existingContextId, meta: existingMeta };
+          await this.archiveContextSession(existingContextId);
         }
-        await this.archiveContextSession(existingContextId);
       }
     }
 
     const contextSessionId = randomUUID() as SessionId;
-    const contextKey = `trigger:${row.id}`;
+    const contextTitle = ephemeral || isDefaultSubject ? row.title : `${row.title} · ${subjectKey}`;
     const contextMeta: SessionMeta = {
       id: contextSessionId,
       machineId: this.deps.machineId,
@@ -1258,7 +1452,7 @@ export class BotTriggerService {
       userId: row.owner_user_id || primaryMeta.userId,
       status: SessionStatusFactory.idle(),
       isArchived: false,
-      title: row.title,
+      title: contextTitle.slice(0, 140),
       titleSource: 'user',
       cliType: primaryMeta.cliType,
       agentType: primaryMeta.agentType,
@@ -1278,15 +1472,27 @@ export class BotTriggerService {
     await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(contextSessionId), contextMeta);
     await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
 
-    this.connection.withImmediate(() => {
-      this.connection.raw
-        .prepare(
-          `UPDATE bot_triggers
-           SET context_session_id = ?, context_turn_count = 0, context_created_at = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(contextSessionId, now, now, row.id);
-    });
+    if (!ephemeral) {
+      this.connection.withImmediate(() => {
+        this.connection.raw
+          .prepare(
+            `INSERT OR REPLACE INTO bot_trigger_contexts (
+               trigger_id, subject_key, context_session_id, turn_count, created_at, last_used_at
+             ) VALUES (?, ?, ?, 0, ?, ?)`
+          )
+          .run(row.id, subjectKey, contextSessionId, now, now);
+        if (isDefaultSubject) {
+          this.connection.raw
+            .prepare(
+              `UPDATE bot_triggers
+               SET context_session_id = ?, context_turn_count = 0, context_created_at = ?, updated_at = ?
+               WHERE id = ?`
+            )
+            .run(contextSessionId, now, now, row.id);
+        }
+      });
+      await this.pruneExcessIdleContexts(row.id, subjectKey);
+    }
 
     return { sessionId: contextSessionId, meta: contextMeta };
   }
@@ -1433,24 +1639,53 @@ export class BotTriggerService {
     }
 
     const effectiveBotId = botId ?? (await this.resolveBotIdForSession(primarySessionId));
-    const { sessionId: contextSessionId, meta: contextMeta } =
-      await this.ensureTriggerContextSession(row, primaryMeta, effectiveBotId);
-
     const policy = parsePolicy(row.policy_json);
     const config = row.config_json
       ? ConnectorTriggerConfigSchema.safeParse(JSON.parse(row.config_json))
       : null;
     const summary = config?.success ? formatConnectorTriggerSummary(config.data) : undefined;
     const pluginId = row.plugin_id as ConnectorPluginId;
-    const prompt = formatBotTriggerWakePrompt({
-      triggerId: row.id,
-      pluginId,
-      title: row.title,
-      ...(summary ? { summary } : {}),
-      policy,
-      instruction: row.instruction,
-      events: pending,
-    });
+    const runtime = this.registry.get(pluginId);
+    const ephemeral = Boolean(runtime?.ephemeralContext);
+
+    // Partition pending events by subjectKey so distinct subjects (e.g. PR #101 vs PR #102)
+    // run in parallel isolated contexts while follow-ups on the same subject share history.
+    const groupedBySubject = new Map<string, NormalizedTriggerEvent[]>();
+    for (const ev of pending) {
+      const subjectKey = ev.subjectKey?.trim() || DEFAULT_SUBJECT_KEY;
+      const list = groupedBySubject.get(subjectKey);
+      if (list) list.push(ev);
+      else groupedBySubject.set(subjectKey, [ev]);
+    }
+
+    const activeSubjectRows = this.connection.raw
+      .prepare(
+        `SELECT DISTINCT COALESCE(subject_key, ?) AS subject_key
+         FROM bot_trigger_turns
+         WHERE trigger_id = ? AND settled_at IS NULL`
+      )
+      .all(DEFAULT_SUBJECT_KEY, row.id) as Array<{ subject_key: string }>;
+    const activeSubjects = new Set(activeSubjectRows.map((r) => r.subject_key));
+
+    const toDispatch: Array<{ subjectKey: string; events: NormalizedTriggerEvent[] }> = [];
+    for (const [subjectKey, events] of groupedBySubject) {
+      const alreadyActive = !ephemeral && activeSubjects.has(subjectKey);
+      if (alreadyActive || activeSubjects.size < this.maxConcurrentContextsPerTrigger) {
+        toDispatch.push({ subjectKey, events });
+        activeSubjects.add(subjectKey);
+      }
+    }
+
+    if (toDispatch.length === 0) {
+      const retryAt = this.now() + DEFERRED_RETRY_MS;
+      this.connection.withImmediate(() => {
+        this.connection.raw
+          .prepare(`UPDATE bot_triggers SET coalesce_due_at = ? WHERE id = ?`)
+          .run(retryAt, row.id);
+      });
+      this.scheduleNextTick(DEFERRED_RETRY_MS);
+      return;
+    }
 
     const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
     const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
@@ -1471,105 +1706,160 @@ export class BotTriggerService {
       primaryMeta
     );
 
-    const now = this.now();
-    const userTurnId = randomUUID();
-    const workItemId = `trg_${row.id.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 48)}_${userTurnId.slice(0, 8)}`;
-    const externalRefs = buildExternalRefsFromEvents(pluginId, pending);
-    const initialWorkItemTitle =
-      pending.length === 1 ? pending[0]!.title : `${row.title} (${pending.length})`;
+    for (const group of toDispatch) {
+      const { subjectKey, events } = group;
+      const { sessionId: contextSessionId, meta: contextMeta } =
+        await this.ensureTriggerContextSession(
+          row,
+          primaryMeta,
+          effectiveBotId,
+          subjectKey,
+          ephemeral
+        );
 
-    const acpSessionConfig = {
-      ...normalizeSessionTurnInputConfig(defaults),
-      prompt,
-      inputBlocks: [{ type: 'text' as const, text: prompt }],
-      cliType,
-      agentType,
-      ...(contextMeta.acpSessionId ? { resume: contextMeta.acpSessionId } : {}),
-    };
-
-    const e2eeIntent = this.deps.manager.isEncryptedWorkspace()
-      ? await this.deps.manager.signMachineInput({
-          sessionId: contextSessionId,
-          targetMachineId: this.deps.machineId,
-          userTurnId,
-          inputConfig: acpSessionConfig,
-        })
-      : undefined;
-
-    await this.upsertTriggerWorkItem({
-      botId: effectiveBotId,
-      primarySessionId,
-      workItemId,
-      updater: (existing) => ({
-        id: workItemId,
-        ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-        title: initialWorkItemTitle.slice(0, 160),
-        stage: 'working',
-        origin: 'trigger',
+      const prompt = formatBotTriggerWakePrompt({
         triggerId: row.id,
         pluginId,
-        contextSessionId,
-        summary: summary ?? row.title,
-        progressNote: `Handling ${pending.length} incoming ${pluginId} event(s)…`,
-        mode: 'delegated',
-        ...(externalRefs.length > 0 ? { externalRefs } : {}),
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      }),
-    });
+        title: row.title,
+        ...(summary ? { summary } : {}),
+        policy,
+        instruction: row.instruction,
+        events,
+      });
 
-    this.connection.withImmediate(() => {
-      this.connection.raw
-        .prepare(
-          `INSERT OR REPLACE INTO bot_trigger_turns (
-            user_turn_id, bot_id, bot_session_id, primary_session_id, trigger_id, work_item_id,
-            plugin_id, trigger_title, event_count, external_refs_json, policy_json,
-            dispatched_children, settled_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`
-        )
-        .run(
-          userTurnId,
-          effectiveBotId,
-          contextSessionId,
-          primarySessionId,
-          row.id,
-          workItemId,
+      const now = this.now();
+      const userTurnId = randomUUID();
+      const workItemId = `trg_${row.id.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 48)}_${userTurnId.slice(0, 8)}`;
+      const externalRefs = buildExternalRefsFromEvents(pluginId, events);
+      const initialWorkItemTitle =
+        events.length === 1 ? events[0]!.title : `${row.title} (${events.length})`;
+
+      const acpSessionConfig = {
+        ...normalizeSessionTurnInputConfig(defaults),
+        prompt,
+        inputBlocks: [{ type: 'text' as const, text: prompt }],
+        cliType,
+        agentType,
+        ...(contextMeta.acpSessionId ? { resume: contextMeta.acpSessionId } : {}),
+      };
+
+      const e2eeIntent = this.deps.manager.isEncryptedWorkspace()
+        ? await this.deps.manager.signMachineInput({
+            sessionId: contextSessionId,
+            targetMachineId: this.deps.machineId,
+            userTurnId,
+            inputConfig: acpSessionConfig,
+          })
+        : undefined;
+
+      await this.upsertTriggerWorkItem({
+        botId: effectiveBotId,
+        primarySessionId,
+        workItemId,
+        updater: (existing) => ({
+          id: workItemId,
+          ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+          title: initialWorkItemTitle.slice(0, 160),
+          stage: 'working',
+          origin: 'trigger',
+          triggerId: row.id,
           pluginId,
-          row.title,
-          pending.length,
-          externalRefs.length > 0 ? JSON.stringify(externalRefs) : null,
-          JSON.stringify(policy),
-          now
-        );
-      this.connection.raw
-        .prepare(
-          `UPDATE bot_triggers
-           SET pending_events_json = '[]',
-               coalesce_due_at = 0,
-               context_turn_count = context_turn_count + 1,
-               last_triggered_at = ?,
-               last_error = NULL,
-               updated_at = ?
-           WHERE id = ?`
-        )
-        .run(now, now, row.id);
-    });
+          contextSessionId,
+          summary: summary ?? row.title,
+          progressNote: `Handling ${events.length} incoming ${pluginId} event(s)…`,
+          mode: 'delegated',
+          ...(externalRefs.length > 0 ? { externalRefs } : {}),
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        }),
+      });
 
-    const contextDoc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
-    await contextDoc.pushMessageQueue({
-      task: prompt,
-      userId: row.owner_user_id,
-      userTurnId,
-      operationId: `trigger:${row.id}:${userTurnId}`,
-      timestamp: new Date(now).toISOString(),
-      isEditing: false,
-      editingStartedAt: undefined,
-      project: contextMeta.project,
-      acpSessionConfig,
-      e2eeIntent,
-    });
-    await this.signalQueue(contextDoc, contextMeta);
-    this.deps.enqueueSessionCheck?.(contextSessionId);
+      const dispatchedDedupKeys = new Set(events.map((ev) => ev.dedupKey));
+      this.connection.withImmediate(() => {
+        this.connection.raw
+          .prepare(
+            `INSERT OR REPLACE INTO bot_trigger_turns (
+              user_turn_id, bot_id, bot_session_id, primary_session_id, trigger_id,
+              subject_key, ephemeral_context, work_item_id, plugin_id, trigger_title,
+              event_count, external_refs_json, policy_json, dispatched_children,
+              settled_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`
+          )
+          .run(
+            userTurnId,
+            effectiveBotId,
+            contextSessionId,
+            primarySessionId,
+            row.id,
+            subjectKey,
+            ephemeral ? 1 : 0,
+            workItemId,
+            pluginId,
+            row.title,
+            events.length,
+            externalRefs.length > 0 ? JSON.stringify(externalRefs) : null,
+            JSON.stringify(policy),
+            now
+          );
+
+        if (!ephemeral) {
+          this.connection.raw
+            .prepare(
+              `UPDATE bot_trigger_contexts
+               SET turn_count = turn_count + 1, last_used_at = ?
+               WHERE trigger_id = ? AND subject_key = ?`
+            )
+            .run(now, row.id, subjectKey);
+        }
+
+        const latestRow = this.getRow(row.id);
+        const currentPending = parsePendingEvents(latestRow?.pending_events_json);
+        const remainingPending = currentPending.filter(
+          (ev) => !dispatchedDedupKeys.has(ev.dedupKey)
+        );
+        const nextCoalesceDue =
+          remainingPending.length === 0
+            ? 0
+            : latestRow && latestRow.coalesce_due_at > now
+              ? latestRow.coalesce_due_at
+              : now + DEFERRED_RETRY_MS;
+        this.connection.raw
+          .prepare(
+            `UPDATE bot_triggers
+             SET pending_events_json = ?,
+                 coalesce_due_at = ?,
+                 context_turn_count = CASE WHEN ? = 1 THEN context_turn_count + 1 ELSE context_turn_count END,
+                 last_triggered_at = ?,
+                 last_error = NULL,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            JSON.stringify(remainingPending),
+            nextCoalesceDue,
+            !ephemeral && subjectKey === DEFAULT_SUBJECT_KEY ? 1 : 0,
+            now,
+            now,
+            row.id
+          );
+      });
+
+      const contextDoc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
+      await contextDoc.pushMessageQueue({
+        task: prompt,
+        userId: row.owner_user_id,
+        userTurnId,
+        operationId: `trigger:${row.id}:${userTurnId}`,
+        timestamp: new Date(now).toISOString(),
+        isEditing: false,
+        editingStartedAt: undefined,
+        project: contextMeta.project,
+        acpSessionConfig,
+        e2eeIntent,
+      });
+      await this.signalQueue(contextDoc, contextMeta);
+      this.deps.enqueueSessionCheck?.(contextSessionId);
+    }
 
     const refreshed = this.getRow(row.id);
     if (refreshed) await this.syncTriggerDoc(refreshed);
@@ -1721,6 +2011,24 @@ export class BotTriggerService {
         escalateNeedsYou: outcome === 'needs_decision' || outcome === 'failed',
         now,
       });
+
+      if (turnRow.ephemeral_context === 1) {
+        await this.archiveContextSession(contextSessionId);
+      }
+
+      // If this trigger has deferred subjects waiting on the concurrency cap, release them now.
+      const triggerRow = this.getRow(turnRow.trigger_id);
+      if (triggerRow && triggerRow.enabled !== 0) {
+        const remaining = parsePendingEvents(triggerRow.pending_events_json);
+        if (remaining.length > 0) {
+          this.connection.withImmediate(() => {
+            this.connection.raw
+              .prepare(`UPDATE bot_triggers SET coalesce_due_at = ? WHERE id = ?`)
+              .run(now, triggerRow.id);
+          });
+          this.scheduleNextTick(250);
+        }
+      }
     }
 
     return settledAny;

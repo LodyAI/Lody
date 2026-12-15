@@ -3681,6 +3681,7 @@
   "bot.triggers.saveError": "Échec de l’enregistrement du connecteur",
   "bot.triggers.schedule.defaultPrompt": "Examinez les tâches en cours du projet et les pull requests ouvertes, puis envoyez-moi un résumé concis de l’avancement.",
   "bot.triggers.schedule.defaultTitle": "Point planifié",
+  "bot.triggers.schedule.editTitle": "Modifier le connecteur planifié",
   "bot.triggers.schedule.newTitle": "Ajouter un connecteur planifié",
   "bot.triggers.state.enabledDelegate": "Activé (auto-délégation)",
   "bot.triggers.state.enabledNotify": "Activé (notification seule)",
