@@ -102,6 +102,7 @@ export async function startFakeCloudServer(opts: {
   userId: string;
   cliToken: string;
   durableStreamsUpstreamUrl?: string;
+  proxyPresenceToRiverrun?: boolean;
   onAuthorizeDsRequest?: (info: {
     method: string;
     url: string;
@@ -512,7 +513,10 @@ export async function startFakeCloudServer(opts: {
           }
         }
         const ephemeral = url.searchParams.get('ephemeral');
-        if (!ephemeral && opts.durableStreamsUpstreamUrl) {
+        if (
+          opts.durableStreamsUpstreamUrl &&
+          (!ephemeral || (ephemeral === 'presence' && opts.proxyPresenceToRiverrun))
+        ) {
           const upstreamUrl = `${opts.durableStreamsUpstreamUrl.replace(/\/$/, '')}${reqPathWithQuery}`;
           const reqBody =
             method === 'GET' || method === 'HEAD' || method === 'DELETE'
