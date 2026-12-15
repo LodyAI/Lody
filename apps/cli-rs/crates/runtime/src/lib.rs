@@ -2013,7 +2013,10 @@ impl DaemonRuntime {
                     candidate.reported_at_ms = self.deps.clock.now_epoch_ms().as_i64();
                 }
                 if lody_app::ApplicationService::has_web_preview(self) {
-                    let _hold = self.tonbo_hold.enter_work("preview:candidate-report");
+                    let _hold = self.tonbo_hold.enter_work(format!(
+                        "preview:candidate-report:{}",
+                        self.deps.ids.next_uuid()
+                    ));
                     self.tonbo_hold.mark_activity("web-preview-candidate");
                     self.report_preview_candidate(caller, &workspace_id, &mut candidate)?;
                 }
