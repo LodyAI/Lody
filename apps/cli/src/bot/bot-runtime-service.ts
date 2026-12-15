@@ -16,6 +16,7 @@ import type {
   BotTriggerService,
   BotTriggerTurnOutcomeInput,
 } from '@/automations/connectors/service';
+import type { BotCollabRequestService } from './bot-collab-request-service';
 import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
 import { classifyMachinePresence } from '@/commands/session-machine-presence';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
@@ -64,6 +65,7 @@ export class BotRuntimeService {
   private readonly deps: BotRuntimeServiceDeps;
   private readonly childWatchdog: BotChildWatchdog;
   private triggerService?: BotTriggerService;
+  private collabRequestService?: BotCollabRequestService;
 
   constructor(deps: BotRuntimeServiceDeps) {
     this.deps = deps;
@@ -209,14 +211,32 @@ export class BotRuntimeService {
     return this.triggerService;
   }
 
+  setCollabRequests(service: BotCollabRequestService | undefined): void {
+    this.collabRequestService = service;
+  }
+
+  getCollabRequests(): BotCollabRequestService | undefined {
+    return this.collabRequestService;
+  }
+
   async onTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<void> {
-    if (!this.triggerService) return;
-    try {
-      await this.triggerService.handleTurnOutcome(input);
-    } catch (error) {
-      this.deps.logger.debug(
-        `[${input.sessionId}] Bot trigger turn settlement skipped: ${formatErrorMessage(error)}`
-      );
+    if (this.triggerService) {
+      try {
+        await this.triggerService.handleTurnOutcome(input);
+      } catch (error) {
+        this.deps.logger.debug(
+          `[${input.sessionId}] Bot trigger turn settlement skipped: ${formatErrorMessage(error)}`
+        );
+      }
+    }
+    if (this.collabRequestService) {
+      try {
+        await this.collabRequestService.handleTurnOutcome(input);
+      } catch (error) {
+        this.deps.logger.debug(
+          `[${input.sessionId}] Bot collaboration request turn settlement skipped: ${formatErrorMessage(error)}`
+        );
+      }
     }
   }
 

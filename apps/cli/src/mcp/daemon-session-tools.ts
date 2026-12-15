@@ -1,5 +1,6 @@
 import {
   buildSessionToolServer,
+  COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
   runWithMcpSessionContext,
   type McpSessionContext,
 } from './lody-mcp-server';
@@ -7,6 +8,7 @@ import type { SessionToolHandlers } from './session-tool-router';
 import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  readSessionBotContextKind,
   SessionToolResultSchema,
   type SessionMeta,
 } from '@lody/shared';
@@ -63,6 +65,12 @@ export async function executeDaemonSessionTool(
     (row.meta as SessionMeta).machineId !== daemon.machineId
   )
     throw new Error('Requester Session does not belong to this machine');
+  if (
+    readSessionBotContextKind(row.meta as SessionMeta) === 'collab_request' &&
+    !COLLAB_REQUEST_ALLOWED_MCP_TOOLS.has(name)
+  ) {
+    throw new Error(`Tool "${name}" is not permitted in an isolated collaboration request context`);
+  }
   const handler = getHandlers().get(name);
   if (!handler) throw new Error(`Unsupported daemon Session tool: ${name}`);
   const result = await runWithMcpSessionContext(frozenContext, () => handler(args));

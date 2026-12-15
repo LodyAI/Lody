@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   WORKSPACE_BOT_VERSION,
+  applyTextRewrites,
+  createSpecialistBotId,
+  derivePrimaryBotId,
   findPrimaryWorkspaceBot,
   listSpecialistWorkspaceBots,
+  type BotCollabRequestDoc,
   type BotId,
   type MachineId,
   type SessionBotDiagnosticsResponse,
@@ -13,6 +17,13 @@ import {
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
+import { extractDirectColleagueBotRequest } from '../src/components/bot/bot-collab-request-send';
+import {
+  buildBotMentionItems,
+  buildBotMentionRewrites,
+  hydrateBotMentionsFromText,
+  selectBotMentionCandidates,
+} from '../src/components/mentions/mention-bot-source';
 import { buildBotObservabilitySnapshot } from '../src/components/bot/bot-observability-model';
 import {
   advanceBotUnreadTracker,
@@ -1264,5 +1275,199 @@ describe('project board', () => {
       triggerPluginId: 'webhook',
       pendingAction: 'Confirm rollback?',
     });
+  });
+
+  it('builds Bot @ mention items by colleague display name without leaking private teammate Bots, expands to botId, and extracts direct @Colleague requests', () => {
+    const wsId = 'ws-collab' as WorkspaceId;
+    const alicePrimary: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: derivePrimaryBotId(wsId, 'alice'),
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Zelda',
+      activeSessionId: 'sess-alice-home' as SessionId,
+      machineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const bobPrimary: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: derivePrimaryBotId(wsId, 'bob'),
+      kind: 'primary',
+      ownerUserId: 'bob',
+      visibility: 'workspace',
+      name: 'Jarvis',
+      activeSessionId: 'sess-bob-home' as SessionId,
+      machineId,
+      createdAt: 110,
+      updatedAt: 110,
+      revision: 1,
+    };
+    const alicePrivate: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: createSpecialistBotId('alice', 'priv'),
+      kind: 'specialist',
+      ownerUserId: 'alice',
+      visibility: 'private',
+      name: 'Alice Secret',
+      activeSessionId: 'sess-alice-secret' as SessionId,
+      machineId,
+      createdAt: 120,
+      updatedAt: 120,
+      revision: 1,
+    };
+    const aliceShared: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: createSpecialistBotId('alice', 'rel'),
+      kind: 'specialist',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Release Bot',
+      activeSessionId: 'sess-alice-rel' as SessionId,
+      machineId,
+      createdAt: 130,
+      updatedAt: 130,
+      revision: 1,
+    };
+
+    const allBots = [alicePrimary, bobPrimary, alicePrivate, aliceShared];
+    const memberNames = new Map([
+      ['alice', '张三'],
+      ['bob', 'Bob'],
+    ]);
+
+    const itemsForBob = buildBotMentionItems(allBots, 'bob', memberNames);
+    expect(itemsForBob.map((item) => item.value)).toEqual([alicePrimary.id, aliceShared.id]);
+    expect(itemsForBob[0]).toMatchObject({
+      slug: '张三',
+      label: '张三',
+      isColleaguePrimary: true,
+    });
+    // Searchable by BOTH Bot custom name AND colleague display name (Primary Bot ranks first).
+    expect(selectBotMentionCandidates(itemsForBob, 'Zelda').map((item) => item.value)).toEqual([
+      alicePrimary.id,
+    ]);
+    expect(selectBotMentionCandidates(itemsForBob, '张三')[0]?.value).toBe(alicePrimary.id);
+
+    const rawText = '@张三 帮我确认一下发版时间';
+    const hydrated = hydrateBotMentionsFromText(rawText, itemsForBob);
+    expect(hydrated.mentions).toHaveLength(1);
+    expect(hydrated.mentions[0]).toMatchObject({
+      kind: 'bot',
+      value: alicePrimary.id,
+      start: 0,
+      end: 3,
+    });
+
+    const rewrites = buildBotMentionRewrites(rawText, hydrated.mentions, itemsForBob);
+    const expanded = applyTextRewrites(rawText, rewrites);
+    expect(expanded.text).toBe(`[Bot: 张三 (botId: ${alicePrimary.id})] 帮我确认一下发版时间`);
+    expect(expanded.spans).toEqual([
+      expect.objectContaining({
+        kind: 'bot',
+        label: '张三',
+        target: alicePrimary.id,
+      }),
+    ]);
+
+    // Direct leading @ColleaguePrimaryBot message matches deterministically.
+    const directMatch = extractDirectColleagueBotRequest({
+      inputBlocks: [{ type: 'text', text: expanded.text, spans: expanded.spans }],
+      bots: allBots,
+      currentUserId: 'bob',
+      workspaceId: wsId,
+    });
+    expect(directMatch).toMatchObject({
+      targetBot: alicePrimary,
+      prompt: '帮我确认一下发版时间',
+    });
+
+    // Mid-sentence mention falls through to the user's own Bot instead of direct intercept.
+    const midSentence = applyTextRewrites(
+      '先整理纪要，再问 @张三 什么时候发版',
+      buildBotMentionRewrites(
+        '先整理纪要，再问 @张三 什么时候发版',
+        hydrateBotMentionsFromText('先整理纪要，再问 @张三 什么时候发版', itemsForBob).mentions,
+        itemsForBob
+      )
+    );
+    expect(
+      extractDirectColleagueBotRequest({
+        inputBlocks: [{ type: 'text', text: midSentence.text, spans: midSentence.spans }],
+        bots: allBots,
+        currentUserId: 'bob',
+        workspaceId: wsId,
+      })
+    ).toBeNull();
+
+    // Shared Specialist Bot does not trigger approval-gated primary intercept.
+    const sharedText = '@Release-Bot 检查构建';
+    const sharedExpanded = applyTextRewrites(
+      sharedText,
+      buildBotMentionRewrites(
+        sharedText,
+        hydrateBotMentionsFromText(sharedText, itemsForBob).mentions,
+        itemsForBob
+      )
+    );
+    expect(
+      extractDirectColleagueBotRequest({
+        inputBlocks: [{ type: 'text', text: sharedExpanded.text, spans: sharedExpanded.spans }],
+        bots: allBots,
+        currentUserId: 'bob',
+        workspaceId: wsId,
+      })
+    ).toBeNull();
+
+    // Incoming pending & draft_ready requests surface in Global Needs You toast for owner only.
+    const aliceHomeSession = session('sess-alice-home', {
+      userId: 'alice',
+      bot: { version: 1, botId: alicePrimary.id },
+    });
+    const pendingReq: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-toast-1',
+      toBotId: alicePrimary.id,
+      toOwnerUserId: 'alice',
+      toBotName: alicePrimary.name,
+      fromUserId: 'bob',
+      fromUserName: 'Bob',
+      fromSessionId: 'sess-bob-home' as SessionId,
+      prompt: 'When is Android shipping?',
+      status: 'pending',
+      createdAt: 5000,
+      updatedAt: 5000,
+    };
+    const toastItemsForAlice = collectGlobalNeedsYouItems({
+      sessions: [aliceHomeSession],
+      bots: allBots,
+      botRequestsByBotId: { [alicePrimary.id]: { [pendingReq.id]: pendingReq } },
+      childSessionsByParent: new Map(),
+      currentUserId: 'alice',
+      liveSessionStatuses: new Map(),
+      sendStates: {},
+      currentSessionId: 'some-other-session',
+    });
+    expect(toastItemsForAlice).toHaveLength(1);
+    expect(toastItemsForAlice[0]).toMatchObject({
+      kind: 'collab_request',
+      botId: alicePrimary.id,
+      title: 'Bob: When is Android shipping?',
+      suppressedOnCurrentView: false,
+    });
+
+    const toastItemsForBob = collectGlobalNeedsYouItems({
+      sessions: [aliceHomeSession],
+      bots: allBots,
+      botRequestsByBotId: { [alicePrimary.id]: { [pendingReq.id]: pendingReq } },
+      childSessionsByParent: new Map(),
+      currentUserId: 'bob',
+      liveSessionStatuses: new Map(),
+      sendStates: {},
+      currentSessionId: 'some-other-session',
+    });
+    expect(toastItemsForBob).toHaveLength(0);
   });
 });

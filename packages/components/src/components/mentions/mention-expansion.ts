@@ -24,6 +24,11 @@ import {
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
 import {
+  buildBotMentionRewrites,
+  useBotMentionItems,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
+import {
   buildAttachmentMentionRewrites,
   type ComposerAttachmentMentionItem,
 } from '@/components/mentions/mention-attachment-source';
@@ -89,6 +94,7 @@ const REWRITTEN_SPAN_KINDS = [
   'skill',
   'session',
   'agent_role',
+  'bot',
   'pasted_text',
   'message_quote',
   'attachment',
@@ -144,12 +150,14 @@ export function buildMentionPromptRewrites({
   skillRewrites,
   sessionItems,
   agentRoleItems,
+  botItems = [],
   workspaceId,
 }: MentionPromptExpansionArgs & {
   workspaceId?: string;
   skillRewrites: (text: string) => TextRewrite[];
   sessionItems: readonly Pick<SessionMentionItem, 'sessionId' | 'title'>[];
   agentRoleItems: readonly AgentRoleMentionItem[];
+  botItems?: readonly BotMentionItem[];
 }): TextRewrite[] {
   return [
     ...buildPastedTextRewrites(pastedTextDrafts, text),
@@ -157,6 +165,7 @@ export function buildMentionPromptRewrites({
     ...skillRewrites(text),
     ...buildSessionMentionRewrites(text, mentions, { items: sessionItems, workspaceId }),
     ...buildAgentRoleMentionRewrites(text, mentions, agentRoleItems),
+    ...buildBotMentionRewrites(text, mentions, botItems),
     ...buildVerbatimMentionRewrites(text, mentions),
   ];
 }
@@ -182,6 +191,7 @@ export function useMentionPromptExpansion({
   // Same owner as the composer menu, by module: both read the shared catalog
   // room, so the list the user picked from is the list this authorizes against.
   const agentRoleItems = useAgentRoleMentionItems();
+  const botItems = useBotMentionItems();
   const sessionItems = useSessionMentionItems(currentSessionId);
 
   const getRewrites = React.useCallback(
@@ -199,9 +209,10 @@ export function useMentionPromptExpansion({
         skillRewrites,
         sessionItems,
         agentRoleItems,
+        botItems,
         workspaceId,
       }),
-    [agentRoleItems, sessionItems, skillRewrites, workspaceId]
+    [agentRoleItems, botItems, sessionItems, skillRewrites, workspaceId]
   );
 
   const expand = React.useCallback(

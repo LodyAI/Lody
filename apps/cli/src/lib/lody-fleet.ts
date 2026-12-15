@@ -1,5 +1,6 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
 import { BotTriggerService } from '@/automations/connectors/service';
+import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
 import { projectConfigStore } from '../plugins/project-config-store';
 import { makePluginApproval } from '../plugins/plugin-control-approval';
 import {
@@ -177,6 +178,7 @@ type WorkspaceRuntimeState = {
   schedules: ScheduleWorkspaceHandle;
   automations?: AutomationWorkspaceHandle;
   botTriggers?: BotTriggerService;
+  botCollabRequests?: BotCollabRequestService;
   automationsStart?: Promise<AutomationWorkspaceHandle>;
   automationsRetryAt?: number;
   localProjectReconciliation?: { stop: AbortController; done: Promise<void> };
@@ -1775,6 +1777,21 @@ export class LodyFleet {
             `Coordinator triggers failed to initialize: ${formatErrorMessage(triggerInitErr)}`
           );
         }
+        let botCollabRequests: BotCollabRequestService | undefined;
+        try {
+          botCollabRequests = new BotCollabRequestService({
+            workspaceId: workspace.id as WorkspaceId,
+            machineId: this.machineId,
+            userId: this.userId,
+            manager: startedLody.documentManager,
+            logger: workspaceLogger,
+          });
+          startedLody.setBotCollabRequests?.(botCollabRequests);
+        } catch (collabInitErr) {
+          workspaceLogger.warn(
+            `Bot collaboration request service failed to initialize: ${formatErrorMessage(collabInitErr)}`
+          );
+        }
         const runtime: WorkspaceRuntimeState = {
           workspace,
           lody: startedLody,
@@ -1782,6 +1799,7 @@ export class LodyFleet {
           schedules,
           automations,
           botTriggers,
+          botCollabRequests,
           automationsRetryAt:
             !automationsSupported || automations ? undefined : Date.now() + 60_000,
         };
@@ -1982,6 +2000,8 @@ export class LodyFleet {
       async () => {
         state.lody.setBotTriggers?.(undefined);
         state.botTriggers?.dispose();
+        state.lody.setBotCollabRequests?.(undefined);
+        state.botCollabRequests?.dispose();
         await state.automationsStart?.catch(() => undefined);
         await state.automations?.dispose();
       },
@@ -2432,6 +2452,19 @@ export class LodyFleet {
             sessionId: message.sessionId,
             ok: false,
             error: 'Coordinator trigger service unavailable',
+          };
+      options.onResponse?.(response);
+      return [response];
+    }
+
+    if (message.type === 'session/bot-requests') {
+      const response: LocalSessionControlResponse = runtime.botCollabRequests
+        ? await runtime.botCollabRequests.handleAction(message.sessionId, message.action)
+        : {
+            type: 'session/bot-requests_response',
+            sessionId: message.sessionId,
+            ok: false,
+            error: 'Bot collaboration request service unavailable',
           };
       options.onResponse?.(response);
       return [response];

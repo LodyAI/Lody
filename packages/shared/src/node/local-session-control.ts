@@ -586,6 +586,16 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
+  if (value.type === 'session/bot-requests') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.machineId === 'string' &&
+      typeof value.workspaceId === 'string' &&
+      isObjectRecord(value.action) &&
+      typeof value.action.kind === 'string'
+    );
+  }
+
   if (value.type === 'machine/dsh-providers') {
     return (
       typeof value.machineId === 'string' &&
@@ -962,6 +972,17 @@ export function isLocalSessionControlResponse(
       typeof value.ok === 'boolean' &&
       isOptionalString(value.error) &&
       isOptionalString(value.triggerId)
+    );
+  }
+
+  if (value.type === 'session/bot-requests_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.ok === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.requestId) &&
+      isOptionalString(value.status) &&
+      isOptionalString(value.draftReplyText)
     );
   }
 

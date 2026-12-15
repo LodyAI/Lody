@@ -5,6 +5,7 @@ import {
   machineFlockKeys,
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
+  normalizeBotCollabRequestDoc,
   normalizeBotWorkItemDoc,
   normalizePinSection,
   serializeAgentRoleRow,
@@ -14,6 +15,7 @@ import {
   workspaceFlockKeys,
   type AgentRole,
   type AgentRoleId,
+  type BotCollabRequestDoc,
   type BotId,
   type BotWorkItemDoc,
   type MachineId,
@@ -161,6 +163,22 @@ export const deleteWorkspaceBotWorkItem = (
   botId: BotId,
   workItemId: string
 ): Promise<void> => deleteRow(deps, workspaceFlockKeys.botWorkItem(botId, workItemId));
+
+/** Write a cross-member Bot collaboration request (`['botRequest', toBotId, requestId]`) in Workspace Flock. */
+export const writeWorkspaceBotCollabRequest = (
+  deps: WorkspaceCatalogWriteDeps,
+  request: BotCollabRequestDoc
+): Promise<void> => {
+  const normalized = normalizeBotCollabRequestDoc(request, request.id);
+  if (!normalized) throw new Error('Invalid Bot collaboration request');
+  return putRow(deps, workspaceFlockKeys.botRequest(normalized.toBotId, normalized.id), normalized);
+};
+
+export const deleteWorkspaceBotCollabRequest = (
+  deps: WorkspaceCatalogWriteDeps,
+  toBotId: BotId,
+  requestId: string
+): Promise<void> => deleteRow(deps, workspaceFlockKeys.botRequest(toBotId, requestId));
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */
 export const writeWorkspaceProject = (

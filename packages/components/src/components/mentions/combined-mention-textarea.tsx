@@ -37,6 +37,11 @@ import {
   useAgentRoleMentionItems,
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
+import {
+  hydrateBotMentionsFromText,
+  useBotMentionItems,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
 import {
   buildAttachmentMentionInsertRequests,
@@ -119,6 +124,8 @@ function TwoLevelMentionMenu({
   commandsEnabled,
   enableAgentRoleMentions,
   agentRoleItems,
+  enableBotMentions,
+  botItems,
   attachmentItems,
   pinAttachmentsOnRoot,
   surface,
@@ -154,6 +161,8 @@ function TwoLevelMentionMenu({
   commandsEnabled: boolean;
   enableAgentRoleMentions: boolean;
   agentRoleItems: readonly AgentRoleMentionItem[];
+  enableBotMentions: boolean;
+  botItems: readonly BotMentionItem[];
   attachmentItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
   surface: MentionSurface;
@@ -352,6 +361,11 @@ function TwoLevelMentionMenu({
     [agentRoleItems, enableAgentRoleMentions]
   );
 
+  const botSource = React.useMemo<NonNullable<MentionCategorySources['bot']>>(
+    () => ({ enabled: enableBotMentions, items: botItems }),
+    [botItems, enableBotMentions]
+  );
+
   const referencedAttachmentIds = React.useMemo(
     () =>
       new Set(
@@ -388,6 +402,7 @@ function TwoLevelMentionMenu({
         skill: templateScope ? { ...skillSource, enabled: true } : skillSource,
         session: sessionSource,
         agentRole: templateScope ? { ...agentRoleSource, enabled: true } : agentRoleSource,
+        bot: templateScope ? undefined : botSource,
         command:
           isCommandMenuTrigger(context.trigger) && !/^[/、]\S*$/.test(context.inputValue)
             ? undefined
@@ -397,6 +412,7 @@ function TwoLevelMentionMenu({
       [
         attachmentSource,
         agentRoleSource,
+        botSource,
         context.trigger,
         context.inputValue,
         promptShortcutSource,
@@ -630,6 +646,28 @@ function AgentRoleMentionHydrator({
     [getKnownFileTokens, items]
   );
   useMentionHydration('AgentRoleMentionHydrator', { text, enabled, hydrate });
+
+  return null;
+}
+
+function BotMentionHydrator({
+  getKnownFileTokens,
+  text,
+  items,
+  enabled,
+}: {
+  /** Paths the file source knows; they win a token both sources claim. */
+  getKnownFileTokens: () => ReadonlySet<string>;
+  text: string;
+  items: readonly BotMentionItem[];
+  enabled: boolean;
+}) {
+  const hydrate = React.useCallback(
+    (value: string) =>
+      value.includes('@') ? hydrateBotMentionsFromText(value, items, getKnownFileTokens()) : null,
+    [getKnownFileTokens, items]
+  );
+  useMentionHydration('BotMentionHydrator', { text, enabled, hydrate });
 
   return null;
 }
@@ -1007,6 +1045,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const agentRoleItems = useAgentRoleMentionItems(
       (skillAgent?.machineId as MachineId | undefined) ?? null
     );
+    const botItems = useBotMentionItems();
     // A committed range carries only the Role id, so the caller's chip resolver
     // cannot reach the Role's emoji on its own. The composer already owns the
     // mentionable list, so it upgrades the glyph on the way through.
@@ -1169,6 +1208,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     // filtered by visibility, so an empty one means there is nothing this
     // composer could offer.
     const enableAgentRoleMentions = agentRoleItems.length > 0;
+    const enableBotMentions = !templateScope && botItems.length > 0;
     const enableAttachmentMentions =
       !templateScope && Boolean(attachmentMentionItems && attachmentMentionItems.length > 0);
     const enableShortcutMentions = !templateScope && Boolean(promptShortcutSource?.enabled);
@@ -1180,6 +1220,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       enableSkillMentions ||
       enableSessionMentions ||
       enableAgentRoleMentions ||
+      enableBotMentions ||
       enableShortcutMentions;
     const enableMentions =
       enableAtMentions ||
@@ -1291,6 +1332,12 @@ export const CombinedMentionTextarea = React.forwardRef<
             items={agentRoleItems}
             enabled={enableAgentRoleMentions && !templateScope}
           />
+          <BotMentionHydrator
+            getKnownFileTokens={getKnownFileTokens}
+            text={value}
+            items={botItems}
+            enabled={enableBotMentions}
+          />
           {mentionActionsRef ? (
             <MentionActionsBridge
               actionsRef={mentionActionsRef}
@@ -1364,6 +1411,8 @@ export const CombinedMentionTextarea = React.forwardRef<
           commandsEnabled={commandsEnabled}
           enableAgentRoleMentions={enableAgentRoleMentions}
           agentRoleItems={agentRoleItems}
+          enableBotMentions={enableBotMentions}
+          botItems={botItems}
           attachmentItems={attachmentMentionItems}
           pinAttachmentsOnRoot={pinAttachmentsOnRoot}
           surface={mentionSurface}

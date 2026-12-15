@@ -6,6 +6,7 @@ import {
   listSpecialistWorkspaceBots,
   readSessionBotId,
   toBotProfile,
+  type BotCollabRequestDoc,
   type BotId,
   type BotProfile,
   type BotTriggerDoc,
@@ -121,6 +122,7 @@ export function useWorkspaceBotActions(): {
 
 const EMPTY_BOT_WORK_ITEMS: Readonly<Record<string, BotWorkItemDoc>> = Object.freeze({});
 const EMPTY_BOT_TRIGGERS: Readonly<Record<string, BotTriggerDoc>> = Object.freeze({});
+const EMPTY_BOT_REQUESTS: Readonly<Record<string, BotCollabRequestDoc>> = Object.freeze({});
 
 /** Reactive WorkItems owned by `botId` in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
 export function useWorkspaceBotWorkItems(
@@ -136,6 +138,45 @@ export function useWorkspaceBotTriggers(
 ): Readonly<Record<string, BotTriggerDoc>> {
   const { botTriggersByBotId } = useWorkspaceCatalog();
   return (botId ? botTriggersByBotId[botId] : undefined) ?? EMPTY_BOT_TRIGGERS;
+}
+
+/** Reactive collaboration requests targeting `botId` in Workspace Flock (`['botRequest', botId, requestId]`). */
+export function useWorkspaceBotCollabRequests(
+  botId: BotId | string | null | undefined
+): Readonly<Record<string, BotCollabRequestDoc>> {
+  const { botRequestsByBotId } = useWorkspaceCatalog();
+  return (botId ? botRequestsByBotId[botId] : undefined) ?? EMPTY_BOT_REQUESTS;
+}
+
+/** Reactive single collaboration request lookup by `(toBotId, requestId)`. */
+export function useWorkspaceBotCollabRequest(
+  toBotId: BotId | string | null | undefined,
+  requestId: string | null | undefined
+): BotCollabRequestDoc | null {
+  const requests = useWorkspaceBotCollabRequests(toBotId);
+  return (requestId ? requests[requestId] : undefined) ?? null;
+}
+
+/**
+ * All incoming active collaboration requests awaiting the current user's action
+ * (`pending` approval or `draft_ready` send confirmation), newest first.
+ */
+export function usePendingIncomingBotCollabRequests(): BotCollabRequestDoc[] {
+  const { botRequestsByBotId } = useWorkspaceCatalog();
+  const currentUserId = useWorkspaceLocalAccountId();
+  return useMemo(() => {
+    if (!currentUserId) return [];
+    const out: BotCollabRequestDoc[] = [];
+    for (const requests of Object.values(botRequestsByBotId)) {
+      for (const req of Object.values(requests)) {
+        if (req.toOwnerUserId !== currentUserId) continue;
+        if (req.status === 'pending' || req.status === 'draft_ready') {
+          out.push(req);
+        }
+      }
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+  }, [botRequestsByBotId, currentUserId]);
 }
 
 export function useWorkspaceBotWorkItemActions(): {

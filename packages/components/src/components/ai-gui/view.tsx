@@ -14,7 +14,8 @@ import {
 } from '@lody/shared';
 import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
-import type { AgentRoleProposalMeta } from '@lody/shared';
+import { BotCollabRequestCard } from '@/components/bot/bot-collab-request-card';
+import type { AgentRoleProposalMeta, BotCollabRequestNoticeMeta } from '@lody/shared';
 import {
   ExternalMessageAuthorIdentity,
   formatExternalAuthorOrigin,
@@ -4935,6 +4936,11 @@ const SystemMessageRowContent = ({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+          />
+        ) : item.type === 'system_notice' && item.name === 'bot_collab_request' && item.meta ? (
+          <BotCollabRequestCard
+            key={`collab-request-${itemIndex}`}
+            meta={item.meta as BotCollabRequestNoticeMeta}
           />
         ) : item.type === 'system_notice' ? (
           <SystemNoticeView

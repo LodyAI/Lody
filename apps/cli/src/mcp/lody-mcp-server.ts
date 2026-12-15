@@ -18,10 +18,12 @@ import {
   BOT_ANCHOR_ID_MAX_CHARS,
   BOT_CARD_SUMMARY_MAX_CHARS,
   BOT_CARD_TITLE_MAX_CHARS,
+  BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
   BOT_LINKED_SESSIONS_MAX_COUNT,
   BotActionIntentSchema,
   BotActionToneSchema,
   BotCardKindSchema,
+  canDirectChatWorkspaceBot,
   canReadWorkspaceBot,
   createSessionBotMarker,
   extractActionLinkedSessionIds,
@@ -32,16 +34,22 @@ import {
   normalizeBotActionSpecs,
   normalizeBotProactiveCard,
   readSessionBotId,
+  verifyWorkspaceBotOwnership,
   type BotActionSpec,
+  type BotCollabRequestDoc,
+  type BotId,
   type BotProactiveCardSpec,
   type ScheduleCommand,
 } from '@lody/shared';
 import {
+  readBotCollabRequestsFromRepo,
   readBotWorkItemsFromRepo,
+  readWorkspaceBotByIdFromRepo,
   readWorkspaceBotForSession,
   readWorkspaceBotsFromRepo,
   resolveSessionBotIdFromRepo,
   upsertBotWorkItemInRepo,
+  writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
 import {
   resolveBotOperationOriginThreadId,
@@ -369,6 +377,53 @@ const BOT_SET_STATUS_TOOL_NAME = 'lody_bot_set_status';
 const BOT_REACT_TOOL_NAME = 'lody_bot_react';
 const BOT_WORK_ITEM_TOOL_NAME = 'lody_bot_work_item';
 const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
+const BOT_REQUEST_TOOL_NAME = 'lody_bot_request';
+
+/**
+ * Strict read-only MCP tool allowlist for isolated cross-member collaboration
+ * contexts (`contextKind: 'collab_request'`). Enforced at both MCP tool
+ * registration and daemon IPC execution (`daemon-session-tools.ts`) so an
+ * external colleague's request can never spawn workers, send messages, mutate
+ * schedules/triggers, or chain further cross-member requests.
+ */
+export const COLLAB_REQUEST_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
+  CATALOG_TOOL_NAME,
+  SESSION_LIST_TOOL_NAME,
+  SESSION_STATUS_MANY_TOOL_NAME,
+  SESSION_HISTORY_TOOL_NAME,
+  TODAY_TOOL_NAME,
+]);
+
+const BotRequestToolInputSchema = z.object({
+  action: z
+    .enum(['send', 'status', 'list'])
+    .describe(
+      'send: send a cross-member request to a colleague Primary Bot (requires owner approval before running); status: check one request by requestId; list: list recent requests you sent.'
+    ),
+  targetBotId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('Target Bot ID (from a [Bot: ... (botId: ...)] mention or lody_catalog bots).'),
+  requestId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe('Collaboration request ID (required for action="status").'),
+  prompt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS)
+    .optional()
+    .describe(
+      'Question or request text to deliver for owner approval (required for action="send").'
+    ),
+});
 const MAX_BOT_MESSAGE_CHARS = 64 * 1024;
 const MAX_BOT_STATUS_CHARS = 240;
 const MAX_BOT_REACTION_CHARS = 16;
@@ -6769,6 +6824,7 @@ export function buildSessionToolServer(
         'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',
         'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)], plus agentRoleMachineId when a target was chosen; pass the Role id, @mention, unique name, or ID prefix directly to lody_session_create without probing lody_catalog first—single-machine Roles resolve automatically, and multi-machine Roles return candidate machines if agentRoleMachineId is required.',
+        'Bot mentions use [Bot: <name> (botId: <id>)]; for a colleague Bot, use lody_bot_request with that botId instead of opening their private chat.',
         'Today outline links use lody://today/<encodedUserId>/<YYYY-MM-DD>?workspace=<workspaceId>[&focus=<encodedTreeId>]; read Today notes with lody_today and edit them with lody_today_edit.',
         LODY_HELP_INSTRUCTIONS,
         SESSION_COLLABORATION_GUIDANCE,
@@ -6776,8 +6832,21 @@ export function buildSessionToolServer(
       ].join(' '),
     }
   );
-  const toolServer = createToolHelpServer(server);
-  registerLodySkills(server);
+  const isCollabRequestReadOnly = options?.botTools === 'collab_request';
+  const rawToolServer = createToolHelpServer(server);
+  const toolServer: typeof rawToolServer = isCollabRequestReadOnly
+    ? {
+        registerTool: ((name: string, config: unknown, callback: unknown) => {
+          if (!COLLAB_REQUEST_ALLOWED_MCP_TOOLS.has(name)) {
+            return undefined as never;
+          }
+          return rawToolServer.registerTool(name, config as never, callback as never);
+        }) as typeof rawToolServer.registerTool,
+      }
+    : rawToolServer;
+  if (!isCollabRequestReadOnly) {
+    registerLodySkills(server);
+  }
   const scheduleDeps = {
     execute: async (command: ScheduleCommand) => {
       const ctx = getSessionContext();
@@ -7628,6 +7697,216 @@ export function buildSessionToolServer(
         }
       );
     }
+
+    if (botToolsMode === 'full' || botToolsMode === 'member') {
+      registerSessionTool(
+        BOT_REQUEST_TOOL_NAME,
+        {
+          summary:
+            'Send a cross-member request to a colleague Bot (requires owner approval) or inspect the status/reply of sent requests.',
+          title: 'Request colleague Bot',
+          description:
+            'Send a single-use collaboration request to another workspace member’s Primary Bot or inspect replies. The colleague’s owner must approve before their Bot executes; rejection or approved reply returns to this conversation. Actions: "send" (requires targetBotId and prompt), "status" (requires requestId), "list" (optional targetBotId filter). Ready to call directly without lody_help.',
+          inputSchema: BotRequestToolInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const ctx = getSessionContext();
+            const daemon = getDaemonWorkspace();
+            if (
+              !daemon ||
+              ctx.workspaceId !== daemon.workspaceId ||
+              ctx.machineId !== daemon.machineId
+            ) {
+              throw new Error(`${BOT_REQUEST_TOOL_NAME} requires the local daemon workspace`);
+            }
+            const requesterUserId = ctx.frozenInvocation?.requesterUserId?.trim();
+            if (!requesterUserId) {
+              throw new Error(`${BOT_REQUEST_TOOL_NAME} requires an authenticated Turn user`);
+            }
+            const sessionId = ctx.sessionId as SessionId;
+            const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
+            const meta = row?.meta as SessionMeta | undefined;
+            if (
+              !row ||
+              !meta ||
+              isLoroRepoDocDeleted(row) ||
+              !isBotSession(meta) ||
+              isBotBackgroundContextSession(meta)
+            ) {
+              throw new Error(
+                `${BOT_REQUEST_TOOL_NAME} is only available in interactive Bot conversations`
+              );
+            }
+
+            if (args.action === 'send') {
+              if (!args.targetBotId || !args.prompt) {
+                throw new Error('targetBotId and prompt are required for action="send"');
+              }
+              const targetBot = await readWorkspaceBotByIdFromRepo(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                args.targetBotId as BotId
+              );
+              if (
+                !targetBot ||
+                targetBot.isArchived ||
+                !canReadWorkspaceBot(targetBot, requesterUserId)
+              ) {
+                throw new Error(`Target Bot not found or not accessible: ${args.targetBotId}`);
+              }
+              if (!verifyWorkspaceBotOwnership(targetBot, daemon.workspaceId)) {
+                throw new Error(`Target Bot ownership verification failed: ${args.targetBotId}`);
+              }
+              if (targetBot.ownerUserId === requesterUserId) {
+                throw new Error(
+                  'Target Bot belongs to the current user; use lody_session_chat with its sessionId instead.'
+                );
+              }
+
+              const now = getServerNow();
+              const requestId = `req_${randomUUID()}`;
+              const fromBotId = await resolveSessionBotIdFromRepo(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                meta
+              );
+              const requestDoc: BotCollabRequestDoc = {
+                v: 1,
+                id: requestId,
+                toBotId: targetBot.id,
+                toOwnerUserId: targetBot.ownerUserId,
+                toBotName: targetBot.name,
+                fromUserId: requesterUserId,
+                fromSessionId: sessionId,
+                ...(fromBotId ? { fromBotId } : {}),
+                prompt: args.prompt,
+                status: 'pending',
+                createdAt: now,
+                updatedAt: now,
+              };
+
+              await writeBotCollabRequestInRepo(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                targetBot.id,
+                requestDoc
+              );
+
+              // Append a live status notice into the requester's conversation so they track approval & reply inline.
+              try {
+                const sessionDoc = await daemon.manager.getOrCreateSessionDoc(sessionId);
+                const backend = await createSessionBackend(sessionDoc, meta);
+                await backend.applyHistoryAction({
+                  kind: 'upsert-turn',
+                  turn: {
+                    id: `bot_collab_request:${requestId}`,
+                    role: 'assistant',
+                    timestamp: new Date(now).toISOString(),
+                    fileDiff: [],
+                    items: [
+                      {
+                        type: 'system_notice',
+                        name: 'bot_collab_request',
+                        meta: {
+                          requestId,
+                          toBotId: targetBot.id,
+                          toBotName: targetBot.name,
+                          toOwnerUserId: targetBot.ownerUserId,
+                          prompt: args.prompt,
+                          createdAt: now,
+                        },
+                      },
+                    ],
+                  },
+                });
+              } catch {
+                // Non-fatal: the request row is already persisted in Workspace Flock.
+              }
+
+              return jsonTextResult({
+                ok: true,
+                requestId,
+                status: 'pending',
+                targetBotId: targetBot.id,
+                targetBotName: targetBot.name,
+                toOwnerUserId: targetBot.ownerUserId,
+                note: 'Request sent. Waiting for the Bot owner to approve or reject before any execution occurs.',
+              });
+            }
+
+            const allBots = await readWorkspaceBotsFromRepo(
+              daemon.manager.repo,
+              daemon.workspaceId
+            );
+            const targetBots = args.targetBotId
+              ? allBots.filter((b) => b.id === args.targetBotId)
+              : allBots.filter((b) => canReadWorkspaceBot(b, requesterUserId));
+            const matching: BotCollabRequestDoc[] = [];
+            for (const bot of targetBots) {
+              const reqs = await readBotCollabRequestsFromRepo(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                bot.id
+              );
+              for (const req of Object.values(reqs)) {
+                if (req.fromUserId !== requesterUserId && req.toOwnerUserId !== requesterUserId) {
+                  continue;
+                }
+                matching.push(req);
+              }
+            }
+            matching.sort((a, b) => b.updatedAt - a.updatedAt);
+
+            if (args.action === 'status') {
+              if (!args.requestId) {
+                throw new Error('requestId is required for action="status"');
+              }
+              const found = matching.find((item) => item.id === args.requestId);
+              if (!found) {
+                throw new Error(`Collaboration request not found: ${args.requestId}`);
+              }
+              return jsonTextResult({
+                ok: true,
+                request: {
+                  requestId: found.id,
+                  toBotId: found.toBotId,
+                  toBotName: found.toBotName,
+                  toOwnerUserId: found.toOwnerUserId,
+                  status: found.status === 'draft_ready' ? 'running' : found.status,
+                  prompt: found.prompt,
+                  ...(found.replyText ? { replyText: found.replyText } : {}),
+                  ...(found.rejectionReason ? { rejectionReason: found.rejectionReason } : {}),
+                  ...(found.error ? { error: found.error } : {}),
+                  createdAt: new Date(found.createdAt).toISOString(),
+                  updatedAt: new Date(found.updatedAt).toISOString(),
+                },
+              });
+            }
+
+            return jsonTextResult({
+              ok: true,
+              requests: matching.slice(0, 20).map((item) => ({
+                requestId: item.id,
+                toBotId: item.toBotId,
+                toBotName: item.toBotName,
+                toOwnerUserId: item.toOwnerUserId,
+                status: item.status === 'draft_ready' ? 'running' : item.status,
+                prompt: item.prompt,
+                ...(item.replyText ? { replyText: item.replyText } : {}),
+                ...(item.rejectionReason ? { rejectionReason: item.rejectionReason } : {}),
+                ...(item.error ? { error: item.error } : {}),
+                createdAt: new Date(item.createdAt).toISOString(),
+                updatedAt: new Date(item.updatedAt).toISOString(),
+              })),
+            });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
   }
 
   const withMcpWorkspace = async <T>(
@@ -7760,15 +8039,11 @@ export function buildSessionToolServer(
                 const isOwn = bot.ownerUserId === source.userId;
                 if (scope === 'mine' && !isOwn) return false;
                 if (scope === 'shared') {
-                  if (
-                    isOwn ||
-                    bot.kind !== 'specialist' ||
-                    !canReadWorkspaceBot(bot, source.userId)
-                  ) {
+                  if (isOwn || !canReadWorkspaceBot(bot, source.userId)) {
                     return false;
                   }
                 } else if (scope === 'all' && !isOwn) {
-                  if (bot.kind !== 'specialist' || !canReadWorkspaceBot(bot, source.userId)) {
+                  if (!canReadWorkspaceBot(bot, source.userId)) {
                     return false;
                   }
                 }
@@ -7797,11 +8072,14 @@ export function buildSessionToolServer(
 
             const items = matching.slice(0, limit).map((bot) => {
               const isOwner = bot.ownerUserId === source.userId;
+              const directChat = canDirectChatWorkspaceBot(bot, source.userId);
               return {
                 botId: bot.id,
                 botKind: bot.kind,
                 ownerUserId: bot.ownerUserId,
                 isOwner,
+                canDirectChat: directChat,
+                requiresApproval: !isOwner && bot.kind === 'primary',
                 ...(isOwner && bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
                 name: bot.name,
                 ...(bot.description ? { description: bot.description } : {}),

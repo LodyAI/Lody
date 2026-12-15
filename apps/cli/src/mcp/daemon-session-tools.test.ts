@@ -2728,10 +2728,35 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         expect(memberToolNames).toContain('lody_bot_set_status');
         expect(memberToolNames).toContain('lody_bot_react');
         expect(memberToolNames).toContain('lody_bot_work_item');
+        expect(memberToolNames).toContain('lody_bot_request');
         expect(memberToolNames).not.toContain('lody_bot_trigger');
       } finally {
         await memberClient.close();
         await memberServer.close();
+      }
+
+      // Isolated cross-member collaboration contexts are strictly read-only: no delegation,
+      // no mutations, no schedules/triggers, and no chained lody_bot_request forwarding.
+      const collabServer = buildLodyMcpServer({ botTools: 'collab_request' });
+      const collabClient = new Client({ name: 'collab-mcp-test', version: '1' });
+      const [collabClientTransport, collabServerTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await collabServer.connect(collabServerTransport);
+        await collabClient.connect(collabClientTransport);
+        const collabToolNames = (await collabClient.listTools()).tools
+          .map((tool) => tool.name)
+          .sort();
+        expect(collabToolNames).toEqual([
+          'lody_catalog',
+          'lody_help',
+          'lody_session_history',
+          'lody_session_list',
+          'lody_session_status_many',
+          'lody_today',
+        ]);
+      } finally {
+        await collabClient.close();
+        await collabServer.close();
       }
     } finally {
       await ordinaryClient.close();
@@ -4712,8 +4737,70 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       name: 'Teammate Bot',
       ownerUserId: 'other-member',
       isOwner: false,
+      canDirectChat: true,
+      requiresApproval: false,
     });
     // Must never leak another user's private activeSessionId.
     expect(sharedOnlyParsed.items[0].sessionId).toBeUndefined();
+
+    // Also add a colleague Primary Bot and verify discovery + lody_bot_request send/status.
+    const colleaguePrimaryId = derivePrimaryBotId(workspaceId, 'other-member');
+    writeWorkspaceBotToFlock(workspaceFlockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: colleaguePrimaryId,
+      ownerUserId: 'other-member',
+      kind: 'primary',
+      visibility: 'workspace',
+      name: 'Other Assistant',
+      machineId,
+      activeSessionId: 'sess-other-primary' as SessionId,
+      createdAt: Date.parse('2026-12-06T00:00:00.000Z'),
+      updatedAt: Date.parse('2026-12-06T00:00:00.000Z'),
+      revision: 1,
+    });
+    const sharedWithPrimaryRes = await callBots({ scope: 'shared' });
+    const sharedWithPrimaryParsed = JSON.parse(sharedWithPrimaryRes.content[0]?.text ?? '{}');
+    const colleaguePrimaryItem = sharedWithPrimaryParsed.items.find(
+      (item: { botId: string }) => item.botId === colleaguePrimaryId
+    );
+    expect(colleaguePrimaryItem).toMatchObject({
+      botId: colleaguePrimaryId,
+      botKind: 'primary',
+      ownerUserId: 'other-member',
+      isOwner: false,
+      canDirectChat: false,
+      requiresApproval: true,
+    });
+    expect(colleaguePrimaryItem.sessionId).toBeUndefined();
+
+    const sendReqRes = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool({ ...context(), sessionId: primarySessionId }, 'lody_bot_request', {
+        action: 'send',
+        targetBotId: colleaguePrimaryId,
+        prompt: 'Can you confirm the release date?',
+      })
+    );
+    expect(sendReqRes.isError, JSON.stringify(sendReqRes.content)).not.toBe(true);
+    const sendReqParsed = JSON.parse(sendReqRes.content[0]?.text ?? '{}');
+    expect(sendReqParsed).toMatchObject({
+      ok: true,
+      status: 'pending',
+      targetBotId: colleaguePrimaryId,
+      toOwnerUserId: 'other-member',
+    });
+
+    const statusReqRes = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool({ ...context(), sessionId: primarySessionId }, 'lody_bot_request', {
+        action: 'status',
+        requestId: sendReqParsed.requestId,
+      })
+    );
+    expect(statusReqRes.isError).not.toBe(true);
+    const statusReqParsed = JSON.parse(statusReqRes.content[0]?.text ?? '{}');
+    expect(statusReqParsed.request).toMatchObject({
+      requestId: sendReqParsed.requestId,
+      status: 'pending',
+      prompt: 'Can you confirm the release date?',
+    });
   });
 });

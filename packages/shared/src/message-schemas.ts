@@ -26,6 +26,7 @@ import {
   BotTriggerActionSchema,
   ConnectorPluginIdSchema,
 } from './bot-triggers';
+import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import { z } from 'zod';
@@ -51,7 +52,7 @@ import {
   type SessionTurnInputConfig,
 } from './ai';
 import { SESSION_GOAL_ACTIONS } from './goal';
-import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
+import type { AgentConfigId, AgentRoleId, BotId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
 import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
@@ -76,6 +77,7 @@ const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
 );
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
+export const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
 export const MachineIdSchema = z.string();
 export const WorkspaceIdSchema = z.string();
 export const AgentConfigIdSchema = z.string();
@@ -2626,6 +2628,15 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
       action: BotTriggerActionSchema,
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-requests'),
+      machineId: MachineIdSchema,
+      workspaceId: WorkspaceIdSchema,
+      sessionId: SessionIdSchema,
+      action: BotCollabRequestActionSchema,
+    })
+    .strict(),
 ]);
 
 export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
@@ -2745,6 +2756,17 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       matchedCount: z.number().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/bot-requests_response'),
+      sessionId: SessionIdSchema,
+      ok: z.boolean(),
+      error: z.string().optional(),
+      requestId: z.string().optional(),
+      status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+      draftReplyText: z.string().optional(),
     })
     .strict(),
 ]);
@@ -4413,6 +4435,22 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         detailMarkdown: SharedOptionalStringSchema,
         card: BotProactiveCardSpecSchema.optional(),
         externalRefs: z.array(BotExternalRefSchema).optional(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_collab_request'),
+    meta: z
+      .object({
+        requestId: SharedTrimmedNonEmptyStringSchema,
+        toBotId: BotIdSchema,
+        toBotName: SharedStringSchema,
+        toOwnerUserId: SharedTrimmedNonEmptyStringSchema,
+        toOwnerName: SharedOptionalStringSchema,
+        prompt: SharedStringSchema,
         createdAt: z.number(),
       })
       .strict()

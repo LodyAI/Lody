@@ -6,6 +6,7 @@ import {
   parseBotTriggerWakePrompt,
   parseBotWatchdogWakePrompt,
   type AgentRoleProposalMeta,
+  type BotCollabRequestNoticeMeta,
   type BotTriggerReceiptMeta,
   type BotTriggerWakeHeader,
   type ClientToServer,
@@ -139,6 +140,7 @@ import { useBotConversation } from './bot-conversation';
 import { isBotReadGroupExpanded, toggleBotReadGroupExpanded } from './bot-read-bubbles';
 import { BotBubbleSideActions, BotInlineQuoteChip, BotThreadReplyCountPill } from './bot-reply-ui';
 import { resolveAssistantCausalTurnId } from './bot-thread-model';
+import { BotCollabRequestCard } from './bot-collab-request-card';
 import { BotTriggerReceiptRow } from './bot-trigger-receipt-row';
 import { ConnectorBrandLogo } from './bot-triggers-panel';
 
@@ -1996,6 +1998,11 @@ export function BotSystemMessageRow({
             turnId={message.id}
             onOpenTask={coordinator?.openTask}
             onNavigateSession={onNavigateSession}
+          />
+        ) : item.type === 'system_notice' && item.name === 'bot_collab_request' && item.meta ? (
+          <BotCollabRequestCard
+            key={`collab-request-${itemIndex}`}
+            meta={item.meta as BotCollabRequestNoticeMeta}
           />
         ) : item.type === 'system_notice' ? (
           <SystemNoticeView

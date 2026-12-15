@@ -26,12 +26,14 @@ export const MCP_HTTP_BOT_HEADER = 'x-lody-mcp-bot';
  * - `true`: interactive owner Bot chat (all `lody_bot_*` tools)
  * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger`)
  * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
+ * - `'collab_request'`: isolated read-only context for an owner-approved cross-member request (read-only lookup tools only; zero delegation/mutation tools)
  */
-export type BotToolsExposure = boolean | 'trigger' | 'member';
+export type BotToolsExposure = boolean | 'trigger' | 'member' | 'collab_request';
 
 export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string | undefined {
   if (botTools === 'trigger') return 'trigger';
   if (botTools === 'member') return 'member';
+  if (botTools === 'collab_request') return 'collab_request';
   if (botTools === true) return '1';
   return undefined;
 }
@@ -39,6 +41,7 @@ export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string |
 export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotToolsExposure {
   if (raw === 'trigger') return 'trigger';
   if (raw === 'member') return 'member';
+  if (raw === 'collab_request') return 'collab_request';
   if (raw === '1') return true;
   return false;
 }

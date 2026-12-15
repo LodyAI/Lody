@@ -117,6 +117,7 @@ export * from './machine-monitor';
 export * from './machine-protocol-capabilities';
 export * from './bot-session';
 export * from './bot-triggers';
+export * from './bot-requests';
 export * from './bot-watchdog';
 export * from './pi-extensions';
 export * from './repo-doc-meta';

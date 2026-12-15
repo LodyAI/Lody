@@ -1,6 +1,8 @@
 import {
+  BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   canAccessBotSessionForUser,
+  deleteWorkspaceBotRequestFromFlock,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
   findWorkspaceBotBySessionId,
@@ -11,13 +13,17 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   readSessionBotKind,
+  readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceFlockRowsFromFlock,
+  selectPrunableCollabRequestIds,
   selectPrunableTriggerWorkItemIds,
   toBotProfile,
+  writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotTriggerToFlock,
   writeWorkspaceBotWorkItemToFlock,
+  type BotCollabRequestDoc,
   type BotId,
   type BotProfile,
   type BotTriggerDoc,
@@ -288,6 +294,70 @@ export async function deleteBotTriggerInRepo(
   }
 }
 
+/** Reads all collaboration requests targeting `botId` from Workspace Flock (`['botRequest', botId, requestId]`). */
+export async function readBotCollabRequestsFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  botId: BotId | null | undefined
+): Promise<Record<string, BotCollabRequestDoc>> {
+  if (!workspaceId || !botId || typeof repo?.openFlockDoc !== 'function') return {};
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    return readWorkspaceBotRequestsFromFlock(handle.flock, botId);
+  } catch {
+    return {};
+  }
+}
+
+/** Reads a single collaboration request by `(botId, requestId)` from Workspace Flock. */
+export async function readBotCollabRequestByIdFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  botId: BotId | null | undefined,
+  requestId: string | null | undefined
+): Promise<BotCollabRequestDoc | null> {
+  if (!botId || !requestId) return null;
+  const all = await readBotCollabRequestsFromRepo(repo, workspaceId, botId);
+  return all[requestId] ?? null;
+}
+
+/** Writes one collaboration request row into Workspace Flock (`['botRequest', botId, requestId]`). */
+export async function writeBotCollabRequestInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  request: BotCollabRequestDoc
+): Promise<boolean> {
+  if (typeof repo?.openFlockDoc !== 'function') return false;
+  const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+  return writeWorkspaceBotRequestToFlock(handle.flock, botId, request);
+}
+
+/** Prunes oldest settled collaboration requests for `botId` beyond `maxRetained`. */
+export async function pruneSettledCollabRequestsInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  maxRetained: number = BOT_COLLAB_REQUEST_RETENTION_LIMIT
+): Promise<string[]> {
+  if (typeof repo?.openFlockDoc !== 'function') return [];
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const current = readWorkspaceBotRequestsFromFlock(handle.flock, botId);
+    const toDelete = selectPrunableCollabRequestIds(current, maxRetained);
+    if (toDelete.length === 0) return [];
+    const deleted: string[] = [];
+    for (const requestId of toDelete) {
+      if (deleteWorkspaceBotRequestFromFlock(handle.flock, botId, requestId)) {
+        deleted.push(requestId);
+      }
+    }
+    return deleted;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Resolves the generic ACP session bootstrap parameters (`systemPrompt`,
  * `exposeBotTools`, Bot default MCP servers) for any session.
@@ -315,8 +385,21 @@ export async function resolveBotSessionBootstrap(
     contextKind === 'chat' && Boolean(bot && meta?.userId && bot.ownerUserId !== meta.userId);
   return {
     systemPrompt: resolveBotSystemPrompt('v1', profile, { contextKind }),
-    exposeBotTools: contextKind === 'trigger' ? 'trigger' : isSharedMemberChat ? 'member' : true,
-    defaultMcpServerIds: profile?.mcpServerIds ? [...profile.mcpServerIds] : [],
+    exposeBotTools:
+      contextKind === 'collab_request'
+        ? 'collab_request'
+        : contextKind === 'trigger'
+          ? 'trigger'
+          : isSharedMemberChat
+            ? 'member'
+            : true,
+    // Isolated cross-member requests never auto-mount arbitrary owner write MCP servers.
+    defaultMcpServerIds:
+      contextKind === 'collab_request'
+        ? []
+        : profile?.mcpServerIds
+          ? [...profile.mcpServerIds]
+          : [],
     bot,
     profile,
   };

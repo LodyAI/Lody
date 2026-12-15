@@ -5,6 +5,7 @@ import {
   findBotMemberChatSession,
   isSessionOwnedByBotWorkItems,
   readSessionPendingDecision,
+  type BotCollabRequestDoc,
   type BotId,
   type BotWorkItemDoc,
   type SessionMeta,
@@ -205,7 +206,7 @@ const styles = stylex.create({
   },
 });
 
-export type GlobalNeedsYouKind = 'decision' | 'permission' | 'failed';
+export type GlobalNeedsYouKind = 'decision' | 'permission' | 'failed' | 'collab_request';
 
 export interface GlobalNeedsYouItem {
   readonly key: string;
@@ -239,6 +240,7 @@ export function collectGlobalNeedsYouItems(options: {
   sessions: readonly SessionMeta[];
   bots?: readonly WorkspaceBot[];
   botWorkItemsByBotId?: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
+  botRequestsByBotId?: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
   childSessionsByParent: Map<string, SessionMeta[]>;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
@@ -249,6 +251,7 @@ export function collectGlobalNeedsYouItems(options: {
     sessions,
     bots = [],
     botWorkItemsByBotId,
+    botRequestsByBotId,
     childSessionsByParent,
     currentUserId,
     liveSessionStatuses,
@@ -300,6 +303,33 @@ export function collectGlobalNeedsYouItems(options: {
       createdAt: pendingDecision.at,
       suppressedOnCurrentView: currentSessionId === bot.id || currentSessionId === botSession.id,
     });
+  }
+
+  // 1b. Incoming cross-member Bot collaboration requests waiting on the owner's approval or draft send.
+  if (currentUserId && botRequestsByBotId) {
+    for (const [toBotId, reqMap] of Object.entries(botRequestsByBotId)) {
+      const botEntry = botsById.get(toBotId);
+      if (!botEntry || !botEntry.isOwner) continue;
+      for (const req of Object.values(reqMap)) {
+        if (req.toOwnerUserId !== currentUserId) continue;
+        if (req.status !== 'pending' && req.status !== 'draft_ready') continue;
+        const senderLabel = req.fromUserName?.trim() || req.fromUserId;
+        const snippet = req.prompt.length > 64 ? `${req.prompt.slice(0, 64)}…` : req.prompt;
+        out.push({
+          key: `collab_request:${req.id}:${req.status}`,
+          kind: 'collab_request',
+          targetSessionId: botEntry.session.id,
+          botId: botEntry.bot.id,
+          botSessionId: botEntry.session.id,
+          botName: botEntry.bot.name,
+          botAvatarUrl: botEntry.bot.avatarUrl ?? null,
+          title: `${senderLabel}: ${snippet}`,
+          createdAt: req.updatedAt || req.createdAt,
+          suppressedOnCurrentView:
+            currentSessionId === botEntry.bot.id || currentSessionId === botEntry.session.id,
+        });
+      }
+    }
   }
 
   // 2. Active sessions / Bot child tasks waiting on permission, user input, or failed send.
@@ -402,9 +432,11 @@ export function GlobalNeedsYouToastView({
   const statusLabel =
     item.kind === 'decision'
       ? t('bot.needsYouIsland.peekEyebrow', 'Needs your call')
-      : item.kind === 'failed'
-        ? t('bot.globalNeedsYouToast.failed', 'Needs attention')
-        : t('bot.board.statusPermission', 'Waiting for you to approve a request');
+      : item.kind === 'collab_request'
+        ? t('bot.collab.toastEyebrow', 'Approval request')
+        : item.kind === 'failed'
+          ? t('bot.globalNeedsYouToast.failed', 'Needs attention')
+          : t('bot.board.statusPermission', 'Waiting for you to approve a request');
 
   const eyebrow = item.botName ? `${item.botName} · ${statusLabel}` : statusLabel;
   const displayTitle = item.title || t('sessions.untitled', 'Untitled session');
@@ -549,7 +581,7 @@ export function GlobalNeedsYouToastHost() {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { botWorkItemsByBotId } = useWorkspaceCatalog();
+  const { botWorkItemsByBotId, botRequestsByBotId } = useWorkspaceCatalog();
   const { bots } = useWorkspaceBotsCatalog();
   const { currentUserId } = useMySessionScope();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
@@ -574,6 +606,7 @@ export function GlobalNeedsYouToastHost() {
         sessions: allActiveSessions,
         bots,
         botWorkItemsByBotId,
+        botRequestsByBotId,
         childSessionsByParent,
         currentUserId,
         liveSessionStatuses,
@@ -582,6 +615,7 @@ export function GlobalNeedsYouToastHost() {
       }),
     [
       allActiveSessions,
+      botRequestsByBotId,
       botWorkItemsByBotId,
       bots,
       childSessionsByParent,

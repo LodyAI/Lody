@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
   createSessionBotMarker,
@@ -346,10 +347,11 @@ export function BotDetail({ botId }: BotDetailProps) {
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const metaCacheReady = useAtomValue(docMetaCacheReadyAtom);
-  const { loaded: botsCatalogLoaded } = useWorkspaceBotsCatalog();
+  const { loaded: botsCatalogLoaded, primaryBot: ownPrimaryBot } = useWorkspaceBotsCatalog();
   const bot = useWorkspaceBotById(botId);
   const isOwner = bot ? canManageWorkspaceBot(bot, currentUserId) : true;
-  const canAccessBot = bot ? canReadWorkspaceBot(bot, currentUserId) : true;
+  const canDiscoverBot = bot ? canReadWorkspaceBot(bot, currentUserId) : true;
+  const canDirectChatBot = bot ? canDirectChatWorkspaceBot(bot, currentUserId) : true;
   const sharedMemberSession = useMemo(
     () =>
       bot && !isOwner ? findBotMemberChatSession(allActiveSessions, bot, currentUserId) : null,
@@ -846,7 +848,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   ) : null;
 
   // Immediate UI revocation gate when the Bot owner switches a shared Bot back to private or archives it.
-  if (botsCatalogLoaded && bot && !canAccessBot) {
+  if (botsCatalogLoaded && bot && !canDiscoverBot) {
     return (
       <div {...stylex.props(styles.centerState)} data-testid="bot-access-revoked">
         <span {...stylex.props(styles.revokedIconTile)}>
@@ -873,6 +875,53 @@ export function BotDetail({ botId }: BotDetailProps) {
             }}
           >
             {t('bot.shared.backToWorkspace', 'Back to workspace')}
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
+
+  // Colleague Primary Bot guard: discoverable and @-mentionable, but direct chat is strictly forbidden.
+  if (botsCatalogLoaded && bot && canDiscoverBot && !canDirectChatBot) {
+    const colleagueName = ownerDisplayName ?? bot.name;
+    return (
+      <div {...stylex.props(styles.centerState)} data-testid="bot-primary-direct-chat-blocked">
+        <span {...stylex.props(styles.revokedIconTile)}>
+          <ShieldCheck size={20} aria-hidden="true" />
+        </span>
+        <div {...stylex.props(styles.centerTitle)}>
+          {t('bot.collab.primaryGuardTitle', "{{name}}'s personal assistant", {
+            name: colleagueName,
+          })}
+        </div>
+        <div>
+          {t(
+            'bot.collab.primaryGuardDescription',
+            'Direct chat with another member’s personal Bot is not available. Mention @{{name}} from your own conversation to send a request — their Bot only runs after they approve.',
+            { name: colleagueName }
+          )}
+        </div>
+        {workspaceSlug ? (
+          <Button
+            variant="primary"
+            size="small"
+            onClick={() => {
+              if (ownPrimaryBot) {
+                void router.navigate({
+                  to: '/$workspaceName/bots/$botId',
+                  params: { workspaceName: workspaceSlug, botId: ownPrimaryBot.id },
+                });
+              } else {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            }}
+          >
+            {ownPrimaryBot
+              ? t('bot.collab.primaryGuardGoToOwnBot', 'Go to my assistant to @mention')
+              : t('bot.shared.backToWorkspace', 'Back to workspace')}
           </Button>
         ) : null}
       </div>

@@ -1,5 +1,6 @@
 import {
   applyWorkspaceFlockRowEvents,
+  getAllWorkspaceBotRequests,
   getAllWorkspaceBotTriggers,
   getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
@@ -12,6 +13,7 @@ import {
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
+  type BotCollabRequestDoc,
   type BotTriggerDoc,
   type BotWorkItemDoc,
   type MemberGitIdentityPreference,
@@ -42,6 +44,8 @@ export type WorkspaceCatalogSnapshot = {
   botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
   /** Bot-owned trigger projections keyed by `botId -> triggerId`. */
   botTriggersByBotId: Readonly<Record<string, Readonly<Record<string, BotTriggerDoc>>>>;
+  /** Cross-member Bot collaboration requests keyed by `toBotId -> requestId`. */
+  botRequestsByBotId: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
   /** Multi-repository Project groups, sorted by name. */
   projects: WorkspaceProject[];
   /** User pin sections in display order. */
@@ -71,6 +75,7 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   bots: Object.freeze([]) as unknown as WorkspaceBot[],
   botWorkItemsByBotId: Object.freeze({}),
   botTriggersByBotId: Object.freeze({}),
+  botRequestsByBotId: Object.freeze({}),
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
   pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
@@ -178,6 +183,10 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     previous.botTriggersByBotId,
     getAllWorkspaceBotTriggers(rows)
   );
+  const botRequestsByBotId = reuseUnchangedNestedRecord(
+    previous.botRequestsByBotId,
+    getAllWorkspaceBotRequests(rows)
+  );
   const projects = reuseUnchanged(previous.projects, listWorkspaceProjects(rows));
   const pinSections = reuseUnchanged(previous.pinSections, listWorkspacePinSections(rows));
   const projectMcpDefaults = reuseUnchangedRecord(
@@ -194,6 +203,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     bots === previous.bots &&
     botWorkItemsByBotId === previous.botWorkItemsByBotId &&
     botTriggersByBotId === previous.botTriggersByBotId &&
+    botRequestsByBotId === previous.botRequestsByBotId &&
     projects === previous.projects &&
     pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
@@ -209,6 +219,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     bots,
     botWorkItemsByBotId,
     botTriggersByBotId,
+    botRequestsByBotId,
     projects,
     pinSections,
     projectMcpDefaults,

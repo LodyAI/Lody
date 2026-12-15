@@ -18,7 +18,10 @@ import {
   type SessionStatus,
   type WorkspaceBot,
 } from '@lody/shared';
-import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
+import {
+  useBotProfileForSession,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
@@ -144,6 +147,11 @@ import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-str
 import { BotNeedsYouIslandBanner, useBotNeedsYouController } from './bot-needs-you-island';
 import { BotObservabilityHeaderButton } from './bot-observability-panel';
 import { BotComposerReplyBanner } from './bot-reply-ui';
+import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
+import {
+  extractDirectColleagueBotRequest,
+  submitDirectColleagueBotRequest,
+} from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
 
 const DISPATCHING_TIMEOUT_MS = 3000;
@@ -276,6 +284,7 @@ export const BotChatSurface = memo(
     const isDark = resolvedTheme === 'dark';
 
     const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+    const { allBots: workspaceBots } = useWorkspaceBotsCatalog();
     const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
     const currentUser = useAtomValue(userAtom);
     const browserOnline = useAtomValue(browserOnlineAtom);
@@ -1180,6 +1189,41 @@ export const BotChatSurface = memo(
         agentRole: SessionTurnAgentRoleSelection,
         options?: SessionSendMessageOptions
       ): Promise<boolean> => {
+        const directCollabMatch = extractDirectColleagueBotRequest({
+          inputBlocks,
+          hasAttachments: Boolean(options?.attachments?.length),
+          bots: workspaceBots,
+          currentUserId: pendingSenderUserId,
+          workspaceId,
+        });
+        if (directCollabMatch && runtime && pendingSenderUserId) {
+          try {
+            const ownerMember = workspaceMembers.find(
+              (m) => m.userId === directCollabMatch.targetBot.ownerUserId
+            );
+            const toOwnerName =
+              ownerMember?.displayName?.trim() || ownerMember?.name?.trim() || undefined;
+            await submitDirectColleagueBotRequest({
+              runtime,
+              match: directCollabMatch,
+              fromUserId: pendingSenderUserId,
+              fromUserName:
+                pendingSender?.name?.trim() ||
+                ownDisplayName(currentUser, pendingSenderUserId) ||
+                undefined,
+              fromSessionId: session.id,
+              fromBotId: bot?.id,
+              toOwnerName,
+            });
+            return true;
+          } catch (error) {
+            toast.error(
+              t('bot.collab.sendFailed', 'Failed to send request'),
+              error instanceof Error ? { description: error.message } : undefined
+            );
+            return false;
+          }
+        }
         return await mcpSelection.send(
           session.id,
           options,
@@ -1204,7 +1248,20 @@ export const BotChatSurface = memo(
           }
         );
       },
-      [dispatchInputBlocks, mcpSelection, session.id, t]
+      [
+        bot?.id,
+        currentUser,
+        dispatchInputBlocks,
+        mcpSelection,
+        pendingSender,
+        pendingSenderUserId,
+        runtime,
+        session.id,
+        t,
+        workspaceBots,
+        workspaceId,
+        workspaceMembers,
+      ]
     );
 
     const handleStop = useCallback(async () => {
@@ -1322,6 +1379,7 @@ export const BotChatSurface = memo(
             </div>
           ) : null}
           <div {...stylex.props(styles.body)}>
+            <BotCollabApprovalBanner bot={bot} />
             <div {...stylex.props(styles.messageArea)}>
               <BotNeedsYouIslandBanner
                 controller={needsYouController}

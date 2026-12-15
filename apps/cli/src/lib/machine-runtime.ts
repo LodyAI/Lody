@@ -532,6 +532,12 @@ export class MachineRuntime {
     this.handler?.setBotTriggers(service);
   }
 
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.handler?.setBotCollabRequests(service);
+  }
+
   readBotStoreDiagnostics(sessionId: SessionId) {
     const handler = this.handler;
     if (!handler) return { cursors: [], operations: [] };

@@ -1505,7 +1505,8 @@ export type SystemNoticeName =
   | 'agent_role_proposal'
   | 'session_fork_origin'
   | 'agent_switched'
-  | 'bot_trigger_receipt';
+  | 'bot_trigger_receipt'
+  | 'bot_collab_request';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1744,6 +1745,16 @@ export type BotTriggerReceiptMeta = {
   readonly createdAt: number;
 };
 
+export type BotCollabRequestNoticeMeta = {
+  readonly requestId: string;
+  readonly toBotId: import('./ids').BotId;
+  readonly toBotName: string;
+  readonly toOwnerUserId: string;
+  readonly toOwnerName?: string;
+  readonly prompt: string;
+  readonly createdAt: number;
+};
+
 /**
  * System notice metadata by notice name
  */
@@ -1759,6 +1770,7 @@ export type SystemNoticeMeta = {
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
   bot_trigger_receipt: BotTriggerReceiptMeta;
+  bot_collab_request: BotCollabRequestNoticeMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;

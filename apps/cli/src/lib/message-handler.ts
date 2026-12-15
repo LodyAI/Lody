@@ -2987,6 +2987,12 @@ export class MessageHandler {
     this.botRuntime.setTriggers(service);
   }
 
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.botRuntime.setCollabRequests(service);
+  }
+
   readBotStoreDiagnostics(sessionId: SessionId) {
     return this.botRuntime.readDiagnostics(sessionId);
   }

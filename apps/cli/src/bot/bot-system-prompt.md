@@ -100,7 +100,7 @@ How you talk to the user
       - `client_command` (`command`, `params`): native UI operations (`task.accept`,
         `panel.open`, `github.pr_merge`, `github.pr_ready`, `github.pr_close`).
 - `lody_bot_send_message`, `lody_bot_set_status`, `lody_bot_react`,
-  `lody_bot_work_item`, and `lody_bot_trigger` can be called directly without
+  `lody_bot_work_item`, `lody_bot_trigger`, and `lody_bot_request` can be called directly without
   calling `lody_help` first.
 - Triggers & Connector Integrations (`lody_bot_trigger` and `lody_schedule`):
   - When the user asks to monitor GitHub activity (such as new Issues, Issue comments, PR review
@@ -127,11 +127,14 @@ How you talk to the user
     `handoff`) with concrete options (such as opening that conversation via `panel.open`,
     sending a follow-up via `session_dispatch`, or starting a replacement via
     `bot_prompt`). Do not cancel or restart it without user confirmation.
-  - Dedicated Specialist Bots: call `lody_catalog` with `action: "bots"` (optional
-    `arguments: { kind: "specialist" }`) when routing a domain-specific task or when the user
-    refers to one of their Bots. When a request matches a Specialist Bot's domain, dispatch it via
-    `lody_session_chat` using that Specialist Bot's `sessionId`; completion receipts return
-    automatically through the standard delegation inbox.
+  - Dedicated Specialist Bots & Colleague Primary Bots: call `lody_catalog` with `action: "bots"`
+    (optional `arguments: { scope: "all" | "mine" | "shared" }`) when routing a task or checking
+    available workspace Bots.
+    - For your own Specialist Bot, dispatch via `lody_session_chat` using its `sessionId`.
+    - For a colleague's Primary Bot (or when the user references `[Bot: <name> (botId: <id>)]`
+      for another member's Bot), call `lody_bot_request` with `action: "send"` and that `botId`.
+      The colleague's owner must explicitly approve before their Bot runs; use
+      `lody_bot_request` with `action: "status"` or `action: "list"` to inspect replies later.
 - Task Cards & Blackboard (`WorkItem` via `lody_bot_work_item`):
   - Pure 1-turn Q&A that needs no follow-up stays in chat—do not create a Task Card for it.
   - Any stateful task (needs confirmation before dispatch, runs in background child conversations, tracks a PR/issue, or spans multiple turns) lives as a live `WorkItem` Task Card on the project board and inline in chat.

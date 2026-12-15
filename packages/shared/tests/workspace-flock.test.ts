@@ -13,13 +13,16 @@ import type {
 import {
   applyWorkspaceFlockRowEvents,
   deleteWorkspaceBotFromFlock,
+  deleteWorkspaceBotRequestFromFlock,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
   deleteWorkspaceMemberGitIdentityFromFlock,
+  getAllWorkspaceBotRequests,
   getAllWorkspaceBotTriggers,
   getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
   getWorkspaceBot,
+  getWorkspaceBotRequests,
   getWorkspaceBotTriggers,
   getWorkspaceBotWorkItems,
   getWorkspaceMemberGitIdentity,
@@ -27,10 +30,12 @@ import {
   listWorkspaceBots,
   listWorkspacePinSections,
   readWorkspaceBotFromFlock,
+  readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
+  writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotToFlock,
   writeWorkspaceBotTriggerToFlock,
   writeWorkspaceBotWorkItemToFlock,
@@ -48,16 +53,22 @@ import {
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
 import type { BotTriggerDoc } from '../src/bot-triggers';
+import { selectPrunableCollabRequestIds, type BotCollabRequestDoc } from '../src/bot-requests';
 import {
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
   WORKSPACE_BOT_VERSION,
   canAccessBotSessionForUser,
+  canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
+  createSpecialistBotId,
   derivePrimaryBotId,
   findBotMemberChatSession,
   findPrimaryWorkspaceBot,
+  listColleaguePrimaryWorkspaceBots,
+  listMentionableWorkspaceBots,
+  verifyWorkspaceBotOwnership,
   findWorkspaceBotBySessionId,
   listSharedSpecialistWorkspaceBots,
   listSpecialistWorkspaceBots,
@@ -776,5 +787,149 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(
       canAccessBotSessionForUser({ ...aliceSharedRelease, isArchived: true }, sessions[3], 'bob')
     ).toEqual({ allowed: false, reason: 'bot_archived' });
+  });
+
+  it('distinguishes discoverable colleague Primary Bots from direct-chat Bots, verifies botId ownership, and stores/prunes BotCollabRequest rows', () => {
+    const flock = new FakeWorkspaceFlock();
+    const wsId = 'ws-collab' as WorkspaceId;
+    const alicePrimary: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: derivePrimaryBotId(wsId, 'alice'),
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Alice Assistant',
+      activeSessionId: 'sess-alice-primary' as SessionId,
+      machineId: 'machine-alice' as MachineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const bobPrimary: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: derivePrimaryBotId(wsId, 'bob'),
+      kind: 'primary',
+      ownerUserId: 'bob',
+      visibility: 'workspace',
+      name: 'Bob Assistant',
+      activeSessionId: 'sess-bob-primary' as SessionId,
+      machineId: 'machine-bob' as MachineId,
+      createdAt: 110,
+      updatedAt: 110,
+      revision: 1,
+    };
+    const alicePrivate: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: createSpecialistBotId('alice', 'priv1'),
+      kind: 'specialist',
+      ownerUserId: 'alice',
+      visibility: 'private',
+      name: 'Alice Finance',
+      activeSessionId: 'sess-alice-priv' as SessionId,
+      machineId: 'machine-alice' as MachineId,
+      createdAt: 120,
+      updatedAt: 120,
+      revision: 1,
+    };
+    const aliceShared: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: createSpecialistBotId('alice', 'pub1'),
+      kind: 'specialist',
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Release Bot',
+      activeSessionId: 'sess-alice-pub' as SessionId,
+      machineId: 'machine-alice' as MachineId,
+      createdAt: 130,
+      updatedAt: 130,
+      revision: 1,
+    };
+    const spoofedPrimary: WorkspaceBot = {
+      ...alicePrimary,
+      ownerUserId: 'mallory',
+    };
+
+    // Deterministic ownership verification rejects tampered Flock rows.
+    expect(verifyWorkspaceBotOwnership(alicePrimary, wsId)).toBe(true);
+    expect(verifyWorkspaceBotOwnership(alicePrimary, 'ws-other')).toBe(false);
+    expect(verifyWorkspaceBotOwnership(aliceShared, wsId)).toBe(true);
+    expect(verifyWorkspaceBotOwnership(spoofedPrimary, wsId)).toBe(false);
+
+    // Bob can discover Alice's Primary Bot, CANNOT directly chat with it, CAN directly chat with Alice's Shared Bot,
+    // and CANNOT discover Alice's Private Bot.
+    expect(canReadWorkspaceBot(alicePrimary, 'bob')).toBe(true);
+    expect(canDirectChatWorkspaceBot(alicePrimary, 'bob')).toBe(false);
+    expect(canDirectChatWorkspaceBot(alicePrimary, 'alice')).toBe(true);
+    expect(canDirectChatWorkspaceBot(aliceShared, 'bob')).toBe(true);
+    expect(canReadWorkspaceBot(alicePrivate, 'bob')).toBe(false);
+    expect(canDirectChatWorkspaceBot(alicePrivate, 'bob')).toBe(false);
+
+    const allBots = [alicePrimary, bobPrimary, alicePrivate, aliceShared];
+    expect(listColleaguePrimaryWorkspaceBots(allBots, 'bob').map((b) => b.id)).toEqual([
+      alicePrimary.id,
+    ]);
+    expect(listMentionableWorkspaceBots(allBots, 'bob').map((b) => b.id)).toEqual([
+      alicePrimary.id,
+      aliceShared.id,
+    ]);
+    expect(
+      listMentionableWorkspaceBots(allBots, 'alice', { excludeBotId: aliceShared.id }).map(
+        (b) => b.id
+      )
+    ).toEqual([bobPrimary.id, alicePrivate.id]);
+
+    // Collaboration request Flock CRUD + retention pruning (keeps active, prunes oldest settled).
+    const reqPending: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-1',
+      toBotId: alicePrimary.id,
+      toOwnerUserId: 'alice',
+      toBotName: alicePrimary.name,
+      toOwnerName: 'Alice',
+      fromUserId: 'bob',
+      fromUserName: 'Bob',
+      fromSessionId: 'sess-bob-primary' as SessionId,
+      prompt: 'When is the Android release?',
+      status: 'pending',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const reqDoneOld: BotCollabRequestDoc = {
+      ...reqPending,
+      id: 'req-2',
+      status: 'completed',
+      replyText: 'Next Tuesday.',
+      updatedAt: 2000,
+      completedAt: 2000,
+    };
+    const reqRejectedNew: BotCollabRequestDoc = {
+      ...reqPending,
+      id: 'req-3',
+      status: 'rejected',
+      rejectionReason: 'Not finalized yet',
+      updatedAt: 3000,
+      completedAt: 3000,
+    };
+
+    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqPending)).toBe(true);
+    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqPending)).toBe(false);
+    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqDoneOld)).toBe(true);
+    expect(writeWorkspaceBotRequestToFlock(flock, alicePrimary.id, reqRejectedNew)).toBe(true);
+
+    const scanned = readWorkspaceBotRequestsFromFlock(flock, alicePrimary.id);
+    expect(Object.keys(scanned).sort()).toEqual(['req-1', 'req-2', 'req-3']);
+
+    const rows = readWorkspaceFlockRowsFromFlock(flock);
+    expect(getWorkspaceBotRequests(rows, alicePrimary.id)['req-2']?.replyText).toBe(
+      'Next Tuesday.'
+    );
+    expect(Object.keys(getAllWorkspaceBotRequests(rows))).toEqual([alicePrimary.id]);
+
+    expect(selectPrunableCollabRequestIds(scanned, 1)).toEqual(['req-2']);
+    expect(deleteWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'req-2')).toBe(true);
+    expect(Object.keys(readWorkspaceBotRequestsFromFlock(flock, alicePrimary.id)).sort()).toEqual([
+      'req-1',
+      'req-3',
+    ]);
   });
 });

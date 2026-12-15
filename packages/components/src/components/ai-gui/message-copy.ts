@@ -273,7 +273,7 @@ export function getMessageQuoteEditDraft(
  * the user wants when they copy, and a skill or session mention expands to a
  * path or a `lody://session/` link that remains meaningful pasted elsewhere.
  */
-const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role']);
+const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role', 'bot']);
 
 /**
  * Replace those regions with their label, so the copied text reads like the

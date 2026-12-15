@@ -51,7 +51,7 @@ export function useWorkspaceBots({
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): WorkspaceBotsState {
-  const { botWorkItemsByBotId } = useWorkspaceCatalog();
+  const { botWorkItemsByBotId, botRequestsByBotId } = useWorkspaceCatalog();
   const {
     primaryBot: catalogPrimaryBot,
     specialistBots: catalogSpecialistBots,
@@ -130,6 +130,22 @@ export function useWorkspaceBots({
     setSharedTrackers((prev) => advanceBotUnreadTrackers(prev, sharedActiveSessions));
   }, [sharedActiveSessions]);
 
+  const countPendingCollabRequestsForBot = (botId: string): number => {
+    if (!currentUserId) return 0;
+    const reqs = botRequestsByBotId[botId];
+    if (!reqs) return 0;
+    let count = 0;
+    for (const req of Object.values(reqs)) {
+      if (
+        req.toOwnerUserId === currentUserId &&
+        (req.status === 'pending' || req.status === 'draft_ready')
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
   const primaryNeedsYouBadge = useMemo(
     () =>
       enabled && primaryBot
@@ -142,10 +158,11 @@ export function useWorkspaceBots({
             currentUserId,
             liveSessionStatuses,
             sendStates,
-          })
+          }) + countPendingCollabRequestsForBot(primaryBot.id)
         : 0,
     [
       allActiveSessions,
+      botRequestsByBotId,
       botWorkItemsByBotId,
       childSessionsByParent,
       currentUserId,
@@ -172,16 +189,17 @@ export function useWorkspaceBots({
     () =>
       specialistBots.map((bot) => {
         const activeSession = sessionsById.get(bot.activeSessionId) ?? null;
-        const needsYou = countBotNeedsYouTasks({
-          sessions: allActiveSessions,
-          childSessionsByParent,
-          botSessionId: bot.activeSessionId,
-          botId: bot.id,
-          workItems: botWorkItemsByBotId[bot.id],
-          currentUserId,
-          liveSessionStatuses,
-          sendStates,
-        });
+        const needsYou =
+          countBotNeedsYouTasks({
+            sessions: allActiveSessions,
+            childSessionsByParent,
+            botSessionId: bot.activeSessionId,
+            botId: bot.id,
+            workItems: botWorkItemsByBotId[bot.id],
+            currentUserId,
+            liveSessionStatuses,
+            sendStates,
+          }) + countPendingCollabRequestsForBot(bot.id);
         const badgeCount = resolveBotSidebarBadgeCount({
           session: activeSession,
           tracker: specialistTrackers[bot.activeSessionId] ?? EMPTY_BOT_UNREAD_TRACKER,
@@ -199,6 +217,7 @@ export function useWorkspaceBots({
       }),
     [
       allActiveSessions,
+      botRequestsByBotId,
       botWorkItemsByBotId,
       childSessionsByParent,
       currentUserId,

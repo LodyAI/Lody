@@ -7,12 +7,16 @@ import {
 } from '@lody/shared';
 import botSystemPrompt from './bot-system-prompt.md?raw';
 import botTriggerSystemPrompt from './bot-trigger-system-prompt.md?raw';
+import botCollabRequestSystemPrompt from './bot-collab-request-system-prompt.md?raw';
 
 /** Internal operational protocol for a Bot conversation (`SessionMeta.bot` v1). */
 export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
 
 /** Lean headless protocol for background trigger contexts (`contextKind: 'trigger'`). */
 export const BOT_TRIGGER_SYSTEM_PROMPT = botTriggerSystemPrompt.trimEnd();
+
+/** Isolated one-shot protocol for owner-approved cross-member collaboration requests (`contextKind: 'collab_request'`). */
+export const BOT_COLLAB_REQUEST_SYSTEM_PROMPT = botCollabRequestSystemPrompt.trimEnd();
 
 /**
  * Builds the ACP client system prompt for a Bot conversation, or returns
@@ -35,6 +39,8 @@ export function resolveBotSystemPrompt(
       return undefined;
     case 'v1': {
       const isTriggerContext = options?.contextKind === 'trigger';
+      const isCollabRequestContext = options?.contextKind === 'collab_request';
+      const isBackgroundContext = isTriggerContext || isCollabRequestContext;
       const name = profile?.name.trim() || DEFAULT_BOT_NAME;
       const description = profile?.description?.trim() || '';
       const voice = profile?.tone?.trim() || DEFAULT_BOT_TONE;
@@ -67,8 +73,14 @@ export function resolveBotSystemPrompt(
         sections.push(`Working Instructions\n\n${instructions}`);
       }
 
-      sections.push(isTriggerContext ? BOT_TRIGGER_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT);
-      if (!isTriggerContext) {
+      sections.push(
+        isTriggerContext
+          ? BOT_TRIGGER_SYSTEM_PROMPT
+          : isCollabRequestContext
+            ? BOT_COLLAB_REQUEST_SYSTEM_PROMPT
+            : BOT_SYSTEM_PROMPT
+      );
+      if (!isBackgroundContext) {
         sections.push(
           'Voice reminder: every user-facing message sent via `lody_bot_send_message` or card text must strictly follow the Identity & Voice section above.'
         );

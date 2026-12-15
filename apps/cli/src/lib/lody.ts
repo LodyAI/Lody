@@ -1000,6 +1000,12 @@ export class Lody {
     this.runtime.setBotTriggers(service);
   }
 
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.runtime.setBotCollabRequests(service);
+  }
+
   readBotStoreDiagnostics(sessionId: SessionId) {
     return this.runtime.readBotStoreDiagnostics(sessionId);
   }

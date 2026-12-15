@@ -76,6 +76,59 @@ export const derivePrimaryBotId = (workspaceId: string, ownerUserId: string): Bo
 export const createSpecialistBotId = (ownerUserId: string, nonce: string): BotId =>
   `bot:specialist:${ownerUserId.trim()}:${nonce.trim()}` as BotId;
 
+export type ParsedWorkspaceBotIdOwnership =
+  | { readonly kind: 'primary'; readonly workspaceId: string; readonly ownerUserId: string }
+  | { readonly kind: 'specialist'; readonly ownerUserId: string };
+
+/**
+ * Extracts deterministic owner provenance from a structured `BotId` so senders and
+ * receivers do not blindly trust mutable `ownerUserId` fields in Workspace Flock.
+ */
+export const parseWorkspaceBotOwnerFromId = (
+  botId: string | null | undefined
+): ParsedWorkspaceBotIdOwnership | null => {
+  if (typeof botId !== 'string') return null;
+  const trimmed = botId.trim();
+  if (trimmed.startsWith('bot:primary:')) {
+    const rest = trimmed.slice('bot:primary:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0 || sep >= rest.length - 1) return null;
+    const workspaceId = rest.slice(0, sep).trim();
+    const ownerUserId = rest.slice(sep + 1).trim();
+    if (!workspaceId || !ownerUserId) return null;
+    return { kind: 'primary', workspaceId, ownerUserId };
+  }
+  if (trimmed.startsWith('bot:specialist:')) {
+    const rest = trimmed.slice('bot:specialist:'.length);
+    const sep = rest.lastIndexOf(':');
+    if (sep <= 0 || sep >= rest.length - 1) return null;
+    const ownerUserId = rest.slice(0, sep).trim();
+    const nonce = rest.slice(sep + 1).trim();
+    if (!ownerUserId || !nonce) return null;
+    return { kind: 'specialist', ownerUserId };
+  }
+  return null;
+};
+
+/**
+ * Verifies that a Workspace Flock `WorkspaceBot` row's `id`, `kind`, and `ownerUserId`
+ * are internally consistent (and for primary Bots, match the current `workspaceId`).
+ */
+export const verifyWorkspaceBotOwnership = (
+  bot: Pick<WorkspaceBot, 'id' | 'kind' | 'ownerUserId'> | null | undefined,
+  workspaceId?: string | null
+): boolean => {
+  if (!bot) return false;
+  const parsed = parseWorkspaceBotOwnerFromId(bot.id);
+  if (!parsed) return false;
+  if (parsed.kind !== bot.kind) return false;
+  if (parsed.ownerUserId !== bot.ownerUserId) return false;
+  if (parsed.kind === 'primary' && workspaceId && parsed.workspaceId !== workspaceId.trim()) {
+    return false;
+  }
+  return true;
+};
+
 const normalizeBoundedText = (raw: unknown, maxChars: number): string | undefined => {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
@@ -181,6 +234,23 @@ export const canReadWorkspaceBot = (
   return Boolean(currentUserId && bot.ownerUserId === currentUserId);
 };
 
+/**
+ * Whether `currentUserId` is allowed to open and directly chat with this Bot.
+ *
+ * - Owners can always chat directly with their own non-archived Bots.
+ * - Teammates can chat directly ONLY with workspace-shared Specialist Bots.
+ * - Teammates can discover and `@`-request another member's Primary Bot, but
+ *   can NEVER open a direct chat with it.
+ */
+export const canDirectChatWorkspaceBot = (
+  bot: Pick<WorkspaceBot, 'kind' | 'ownerUserId' | 'visibility' | 'isArchived'>,
+  currentUserId: string | null | undefined
+): boolean => {
+  if (bot.isArchived === true) return false;
+  if (currentUserId && bot.ownerUserId === currentUserId) return true;
+  return bot.kind === 'specialist' && bot.visibility === 'workspace';
+};
+
 /** Only a Bot's owner may edit, reset, or archive it. */
 export const canManageWorkspaceBot = (
   bot: Pick<WorkspaceBot, 'ownerUserId'>,
@@ -192,6 +262,52 @@ export const listAccessibleWorkspaceBots = (
   bots: readonly WorkspaceBot[],
   currentUserId: string | null | undefined
 ): WorkspaceBot[] => bots.filter((bot) => canReadWorkspaceBot(bot, currentUserId));
+
+/**
+ * Lists active Primary Bots belonging to OTHER workspace members that `currentUserId`
+ * may discover and reach via `@` mention requests (never direct chat).
+ */
+export const listColleaguePrimaryWorkspaceBots = (
+  bots: readonly WorkspaceBot[],
+  currentUserId: string | null | undefined
+): WorkspaceBot[] => {
+  if (!currentUserId) return [];
+  return bots
+    .filter(
+      (bot) =>
+        bot.isArchived !== true &&
+        bot.kind === 'primary' &&
+        bot.visibility === 'workspace' &&
+        bot.ownerUserId !== currentUserId
+    )
+    .sort((a, b) => a.name.localeCompare(b.name) || a.ownerUserId.localeCompare(b.ownerUserId));
+};
+
+/**
+ * Lists every active Bot that `currentUserId` can `@` mention from a composer:
+ * colleagues' Primary Bots, colleagues' Shared Team Bots, and own Specialist Bots.
+ * Private Specialist Bots belonging to other members are never returned.
+ */
+export const listMentionableWorkspaceBots = (
+  bots: readonly WorkspaceBot[],
+  currentUserId: string | null | undefined,
+  options?: { excludeBotId?: BotId | null }
+): WorkspaceBot[] => {
+  if (!currentUserId) return [];
+  const excluded = options?.excludeBotId ?? null;
+  const colleaguesPrimary = listColleaguePrimaryWorkspaceBots(bots, currentUserId);
+  const sharedSpecialists = listSharedSpecialistWorkspaceBots(bots, currentUserId);
+  const ownSpecialists = listSpecialistWorkspaceBots(bots, currentUserId);
+  const seen = new Set<BotId>();
+  const out: WorkspaceBot[] = [];
+  for (const bot of [...colleaguesPrimary, ...sharedSpecialists, ...ownSpecialists]) {
+    if (excluded && bot.id === excluded) continue;
+    if (seen.has(bot.id)) continue;
+    seen.add(bot.id);
+    out.push(bot);
+  }
+  return out;
+};
 
 /** Finds the active primary Bot owned by `currentUserId`. */
 export const findPrimaryWorkspaceBot = (

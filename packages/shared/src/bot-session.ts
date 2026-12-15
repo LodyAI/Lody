@@ -32,7 +32,9 @@ export const createSessionBotMarker = (options?: {
 }): SessionBotMarker => {
   const botId = options?.botId?.trim();
   const contextKind =
-    options?.contextKind === 'trigger' || options?.contextKind === 'chat'
+    options?.contextKind === 'trigger' ||
+    options?.contextKind === 'collab_request' ||
+    options?.contextKind === 'chat'
       ? options.contextKind
       : undefined;
   const contextKey = options?.contextKey?.trim();
@@ -55,12 +57,14 @@ export const createSessionBotMarker = (options?: {
   };
 };
 
-/** Returns the Bot execution context role (`'chat'` by default, or `'trigger'` for isolated background runs). */
+/** Returns the Bot execution context role (`'chat'`, `'trigger'`, or `'collab_request'`). */
 export const readSessionBotContextKind = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
 ): SessionBotContextKind => {
   if (readSessionBotKind(meta) !== 'v1') return 'chat';
-  return meta?.bot?.contextKind === 'trigger' ? 'trigger' : 'chat';
+  const kind = meta?.bot?.contextKind;
+  if (kind === 'trigger' || kind === 'collab_request') return kind;
+  return 'chat';
 };
 
 /** True when `meta` is an isolated background Bot context (such as a Trigger execution session). */
