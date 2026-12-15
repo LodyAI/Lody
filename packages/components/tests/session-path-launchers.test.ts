@@ -154,9 +154,7 @@ describe('built-in path launchers', () => {
     expect(buildPathLauncherLaunchInput(see!, '/Users/me/My Project', 'darwin', 'file')).toEqual({
       kind: 'command',
       command: { command: 'see', args: ['/Users/me/My Project'] },
-      fallbackCommands: [
-        { command: '/Applications/See.app/Contents/MacOS/See', args: ['/Users/me/My Project'] },
-      ],
+      fallbackCommands: [{ command: '/usr/bin/open', args: ['-a', 'See', '/Users/me/My Project'] }],
       targetPath: '/Users/me/My Project',
       label: 'See',
     });
@@ -218,7 +216,11 @@ describe('built-in path launchers', () => {
     };
 
     const windowsProbe = [
-      { launcherId: 'vscode', targetPath: 'C:\\Users\\alice\\repo', targetKind: 'directory' as const },
+      {
+        launcherId: 'vscode',
+        targetPath: 'C:\\Users\\alice\\repo',
+        targetKind: 'directory' as const,
+      },
     ];
     const posixProbeA = [
       { launcherId: 'vscode', targetPath: '/Users/alice/repo-a', targetKind: 'directory' as const },
