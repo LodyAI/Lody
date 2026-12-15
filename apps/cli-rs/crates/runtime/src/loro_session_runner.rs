@@ -26,10 +26,11 @@ use crate::loro_cancel::{
 };
 use crate::loro_local_project_delete::LocalProjectDeleteCoordinator;
 use crate::loro_session_lifecycle::{
-    ArchiveTombstoneMap, SessionSlotMap, SupervisorWakeCallback, WorkspaceMetaLifecycleState,
-    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_and_take_rescan,
-    evict_slot_if_same, evict_unstarted_idle_slot, execute_background_or_config_loro_action,
-    execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
+    ArchiveTombstoneMap, DrainSupervisorWakeGuard, SessionSlotMap, SupervisorWakeCallback,
+    WorkspaceMetaLifecycleState, dp_read_session_meta_entry, evict_archived_idle_slot,
+    evict_slot_and_take_rescan, evict_slot_if_same, evict_unstarted_idle_slot,
+    execute_background_or_config_loro_action, execute_running_loro_action,
+    promote_first_queued_loro,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{
@@ -1087,6 +1088,7 @@ impl LoroSessionRunner {
         session_id: String,
         slot: Arc<Mutex<SessionSlot>>,
     ) {
+        let mut wake_guard = DrainSupervisorWakeGuard::new(&self.supervisor_wake, &workspace_id);
         let mut drain_guard = DrainActiveGuard {
             slot: Arc::clone(&slot),
             armed: true,
@@ -1238,6 +1240,7 @@ impl LoroSessionRunner {
                 if self.shutdown_token.is_cancelled() {
                     break;
                 }
+                wake_guard.ran_any_turn = true;
                 self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
                     .await;
                 let (was_cancelled, was_interrupt) = {
@@ -2763,7 +2766,6 @@ impl LoroSessionRunner {
                 slot,
             );
         }
-        notify_supervisor_wake(&self.supervisor_wake, workspace_id);
     }
 
     async fn flush_text_thought(

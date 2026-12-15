@@ -544,10 +544,13 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                rt_clone
-                    .deliver_operation_receipts(&ws_clone)
-                    .await
-                    .log_warn_if_err("inbox.deliver_operation_receipts");
+                let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
+                    Ok(next) => next,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("inbox.deliver_operation_receipts");
+                        None
+                    }
+                };
                 let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
                     .await
                     .ok()
@@ -606,7 +609,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [remote_next, sched_next, auto_next, pr_next]
+                let combined = [remote_next, inbox_next, sched_next, auto_next, pr_next]
                     .into_iter()
                     .flatten()
                     .min();
