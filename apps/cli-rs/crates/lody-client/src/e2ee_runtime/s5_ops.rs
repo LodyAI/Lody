@@ -1238,7 +1238,17 @@ impl LoroE2eeRuntimeEngine {
                 let pairing_session_id = hex::encode(pairing_session_bytes);
                 let token_bytes = random_bytes::<32>()?;
                 let now_ms = self.clock.now_epoch_ms().as_u64();
-                let expires_at_ms = now_ms.saturating_add(MACHINE_OFFER_TTL_MS);
+                let ttl_ms = match p.ttl_ms {
+                    Some(0) => {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid_params: e2eeMachineOffer: ttlMs must be positive",
+                        ));
+                    }
+                    Some(v) => v.min(MACHINE_OFFER_TTL_MS),
+                    None => MACHINE_OFFER_TTL_MS,
+                };
+                let expires_at_ms = now_ms.saturating_add(ttl_ms);
                 let default_origin = self.control_backend.profile().server_origin.clone();
                 let deployment_url = p
                     .deployment_url
@@ -1296,12 +1306,6 @@ impl LoroE2eeRuntimeEngine {
                 };
                 let signed_offer =
                     RemoteMachineOfferV2::sign(unsigned, &seed, &ProtocolProfile::LODY_V1)?;
-                let offer_value = serde_json::to_value(&signed_offer).map_err(|err| {
-                    PortError::new(
-                        PortErrorKind::Internal,
-                        format!("serialize machine offer: {err}"),
-                    )
-                })?;
 
                 drop(
                     cloud
@@ -1343,7 +1347,7 @@ impl LoroE2eeRuntimeEngine {
                         cli_command: Some(cli_command),
                         claim_secret: Some(claim_secret_hex.to_string()),
                         expires_at: Some(expires_at_ms),
-                        offer: Some(offer_value),
+                        offer: Some(encoded),
                         status: "pending".to_string(),
                         machine_id: None,
                         machine_name: p.label,

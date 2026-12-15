@@ -1204,6 +1204,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
                 json!({
                     "operation": "create",
                     "workspaceId": ws_id,
+                    "ttlMs": 1_800_000,
                     "deploymentUrl": "https://api.lody.test",
                     "ingressUrl": "https://streams.lody.test",
                 })
@@ -1219,10 +1220,13 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     let expires_at = offer_created["expiresAt"]
         .as_u64()
         .expect("create must return numeric expiresAt");
-    assert_eq!(
-        offer_created["offer"]["expiresAt"].as_u64(),
-        Some(expires_at)
-    );
+    let raw_offer_token = offer_created["offer"]
+        .as_str()
+        .expect("create must return raw offer token string");
+    let decoded_cmd =
+        lody_core::e2ee::machine_pairing::RemoteMachineCommandV2::decode_payload(raw_offer_token)
+            .expect("decode raw offer token");
+    assert_eq!(decoded_cmd.offer.expires_at, expires_at);
     assert!(
         expires_at >= base_event_ts + 29 * 60 * 1_000
             && expires_at <= base_event_ts + 31 * 60 * 1_000,
@@ -1230,9 +1234,10 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     );
     assert_ne!(offer_created["autoApproved"], json!(true));
     let cli_cmd = offer_created["cliCommand"].as_str().expect("cliCommand");
-    assert!(
-        cli_cmd.starts_with("lody machine pair --offer "),
-        "unexpected cliCommand: {cli_cmd}"
+    assert_eq!(
+        cli_cmd,
+        format!("lody machine pair --offer {raw_offer_token}"),
+        "cliCommand must embed exact offer token"
     );
     let claim_secret_hex = offer_created["claimSecret"].as_str().expect("claimSecret");
     assert_eq!(claim_secret_hex.len(), 64);
@@ -1252,6 +1257,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     )
     .expect("parse pending poll");
     assert_eq!(offer_pending_poll["status"], "pending");
+    assert_eq!(offer_pending_poll["offerId"], offer_id);
     assert_eq!(offer_pending_poll["autoApproved"], false);
     assert_eq!(offer_pending_poll["expiresAt"].as_u64(), Some(expires_at));
 
@@ -1341,6 +1347,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     )
     .expect("parse claimed poll");
     assert_eq!(offer_claimed_poll["status"], "claimed");
+    assert_eq!(offer_claimed_poll["offerId"], offer_id);
     assert_eq!(offer_claimed_poll["machineId"], "mach-cloud-1");
     assert_eq!(offer_claimed_poll["expiresAt"].as_u64(), Some(expires_at));
     assert_eq!(offer_claimed_poll["autoApproved"], false);
@@ -1370,6 +1377,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     )
     .expect("parse machineOffer approve");
     assert_eq!(offer_approved["status"], "approved");
+    assert_eq!(offer_approved["offerId"], offer_id);
     assert_eq!(offer_approved["machineId"], "mach-cloud-1");
     assert_eq!(offer_approved["expiresAt"].as_u64(), Some(expires_at));
     assert_eq!(offer_approved["autoApproved"], false);
@@ -1433,6 +1441,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     )
     .expect("parse machineOffer cancel");
     assert_eq!(offer_cancel["status"], "cancelled");
+    assert_eq!(offer_cancel["offerId"], offer2_id);
 
     // 6. e2eeMachineSharingList, e2eeManageList, e2eeManageAction, e2eeMemberRetire, e2eeRecovery, e2eeReplaceCheckpoint
     let sharing_list: Value = serde_json::from_str(
