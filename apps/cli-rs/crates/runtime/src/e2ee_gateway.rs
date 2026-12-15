@@ -627,8 +627,178 @@ impl E2eeRemoteRpcGateway {
         .ok_or_else(|| {
             PortError::new(PortErrorKind::Internal, "missing schedule sharing policy")
         })?;
-        self.evaluate_machine_sharing(&trust, trust_state, device, policy, &target, workspace_id)
-            .await
+        let ms_scope = MachineSharingScope {
+            workspace_id: workspace_id.clone(),
+            genesis_hash: hex::encode(trust_state.genesis),
+            machine_id: self.machine_id.clone(),
+            owner_membership_id: trust_state.owner_membership_id.clone(),
+            generation: trust_state.generation.clone(),
+        };
+        let effective_clock = EffectiveGatewayClock {
+            inner: self.clock.as_ref(),
+            server_ms: trust.authenticated_wall_clock_ms(),
+        };
+        self.evaluate_machine_sharing_for_project(
+            &trust,
+            trust_state,
+            device,
+            policy,
+            &target,
+            workspace_id,
+            local_project_id.cloned(),
+            &ms_scope,
+            &effective_clock,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_machine_sharing_for_project(
+        &self,
+        trust: &Arc<dyn E2eeWorkspaceTrustPort>,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        policy: E2eeRpcPolicy,
+        target: &E2eeFeatureTarget,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<LocalProjectId>,
+        ms_scope: &MachineSharingScope,
+        effective_clock: &EffectiveGatewayClock<'_>,
+    ) -> PortResult<MachineExecutionAllowReason> {
+        let cached_decision = {
+            let host = self.machine_sharing.lock();
+            host.authorize_from_cache(
+                effective_clock,
+                ms_scope,
+                &device.membership_id,
+                local_project_id.as_ref(),
+                None,
+            )?
+        };
+
+        let mut latest_verified_policy: Option<MachineSharingPolicyBody> = None;
+        let final_decision = match cached_decision {
+            MachineExecutionDecision::Allowed { reason } => {
+                MachineExecutionDecision::Allowed { reason }
+            }
+            MachineExecutionDecision::Denied {
+                reason: MachineExecutionDenialReason::PolicyUnavailable,
+            } => {
+                let fence = {
+                    let host = self.machine_sharing.lock();
+                    host.begin_read(effective_clock)?
+                };
+                let reply = trust.read_machine_sharing_head(ms_scope).await?;
+                let plan = {
+                    let mut host = self.machine_sharing.lock();
+                    host.plan_read_from_head(ms_scope, &reply)?
+                };
+                if let Some(plan) = plan {
+                    let original = match plan {
+                        OriginalFetchPlan::UsePinnedOriginal(orig)
+                        | OriginalFetchPlan::UseInlineOriginal(orig) => orig,
+                        OriginalFetchPlan::FetchVersion { revision } => {
+                            trust
+                                .read_machine_sharing_version(ms_scope, revision)
+                                .await?
+                        }
+                    };
+                    let _digest = original.validate()?;
+                    let frame_bytes = hex::decode(&original.frame_hex).map_err(|err| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!("invalid machine sharing frame_hex: {err}"),
+                        )
+                    })?;
+                    let (_env, verified_policy, _signer_id) = open_machine_sharing_frame_v1(
+                        ms_scope,
+                        &frame_bytes,
+                        |_epoch, signer_id| {
+                            let Some(signer_rec) = trust.resolve_device(workspace_id, signer_id)?
+                            else {
+                                return Err(PortError::new(
+                                    PortErrorKind::Forbidden,
+                                    "machine sharing policy signer device not found in ledger",
+                                ));
+                            };
+                            if signer_rec.is_recovery
+                                || signer_rec.revoked
+                                || !signer_rec.is_owner
+                                || signer_rec.membership_id != trust_state.owner_membership_id
+                            {
+                                return Err(PortError::new(
+                                    PortErrorKind::Forbidden,
+                                    "machine sharing policy signer is ineligible",
+                                ));
+                            }
+                            signer_rec.signing_public_key.try_into().map_err(|_| {
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    format!(
+                                        "machine sharing signer P-384 key must be {P384_PUBLIC_KEY_BYTES} bytes"
+                                    ),
+                                )
+                            })
+                        },
+                        |epoch| trust.workspace_epoch_key(workspace_id, epoch),
+                        &trust_state.protocol_profile,
+                    )?;
+                    let head: MachineSharingHead = extract_head_without_inline(&reply)?
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::InvalidInput,
+                                "missing machine sharing head after plan",
+                            )
+                        })?;
+                    latest_verified_policy = Some(verified_policy.clone());
+                    {
+                        let mut host = self.machine_sharing.lock();
+                        host.commit_verified_read(
+                            effective_clock,
+                            fence,
+                            &head,
+                            original,
+                            verified_policy,
+                        )?;
+                    }
+                }
+                let host = self.machine_sharing.lock();
+                host.authorize_from_cache(
+                    effective_clock,
+                    ms_scope,
+                    &device.membership_id,
+                    local_project_id.as_ref(),
+                    None,
+                )?
+            }
+            denied => denied,
+        };
+
+        match final_decision {
+            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Denied { reason } => {
+                if policy.scope == E2eeRpcScope::SessionRead
+                    && let E2eeFeatureTarget::SessionRead { session_id } = target
+                    && matches!(
+                        reason,
+                        MachineExecutionDenialReason::MachineNotShared
+                            | MachineExecutionDenialReason::ProjectNotShared
+                    )
+                    && let Some(ref verified) = latest_verified_policy
+                    && session_read_grant_allows(
+                        verified,
+                        &SessionId(session_id.clone()),
+                        &device.user_id,
+                    )
+                {
+                    return Ok(MachineExecutionAllowReason::Team);
+                }
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!("machine sharing denied remote E2EE RPC: {reason:?}"),
+                ))
+            }
+        }
     }
 
     pub(crate) fn has_verified_workspace_trust(
@@ -725,140 +895,18 @@ impl E2eeRemoteRpcGateway {
             server_ms: trust.authenticated_wall_clock_ms(),
         };
 
-        let cached_decision = {
-            let host = self.machine_sharing.lock();
-            host.authorize_from_cache(
-                &effective_clock,
-                &ms_scope,
-                &device.membership_id,
-                local_project_id.as_ref(),
-                None,
-            )?
-        };
-
-        let mut latest_verified_policy: Option<MachineSharingPolicyBody> = None;
-        let final_decision = match cached_decision {
-            MachineExecutionDecision::Allowed { reason } => {
-                MachineExecutionDecision::Allowed { reason }
-            }
-            MachineExecutionDecision::Denied {
-                reason: MachineExecutionDenialReason::PolicyUnavailable,
-            } => {
-                let fence = {
-                    let host = self.machine_sharing.lock();
-                    host.begin_read(&effective_clock)?
-                };
-                let reply = trust.read_machine_sharing_head(&ms_scope).await?;
-                let plan = {
-                    let mut host = self.machine_sharing.lock();
-                    host.plan_read_from_head(&ms_scope, &reply)?
-                };
-                if let Some(plan) = plan {
-                    let original = match plan {
-                        OriginalFetchPlan::UsePinnedOriginal(orig)
-                        | OriginalFetchPlan::UseInlineOriginal(orig) => orig,
-                        OriginalFetchPlan::FetchVersion { revision } => {
-                            trust
-                                .read_machine_sharing_version(&ms_scope, revision)
-                                .await?
-                        }
-                    };
-                    let _digest = original.validate()?;
-                    let frame_bytes = hex::decode(&original.frame_hex).map_err(|err| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            format!("invalid machine sharing frame_hex: {err}"),
-                        )
-                    })?;
-                    let (_env, verified_policy, _signer_id) = open_machine_sharing_frame_v1(
-                        &ms_scope,
-                        &frame_bytes,
-                        |_epoch, signer_id| {
-                            let Some(signer_rec) = trust.resolve_device(workspace_id, signer_id)?
-                            else {
-                                return Err(PortError::new(
-                                    PortErrorKind::Forbidden,
-                                    "machine sharing policy signer device not found in ledger",
-                                ));
-                            };
-                            if signer_rec.is_recovery
-                                || signer_rec.revoked
-                                || !signer_rec.is_owner
-                                || signer_rec.membership_id != trust_state.owner_membership_id
-                            {
-                                return Err(PortError::new(
-                                    PortErrorKind::Forbidden,
-                                    "machine sharing policy signer is ineligible",
-                                ));
-                            }
-                            signer_rec.signing_public_key.try_into().map_err(|_| {
-                                PortError::new(
-                                    PortErrorKind::InvalidInput,
-                                    format!(
-                                        "machine sharing signer P-384 key must be {P384_PUBLIC_KEY_BYTES} bytes"
-                                    ),
-                                )
-                            })
-                        },
-                        |epoch| trust.workspace_epoch_key(workspace_id, epoch),
-                        &trust_state.protocol_profile,
-                    )?;
-                    let head: MachineSharingHead = extract_head_without_inline(&reply)?
-                        .ok_or_else(|| {
-                            PortError::new(
-                                PortErrorKind::InvalidInput,
-                                "missing machine sharing head after plan",
-                            )
-                        })?;
-                    latest_verified_policy = Some(verified_policy.clone());
-                    {
-                        let mut host = self.machine_sharing.lock();
-                        host.commit_verified_read(
-                            &effective_clock,
-                            fence,
-                            &head,
-                            original,
-                            verified_policy,
-                        )?;
-                    }
-                }
-                let host = self.machine_sharing.lock();
-                host.authorize_from_cache(
-                    &effective_clock,
-                    &ms_scope,
-                    &device.membership_id,
-                    local_project_id.as_ref(),
-                    None,
-                )?
-            }
-            denied => denied,
-        };
-
-        match final_decision {
-            MachineExecutionDecision::Allowed { reason } => Ok(reason),
-            MachineExecutionDecision::Denied { reason } => {
-                if policy.scope == E2eeRpcScope::SessionRead
-                    && let E2eeFeatureTarget::SessionRead { session_id } = target
-                    && matches!(
-                        reason,
-                        MachineExecutionDenialReason::MachineNotShared
-                            | MachineExecutionDenialReason::ProjectNotShared
-                    )
-                    && let Some(ref verified) = latest_verified_policy
-                    && session_read_grant_allows(
-                        verified,
-                        &SessionId(session_id.clone()),
-                        &device.user_id,
-                    )
-                {
-                    return Ok(MachineExecutionAllowReason::Team);
-                }
-                Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!("machine sharing denied remote E2EE RPC: {reason:?}"),
-                ))
-            }
-        }
+        self.evaluate_machine_sharing_for_project(
+            trust,
+            trust_state,
+            device,
+            policy,
+            target,
+            workspace_id,
+            local_project_id,
+            &ms_scope,
+            &effective_clock,
+        )
+        .await
     }
 
     /// Runs the full fail-closed E2EE authorization gate (and `config_id` Flock check for
