@@ -1083,7 +1083,26 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
     });
     await remoteMetaCrdt.join();
 
-    // Seed a session in Meta so MCP session scope is valid.
+    const waitForDaemonMeta = async (predicate: (localMeta: Flock) => boolean, label: string) => {
+      await waitUntil(
+        async () => {
+          const dp = await daemon!.connectDataPlane();
+          try {
+            const joined = await dp.join(wsId, 'daemon-meta-ready', { scope: 'meta' });
+            const localMeta = new Flock('daemon-meta-ready');
+            if (joined.payload?.bundle) localMeta.importJson(joined.payload.bundle);
+            return predicate(localMeta);
+          } finally {
+            dp.close();
+          }
+        },
+        label,
+        15_000
+      );
+    };
+
+    // Seed a session in Meta so MCP session scope is valid, then wait for the receiver daemon
+    // itself to ingest that Meta update from fake-cloud before invoking /mcp-control.
     const sid = crypto.randomUUID();
     const room = `session-${sid}`;
     remoteMetaFlock.set(['e', room], true);
@@ -1094,6 +1113,13 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
     remoteMetaFlock.set(['m', room, 'createdAt'], new Date().toISOString());
     remoteMetaFlock.set(['m', room, 'status'], { type: 'running' });
     await remoteMetaCrdt.syncBarrier?.();
+    await waitForDaemonMeta(
+      (localMeta) =>
+        localMeta.get(['m', room, 'id']) === sid &&
+        localMeta.get(['m', room, 'machineId']) === machineId &&
+        (localMeta.get(['m', room, 'status']) as any)?.type === 'running',
+      'Rust daemon ingested active invoking session Meta from fake-cloud'
+    );
 
     const callTodayRaw = async (
       tool: 'lody_today' | 'lody_today_edit',
@@ -1154,10 +1180,27 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
     });
     await tsSeedPeer.join();
     await tsSeedPeer.syncBarrier?.();
+    await waitUntil(
+      () =>
+        fakeCloud.requests.some(
+          (r) =>
+            (r.method === 'POST' || r.method === 'PUT') &&
+            r.url.includes(encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${tsDate}`))
+        ),
+      'TS peer published Today page stream to fake-cloud',
+      10_000
+    );
     remoteMetaFlock.set(['e', tsDocId], true);
     remoteMetaFlock.set(['m', tsDocId, 'userId'], userId);
     remoteMetaFlock.set(['m', tsDocId, 'date'], tsDate);
     await remoteMetaCrdt.syncBarrier?.();
+    await waitForDaemonMeta(
+      (localMeta) =>
+        localMeta.get(['e', tsDocId]) === true &&
+        localMeta.get(['m', tsDocId, 'date']) === tsDate &&
+        localMeta.get(['m', tsDocId, 'userId']) === userId,
+      'Rust daemon ingested TS-seeded Today page Meta from fake-cloud'
+    );
 
     const listed = await callToday('lody_today', 'list', {
       from: '2026-12-14',
