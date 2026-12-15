@@ -214,6 +214,7 @@ import {
 } from '../agent/managed-profile';
 import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
+  extractCapacityResetAt,
   getACPErrorUserMessage,
   isAcpForkError,
   isAcpResumeError,
@@ -875,7 +876,8 @@ export type SessionExecutionServiceDeps = {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ) => Promise<void>;
   recordSessionStopFailure: (
     sessionId: SessionId,
@@ -5000,9 +5002,13 @@ export class SessionExecutionService {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
-    const tryRecordChatFailure = async (reason: ChatFailedReason, message: string) => {
+    const tryRecordChatFailure = async (
+      reason: ChatFailedReason,
+      message: string,
+      meta?: { resetAt?: string; resetAtEpochSeconds?: number }
+    ) => {
       try {
-        await this.deps.recordChatFailure(sessionDoc, reason, message);
+        await this.deps.recordChatFailure(sessionDoc, reason, message, undefined, meta);
       } catch (noticeError) {
         this.deps.logger.warn(
           `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`
@@ -5025,7 +5031,16 @@ export class SessionExecutionService {
         );
 
         this.captureTurnFailed(sessionId, turnId, failureReason, true);
-        await tryRecordChatFailure(failureReason, recordedMessage);
+        // Quota failures may name the window's reset instant; persisting it in
+        // the notice lets the UI count down and align the automatic retry with
+        // the reset instead of hammering a still-exhausted quota.
+        const resetAt =
+          failureReason === 'acp_quota_exhausted' ? extractCapacityResetAt(error) : undefined;
+        await tryRecordChatFailure(
+          failureReason,
+          recordedMessage,
+          resetAt ? { resetAt } : undefined
+        );
 
         if (shouldTerminateOnACPError(acpError, failureReason)) {
           // Expired credentials leave a healthy agent process behind, so close
