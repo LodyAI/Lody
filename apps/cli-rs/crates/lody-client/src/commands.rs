@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 const REPLY_SCHEMA_VERSION: u32 = 1;
 const SESSION_DOC_CAS_RETRIES: usize = 8;
 
-fn is_precondition_failed(err: &ClientError) -> bool {
+pub(crate) fn is_precondition_failed(err: &ClientError) -> bool {
     matches!(err, ClientError::Rpc(RepoError::PreconditionFailed { .. }))
 }
 

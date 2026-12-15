@@ -1,0 +1,1892 @@
+//! Pure 1:1 port of `packages/cloud-runtime/src/protocol/catalog.ts`,
+//! `models/catalog.ts`, `protocol/pull-request.ts`, `protocol/project-run.ts`,
+//! `protocol/agent-usage.ts`, `protocol/subscription-quota.ts`, and
+//! `runtime/machine-presence.ts`.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Number, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// A single scanned Flock entry (`key` + optional `value`; `None` means deleted/absent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlockRow {
+    pub key: Vec<Value>,
+    #[serde(default)]
+    pub value: Option<Value>,
+}
+
+/// Default fallback labels matching `projectRows` in `protocol/catalog.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogLabels {
+    pub untitled: String,
+    pub unknown: String,
+    pub local: String,
+}
+
+impl Default for CatalogLabels {
+    fn default() -> Self {
+        Self {
+            untitled: "Untitled session".to_string(),
+            unknown: "Unknown".to_string(),
+            local: "Local project".to_string(),
+        }
+    }
+}
+
+/// Tri-state deserializer distinguishing absent (`None`), explicit JSON `null`
+/// (`Some(None)`), and a present value (`Some(Some(T))`).
+pub fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub machine_id: String,
+    pub name: String,
+    pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReference {
+    pub url: String,
+    pub repository: String,
+    pub number: u64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestLink {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDiff {
+    pub add: i64,
+    pub del: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRunMember {
+    pub id: String,
+    pub path: String,
+    pub kind: String,
+    pub depth: usize,
+    pub submodule: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<SessionDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRun {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<ProjectRunMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAutoDelivery {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_total: Option<u64>,
+    pub updated_at: Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLastModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextWindowUsage {
+    pub size: Number,
+    pub used: Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_model: Option<Option<SessionLastModel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_usage: Option<ContextWindowUsage>,
+    pub cli_type: String,
+    pub agent_type: String,
+    pub resume: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by_root_session_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_conversation_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_session_placement: Option<String>,
+    pub machine_id: String,
+    pub title: String,
+    pub status: String,
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_tab_closed: Option<bool>,
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_restored_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_id: Option<String>,
+    pub project_id: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_user_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_at: Option<Number>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unread_message_at: Option<Option<Number>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_running_seen: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_user_since: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handled_user_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_user_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_failed_user_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_simulator_preview_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_emulator_preview_request_id: Option<String>,
+    #[serde(default)]
+    pub pull_requests: Vec<PullRequestReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_links: Option<Vec<PullRequestLink>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<SessionDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_unpushed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delivery: Option<SessionAutoDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_run: Option<ProjectRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub used_percent: f64,
+    pub duration: Option<f64>,
+    pub resets_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQuota {
+    pub id: String,
+    pub provider: String,
+    #[serde(default)]
+    pub agent_config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub windows: Vec<UsageWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageConfig {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limits_available: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsage {
+    pub configs: Vec<AgentUsageConfig>,
+    pub quotas: Vec<AgentQuota>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinSection {
+    pub id: String,
+    pub name: String,
+    pub order_key: String,
+}
+
+/// Complete projected workspace catalog matching `models/catalog.ts`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Catalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_usage: Option<BTreeMap<String, AgentUsage>>,
+    pub projects: Vec<Project>,
+    pub sessions: Vec<Session>,
+    pub machine_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_names: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_os: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_simulators: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_emulators: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_capabilities: Option<BTreeMap<String, BTreeMap<String, i64>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_owners: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_sections: Option<Vec<PinSection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_view: Option<Value>,
+}
+
+/// Live machine presence matching `RuntimeContract.MachinePresence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MachinePresenceState {
+    Live,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineResources {
+    pub cp: u64,
+    pub cc: u64,
+    pub mu: u64,
+    pub mt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub df: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dt: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachinePresence {
+    pub state: MachinePresenceState,
+    pub online_machine_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_resources: Option<BTreeMap<String, MachineResources>>,
+}
+
+impl Default for MachinePresence {
+    fn default() -> Self {
+        Self {
+            state: MachinePresenceState::Unknown,
+            online_machine_ids: Vec::new(),
+            machine_resources: None,
+        }
+    }
+}
+
+pub const MACHINE_PRESENCE_TTL_MS: u64 = 90_000;
+
+/// Derives `MachinePresence` from raw `RoomKey::meta()` ephemeral `"presence"` entries.
+pub fn project_machine_presence<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a Value>)>,
+    now_ms: u64,
+    live: bool,
+) -> MachinePresence {
+    if !live {
+        return MachinePresence::default();
+    }
+    let mut online_ids = BTreeSet::new();
+    let mut latest_resources: BTreeMap<String, (f64, MachineResources)> = BTreeMap::new();
+    for (_key, raw_value) in entries {
+        let Some(obj) = raw_value.and_then(Value::as_object) else {
+            continue;
+        };
+        if obj.get("kind").and_then(Value::as_str) != Some("machine") {
+            continue;
+        }
+        let Some(machine_id) = obj
+            .get("machineId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if obj
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        let Some(updated_at) = obj.get("updatedAt").and_then(finite_f64) else {
+            continue;
+        };
+        if (now_ms as f64) - updated_at >= MACHINE_PRESENCE_TTL_MS as f64 {
+            continue;
+        }
+        online_ids.insert(machine_id.to_string());
+        if let Some(res) = obj.get("r").and_then(parse_machine_resources) {
+            let replace = latest_resources
+                .get(machine_id)
+                .is_none_or(|(prev_ts, _)| updated_at > *prev_ts);
+            if replace {
+                latest_resources.insert(machine_id.to_string(), (updated_at, res));
+            }
+        }
+    }
+    let machine_resources: BTreeMap<String, MachineResources> = latest_resources
+        .into_iter()
+        .map(|(k, (_, v))| (k, v))
+        .collect();
+    MachinePresence {
+        state: MachinePresenceState::Live,
+        online_machine_ids: online_ids.into_iter().collect(),
+        machine_resources: (!machine_resources.is_empty()).then_some(machine_resources),
+    }
+}
+
+fn parse_machine_resources(raw: &Value) -> Option<MachineResources> {
+    let obj = raw.as_object()?;
+    let cp = non_neg_int_u64(obj.get("cp")?)?;
+    let cc = pos_int_u64(obj.get("cc")?)?;
+    let mu = non_neg_int_u64(obj.get("mu")?)?;
+    let mt = pos_int_u64(obj.get("mt")?)?;
+    let raw_df = obj.get("df").filter(|v| !v.is_null());
+    let raw_dt = obj.get("dt").filter(|v| !v.is_null());
+    match (raw_df, raw_dt) {
+        (None, None) => Some(MachineResources {
+            cp,
+            cc,
+            mu,
+            mt,
+            df: None,
+            dt: None,
+        }),
+        (Some(df_v), Some(dt_v)) => {
+            let df = non_neg_int_u64(df_v)?;
+            let dt = pos_int_u64(dt_v)?;
+            Some(MachineResources {
+                cp,
+                cc,
+                mu,
+                mt,
+                df: Some(df),
+                dt: Some(dt),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn non_neg_int_u64(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    val.as_f64()
+        .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+        .map(|f| f as u64)
+}
+
+fn pos_int_u64(val: &Value) -> Option<u64> {
+    non_neg_int_u64(val).filter(|v| *v >= 1)
+}
+
+/// Validates and builds a GitHub `Project` entry matching `githubProject` in `protocol/catalog.ts`.
+pub fn github_project(repo: &str) -> Option<Project> {
+    if repo.trim() != repo {
+        return None;
+    }
+    let (owner, name) = repo.split_once('/')?;
+    if name.contains('/') {
+        return None;
+    }
+    if owner.is_empty() || owner.len() > 39 || name.is_empty() || name.len() > 100 {
+        return None;
+    }
+    if name == "." || name == ".." {
+        return None;
+    }
+    let mut owner_chars = owner.chars();
+    let first = owner_chars.next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if !owner_chars.all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return None;
+    }
+    Some(Project {
+        id: format!("github:{repo}"),
+        machine_id: String::new(),
+        name: repo.to_string(),
+        root_path: String::new(),
+        repo_full_name: Some(repo.to_string()),
+        repositories: None,
+    })
+}
+
+/// Preserves previously known `repoFullName` values across refreshes (`keepRepos` in `protocol/catalog.ts`).
+pub fn keep_repos(mut next: Catalog, previous_projects: &[Project]) -> Catalog {
+    let known: HashMap<&str, &str> = previous_projects
+        .iter()
+        .filter_map(|p| {
+            p.repo_full_name
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .map(|r| (p.id.as_str(), r))
+        })
+        .collect();
+    for p in &mut next.projects {
+        if p.repo_full_name.as_deref().is_none_or(str::is_empty)
+            && let Some(repo) = known.get(p.id.as_str())
+        {
+            p.repo_full_name = Some((*repo).to_string());
+        }
+    }
+    next
+}
+
+/// Parses valid `["pinSection", id]` rows from `{ws}:wf:workspace` in display order.
+pub fn pin_section_rows(rows: &[FlockRow]) -> Vec<PinSection> {
+    let mut sections = Vec::new();
+    for row in rows {
+        if row.key.len() != 2 || row.key[0].as_str() != Some("pinSection") {
+            continue;
+        }
+        let Some(row_id) = row.key[1].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(obj) = row.value.as_ref().and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(order_key) = obj.get("orderKey").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || id != row_id || name.is_empty() || order_key.is_empty() {
+            continue;
+        }
+        sections.push(PinSection {
+            id: id.to_string(),
+            name: name.to_string(),
+            order_key: order_key.to_string(),
+        });
+    }
+    sections.sort_by(|a, b| a.order_key.cmp(&b.order_key).then_with(|| a.id.cmp(&b.id)));
+    sections
+}
+
+/// Projects raw Meta Flock (`mode = "meta"`) or Machine Flock (`mode = <machineId>`) rows
+/// into a [`Catalog`], matching `projectRows` in `packages/cloud-runtime/src/protocol/catalog.ts`.
+pub fn project_rows(rows: &[FlockRow], mode: &str, labels: &CatalogLabels) -> Catalog {
+    if mode != "meta" {
+        let mut projects = Vec::new();
+        for row in rows {
+            if row.key.first().and_then(Value::as_str) != Some("localProject") {
+                continue;
+            }
+            let Some(val) = row.value.as_ref() else {
+                continue;
+            };
+            let obj = as_obj(val);
+            let id = text_val(row.key.get(1));
+            if !id.is_empty() {
+                let name = text_obj(obj, "name");
+                projects.push(Project {
+                    id: format!("{mode}:local:{id}"),
+                    machine_id: mode.to_string(),
+                    name: if name.is_empty() { id } else { name },
+                    root_path: text_obj(obj, "rootPath"),
+                    repo_full_name: None,
+                    repositories: None,
+                });
+            }
+        }
+        let mut agent_usage = BTreeMap::new();
+        agent_usage.insert(mode.to_string(), project_agent_usage(rows, mode));
+        return Catalog {
+            projects,
+            sessions: Vec::new(),
+            machine_ids: Vec::new(),
+            machine_names: Some(BTreeMap::new()),
+            agent_usage: Some(agent_usage),
+            ..Catalog::default()
+        };
+    }
+
+    let mut active = HashSet::<String>::new();
+    let mut metadata_order = Vec::<String>::new();
+    let mut metadata = HashMap::<String, Map<String, Value>>::new();
+
+    for row in rows {
+        let id = text_val(row.key.get(1));
+        if row.key.first().and_then(Value::as_str) == Some("e")
+            && row.value.as_ref() == Some(&Value::Bool(true))
+            && !id.is_empty()
+        {
+            active.insert(id.clone());
+        }
+        if row.key.first().and_then(Value::as_str) != Some("m") || id.is_empty() {
+            continue;
+        }
+        if !metadata.contains_key(&id) {
+            metadata_order.push(id.clone());
+        }
+        let fields = metadata.entry(id).or_default();
+        if row.key.len() == 2 {
+            if let Some(obj) = row.value.as_ref().and_then(Value::as_object) {
+                for (k, v) in obj {
+                    fields.insert(k.clone(), v.clone());
+                }
+            }
+        } else if let Some(field_name) = row.key.get(2).and_then(Value::as_str) {
+            match &row.value {
+                None => {
+                    fields.remove(field_name);
+                }
+                Some(v) => {
+                    fields.insert(field_name.to_string(), v.clone());
+                }
+            }
+        }
+    }
+
+    let mut agent_usage = BTreeMap::<String, AgentUsage>::new();
+    let mut raw_projects = Vec::<Project>::new();
+    let mut sessions = Vec::<Session>::new();
+    let mut machine_id_set = HashSet::<String>::new();
+    let mut machine_ids = Vec::<String>::new();
+    let mut machine_names = BTreeMap::<String, String>::new();
+    let mut machine_os = BTreeMap::<String, String>::new();
+    let mut machine_simulators = BTreeMap::<String, String>::new();
+    let mut machine_emulators = BTreeMap::<String, String>::new();
+    let mut machine_capabilities = BTreeMap::<String, BTreeMap<String, i64>>::new();
+    let mut machine_owners = BTreeMap::<String, String>::new();
+
+    for id in metadata_order {
+        if !active.contains(&id) {
+            continue;
+        }
+        let Some(value) = metadata.get(&id) else {
+            continue;
+        };
+
+        if let Some(machine_id) = id.strip_prefix("machine-") {
+            agent_usage.insert(
+                machine_id.to_string(),
+                AgentUsage {
+                    configs: Vec::new(),
+                    quotas: legacy_agent_quotas(value.get("raceLimits")),
+                },
+            );
+            if machine_id_set.insert(machine_id.to_string()) {
+                machine_ids.push(machine_id.to_string());
+            }
+            let name = text_obj(value, "name");
+            if !name.is_empty() {
+                machine_names.insert(machine_id.to_string(), name);
+            }
+            let os = text_obj(value, "os");
+            if !os.is_empty() {
+                machine_os.insert(machine_id.to_string(), os.clone());
+            }
+            let owner = text_obj(value, "ownerUserId");
+            if !owner.is_empty() {
+                machine_owners.insert(machine_id.to_string(), owner);
+            }
+            let caps = obj_field(value, "protocolCapabilities");
+            let mut numeric_caps = BTreeMap::new();
+            for (cap_key, cap_val) in caps {
+                if let Some(num) = finite_f64(cap_val) {
+                    numeric_caps.insert(cap_key.clone(), num as i64);
+                }
+            }
+            if !numeric_caps.is_empty() {
+                machine_capabilities.insert(machine_id.to_string(), numeric_caps);
+            }
+            if value.get("os").and_then(Value::as_str) == Some("darwin") {
+                let ios_cap = caps.get("iosSimulator").and_then(finite_f64).unwrap_or(0.0);
+                machine_simulators.insert(
+                    machine_id.to_string(),
+                    if ios_cap >= 1.0 {
+                        "available".to_string()
+                    } else {
+                        "upgrade-required".to_string()
+                    },
+                );
+            }
+            let android_cap = caps
+                .get("androidEmulator")
+                .and_then(finite_f64)
+                .unwrap_or(0.0);
+            if android_cap >= 1.0 {
+                machine_emulators.insert(machine_id.to_string(), "available".to_string());
+            }
+            for (local_id, item) in obj_field(value, "localProjects") {
+                let project = as_obj(item);
+                let pname = text_obj(project, "name");
+                raw_projects.push(Project {
+                    id: format!("{machine_id}:local:{local_id}"),
+                    machine_id: machine_id.to_string(),
+                    name: if pname.is_empty() {
+                        local_id.clone()
+                    } else {
+                        pname
+                    },
+                    root_path: text_obj(project, "rootPath"),
+                    repo_full_name: None,
+                    repositories: None,
+                });
+            }
+        }
+
+        if !id.starts_with("session-") || id.starts_with("session-comment-") {
+            continue;
+        }
+        let machine_id = text_obj(value, "machineId");
+        let project = obj_field(value, "project");
+        let local_id = text_obj(project, "localProjectId");
+        let repo = non_empty(text_obj(project, "repoFullName"))
+            .unwrap_or_else(|| text_obj(value, "repoFullName"));
+        let run = obj_field(value, "projectRun");
+        let run_id = text_obj(run, "id");
+        let project_id = if !run_id.is_empty() {
+            format!("group:{run_id}")
+        } else if project.get("kind").and_then(Value::as_str) == Some("local")
+            && !local_id.is_empty()
+        {
+            format!("{machine_id}:local:{local_id}")
+        } else if !repo.is_empty() {
+            format!("github:{repo}")
+        } else {
+            format!("{machine_id}:unassigned")
+        };
+
+        let pull_requests = pull_request_references(
+            value.get("pullRequests"),
+            value.get("pullRequestState"),
+            value,
+        );
+        let links = pull_request_links(value, &pull_requests);
+        let project_run = if !run_id.is_empty() {
+            project_run_of(run, &pull_requests)
+        } else {
+            None
+        };
+        let auto_delivery = value.get("autoDelivery").and_then(auto_delivery_of);
+        let raw_id = text_obj(value, "id");
+        let session_id = if raw_id.is_empty() {
+            id[8..].to_string()
+        } else {
+            raw_id
+        };
+        let title_raw = text_obj(value, "title");
+        let status_str = non_empty(text_obj(value, "status"))
+            .or_else(|| non_empty(text_obj(obj_field(value, "status"), "type")))
+            .unwrap_or_else(|| labels.unknown.clone());
+
+        sessions.push(Session {
+            last_model: model_of(value.get("lastModel")),
+            context_window_usage: value.get("contextWindowUsage").and_then(context_window_of),
+            cli_type: text_obj(value, "cliType"),
+            agent_type: text_obj(value, "agentType"),
+            resume: text_obj(value, "acpSessionId"),
+            id: session_id,
+            opened_by_session_id: trimmed_non_empty(value.get("openedBySessionId")),
+            opened_by_root_session_id: trimmed_non_empty(value.get("openedByRootSessionId")),
+            parent_conversation_id: nullable_string(value.get("parentConversationId")),
+            parent_session_id: trimmed_non_empty(value.get("parentSessionId")),
+            child_session_placement: trimmed_non_empty(value.get("childSessionPlacement")),
+            machine_id: machine_id.clone(),
+            title: if title_raw.is_empty() {
+                labels.untitled.clone()
+            } else {
+                title_raw
+            },
+            status: status_str,
+            archived: value.get("isArchived") == Some(&Value::Bool(true)),
+            is_tab_closed: Some(value.get("isTabClosed") == Some(&Value::Bool(true))),
+            pinned: value.get("isPinned") == Some(&Value::Bool(true)),
+            pin_section_id: trimmed_non_empty(value.get("pinSectionId")),
+            order_key: non_empty(text_obj(value, "orderKey")),
+            snoozed_until: stamp_number(value.get("snoozedUntil")),
+            settled_at: stamp_number(value.get("settledAt")),
+            focus_restored_at: stamp_number(value.get("focusRestoredAt")),
+            user_id: non_empty(text_obj(value, "userId")),
+            agent_config_id: non_empty(text_obj(value, "agentConfigId")),
+            project_id: project_id.clone(),
+            created_at: text_obj(value, "createdAt"),
+            latest_user_msg_id: non_empty(text_obj(value, "latestUserMsgId")),
+            last_message_at: stamp_number(value.get("lastMessageAt")),
+            unread_message_at: nullable_number(value.get("unreadMessageAt")),
+            last_read_at: stamp_number(value.get("lastReadAt")),
+            last_running_seen: stamp_number(value.get("lastRunningSeen")),
+            awaiting_user_since: stamp_number(value.get("awaitingUserSince")),
+            last_handled_user_msg_id: non_empty(text_obj(value, "lastHandledUserMsgId")),
+            last_failed_user_msg_id: non_empty(text_obj(value, "lastFailedUserMsgId")),
+            last_seen_failed_user_msg_id: non_empty(text_obj(value, "lastSeenFailedUserMsgId")),
+            branch_name: non_empty(text_obj(value, "branchName")),
+            base_branch: trimmed_non_empty(value.get("baseBranch"))
+                .or_else(|| trimmed_non_empty(project.get("branch"))),
+            ios_simulator_preview_request_id: non_empty(text_obj(
+                value,
+                "iosSimulatorPreviewRequestId",
+            )),
+            android_emulator_preview_request_id: non_empty(text_obj(
+                value,
+                "androidEmulatorPreviewRequestId",
+            )),
+            pull_requests,
+            pull_request_links: (!links.is_empty()).then_some(links),
+            diff: value.get("diffStats").and_then(diff_of),
+            workspace_dirty: (value.get("workspaceDirty") == Some(&Value::Bool(true)))
+                .then_some(true),
+            workspace_unpushed: (value.get("workspaceUnpushed") == Some(&Value::Bool(true)))
+                .then_some(true),
+            auto_delivery,
+            project_run,
+        });
+
+        if !run_id.is_empty() {
+            let repositories = run_repositories(run.get("members"));
+            let run_name = text_obj(run, "name");
+            raw_projects.push(Project {
+                id: project_id,
+                machine_id,
+                name: if run_name.is_empty() {
+                    labels.local.clone()
+                } else {
+                    run_name
+                },
+                root_path: String::new(),
+                repo_full_name: None,
+                repositories: (!repositories.is_empty()).then_some(repositories),
+            });
+        } else if !local_id.is_empty() || !repo.is_empty() {
+            let github_repo = if !repo.is_empty() {
+                repo.clone()
+            } else {
+                text_obj(project, "githubRepoFullName")
+            };
+            raw_projects.push(Project {
+                id: project_id,
+                machine_id,
+                name: if repo.is_empty() {
+                    labels.local.clone()
+                } else {
+                    repo
+                },
+                root_path: String::new(),
+                repo_full_name: non_empty(github_repo),
+                repositories: None,
+            });
+        }
+    }
+
+    let mut unique_order = Vec::<String>::new();
+    let mut unique = HashMap::<String, Project>::new();
+    for p in raw_projects {
+        if let Some(first) = unique.get_mut(&p.id) {
+            let mut merged_repos = Vec::<String>::new();
+            let mut seen_repos = HashSet::<String>::new();
+            for r in first
+                .repositories
+                .iter()
+                .flatten()
+                .chain(p.repositories.iter().flatten())
+            {
+                if seen_repos.insert(r.clone()) {
+                    merged_repos.push(r.clone());
+                }
+            }
+            if first.repo_full_name.as_deref().is_none_or(str::is_empty)
+                && let Some(repo) = p.repo_full_name
+            {
+                first.repo_full_name = Some(repo);
+            }
+            first.repositories = (!merged_repos.is_empty()).then_some(merged_repos);
+        } else {
+            unique_order.push(p.id.clone());
+            unique.insert(p.id.clone(), p);
+        }
+    }
+    let projects = unique_order
+        .into_iter()
+        .filter_map(|id| unique.remove(&id))
+        .collect();
+
+    Catalog {
+        projects,
+        sessions,
+        machine_ids,
+        machine_names: Some(machine_names),
+        machine_os: Some(machine_os),
+        machine_simulators: Some(machine_simulators),
+        machine_emulators: Some(machine_emulators),
+        machine_capabilities: Some(machine_capabilities),
+        machine_owners: Some(machine_owners),
+        agent_usage: Some(agent_usage),
+        pin_sections: None,
+        status_view: None,
+    }
+}
+
+/// Merges a workspace's Meta catalog with per-machine Flock catalogs, workspace
+/// pin sections, and previously known GitHub repos (`runtime/index.ts:1143-1190`).
+pub fn merge_workspace_catalog(
+    meta_rows: &[FlockRow],
+    machine_rows: &BTreeMap<String, Vec<FlockRow>>,
+    workspace_rows: &[FlockRow],
+    known_projects: &[Project],
+    labels: &CatalogLabels,
+) -> Catalog {
+    let mut meta = project_rows(meta_rows, "meta", labels);
+    let mut projects_by_id: BTreeMap<String, Project> = meta
+        .projects
+        .iter()
+        .cloned()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    let mut machine_catalogs = BTreeMap::<String, Catalog>::new();
+    for id in &meta.machine_ids {
+        if let Some(rows) = machine_rows.get(id) {
+            let cat = project_rows(rows, id, labels);
+            for p in &cat.projects {
+                let merged = if let Some(prev) = projects_by_id.get(&p.id) {
+                    Project {
+                        id: p.id.clone(),
+                        machine_id: p.machine_id.clone(),
+                        name: p.name.clone(),
+                        root_path: p.root_path.clone(),
+                        repo_full_name: p
+                            .repo_full_name
+                            .clone()
+                            .or_else(|| prev.repo_full_name.clone()),
+                        repositories: p.repositories.clone().or_else(|| prev.repositories.clone()),
+                    }
+                } else {
+                    p.clone()
+                };
+                projects_by_id.insert(p.id.clone(), merged);
+            }
+            machine_catalogs.insert(id.clone(), cat);
+        }
+    }
+
+    let mut projects: Vec<Project> = projects_by_id.into_values().collect();
+    projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    meta.sessions
+        .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+    let mut merged_usage = BTreeMap::new();
+    for id in &meta.machine_ids {
+        let machine_usage = machine_catalogs
+            .get(id)
+            .and_then(|c| c.agent_usage.as_ref())
+            .and_then(|m| m.get(id));
+        let meta_quotas = meta
+            .agent_usage
+            .as_ref()
+            .and_then(|m| m.get(id))
+            .map(|u| u.quotas.as_slice())
+            .unwrap_or(&[]);
+        let quotas = merge_agent_quotas(
+            meta_quotas,
+            machine_usage.map(|u| u.quotas.as_slice()).unwrap_or(&[]),
+        );
+        merged_usage.insert(
+            id.clone(),
+            AgentUsage {
+                configs: machine_usage.map(|u| u.configs.clone()).unwrap_or_default(),
+                quotas,
+            },
+        );
+    }
+
+    meta.projects = projects;
+    meta.agent_usage = Some(merged_usage);
+    meta.pin_sections = Some(pin_section_rows(workspace_rows));
+    keep_repos(meta, known_projects)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (pull-request, project-run, agent-usage, field parsers)
+// ---------------------------------------------------------------------------
+
+static EMPTY_MAP: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+
+fn as_obj(val: &Value) -> &Map<String, Value> {
+    val.as_object().unwrap_or(&EMPTY_MAP)
+}
+
+fn obj_field<'a>(map: &'a Map<String, Value>, key: &str) -> &'a Map<String, Value> {
+    map.get(key)
+        .and_then(Value::as_object)
+        .unwrap_or(&EMPTY_MAP)
+}
+
+fn text_val(val: Option<&Value>) -> String {
+    val.and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_default()
+}
+
+fn text_obj(map: &Map<String, Value>, key: &str) -> String {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_default()
+}
+
+fn non_empty(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn trimmed_non_empty(val: Option<&Value>) -> Option<String> {
+    let trimmed = val.and_then(Value::as_str)?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn finite_f64(val: &Value) -> Option<f64> {
+    val.as_f64().filter(|n| n.is_finite())
+}
+
+fn stamp_number(val: Option<&Value>) -> Option<Number> {
+    let n = val?.as_number()?;
+    if n.as_f64().is_some_and(f64::is_finite) {
+        Some(n.clone())
+    } else {
+        None
+    }
+}
+
+fn nullable_string(val: Option<&Value>) -> Option<Option<String>> {
+    match val {
+        Some(Value::Null) => Some(None),
+        Some(v) => trimmed_non_empty(Some(v)).map(Some),
+        None => None,
+    }
+}
+
+fn nullable_number(val: Option<&Value>) -> Option<Option<Number>> {
+    match val {
+        Some(Value::Null) => Some(None),
+        Some(v) => stamp_number(Some(v)).map(Some),
+        None => None,
+    }
+}
+
+fn model_of(val: Option<&Value>) -> Option<Option<SessionLastModel>> {
+    match val {
+        Some(Value::Null) => Some(None),
+        Some(Value::Object(map)) => Some(Some(SessionLastModel {
+            model_id: trimmed_non_empty(map.get("modelId")),
+            name: trimmed_non_empty(map.get("name")),
+        })),
+        _ => None,
+    }
+}
+
+fn context_window_of(val: &Value) -> Option<ContextWindowUsage> {
+    let obj = val.as_object()?;
+    let size = stamp_number(obj.get("size"))?;
+    if size.as_f64().unwrap_or(0.0) <= 0.0 {
+        return None;
+    }
+    let used = stamp_number(obj.get("used"))
+        .filter(|n| n.as_f64().unwrap_or(0.0) >= 0.0)
+        .unwrap_or_else(|| Number::from(0));
+    Some(ContextWindowUsage { size, used })
+}
+
+fn diff_of(val: &Value) -> Option<SessionDiff> {
+    let all_change = obj_field(as_obj(val), "allChange");
+    let add = all_change.get("add").and_then(finite_f64).unwrap_or(0.0) as i64;
+    let del = all_change.get("del").and_then(finite_f64).unwrap_or(0.0) as i64;
+    let files = all_change
+        .get("files")
+        .and_then(finite_f64)
+        .map(|f| f as i64);
+    if files.is_some() || add != 0 || del != 0 {
+        Some(SessionDiff { add, del, files })
+    } else {
+        None
+    }
+}
+
+fn auto_delivery_of(val: &Value) -> Option<SessionAutoDelivery> {
+    let raw = val.as_object()?;
+    let state = raw.get("state").and_then(Value::as_str)?.trim();
+    if !matches!(
+        state,
+        "pr" | "ci" | "fix" | "conflict" | "merge" | "ready" | "merged" | "stalled"
+    ) {
+        return None;
+    }
+    let updated_at = stamp_number(raw.get("updatedAt"))
+        .filter(|n| n.as_f64().unwrap_or(-1.0) >= 0.0)
+        .unwrap_or_else(|| Number::from(0));
+    Some(SessionAutoDelivery {
+        state: state.to_string(),
+        attempt: positive_int_u64(raw.get("attempt")),
+        reason: trimmed_non_empty(raw.get("reason")),
+        block_reason: trimmed_non_empty(raw.get("blockReason")),
+        pr_url: trimmed_non_empty(raw.get("prUrl")),
+        pr_index: positive_int_u64(raw.get("prIndex")),
+        pr_total: positive_int_u64(raw.get("prTotal")),
+        updated_at,
+    })
+}
+
+fn positive_int_u64(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    if let Some(u) = v.as_u64() {
+        return (u > 0).then_some(u);
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite() && *f > 0.0 && f.fract() == 0.0)
+        .map(|f| f as u64)
+}
+
+fn run_repositories(members_val: Option<&Value>) -> Vec<String> {
+    let mut members: Vec<&Map<String, Value>> = members_val
+        .and_then(Value::as_object)
+        .map(|m| m.values().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    members.sort_by(|a, b| {
+        let ao = a.get("o").and_then(finite_f64).unwrap_or(0.0);
+        let bo = b.get("o").and_then(finite_f64).unwrap_or(0.0);
+        ao.total_cmp(&bo)
+    });
+    let mut repos = Vec::new();
+    let mut seen = HashSet::new();
+    for member in members {
+        let src = obj_field(member, "src");
+        if src.get("kind").and_then(Value::as_str) == Some("github")
+            && let Some(repo) = trimmed_non_empty(src.get("repoFullName"))
+            && seen.insert(repo.clone())
+        {
+            repos.push(repo);
+        }
+    }
+    repos
+}
+
+// ---------------------------------------------------------------------------
+// Pull requests (`protocol/pull-request.ts`)
+// ---------------------------------------------------------------------------
+
+struct PullRequestUrlParts {
+    repository: String,
+    number: u64,
+    url: String,
+    key: String,
+}
+
+fn parse_github_pr_url(raw: &str, allow_trailing_segments: bool) -> Option<PullRequestUrlParts> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let host_no_port = host.split(':').next().unwrap_or(host);
+    if !host_no_port.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.split('/').collect();
+    if segs.len() < 4 || segs[2] != "pull" {
+        return None;
+    }
+    if !allow_trailing_segments && (segs.len() > 5 || (segs.len() == 5 && !segs[4].is_empty())) {
+        return None;
+    }
+    let owner = segs[0].trim();
+    let repo = segs[1].trim();
+    let num_str = segs[3];
+    if owner.is_empty()
+        || repo.is_empty()
+        || repo == "."
+        || repo == ".."
+        || num_str.is_empty()
+        || !num_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    if !allow_trailing_segments {
+        if owner.len() > 39 || repo.len() > 100 || num_str.starts_with('0') {
+            return None;
+        }
+        let mut ochars = owner.chars();
+        if !ochars.next()?.is_ascii_alphanumeric()
+            || !ochars.all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        if !repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return None;
+        }
+    }
+    let number: u64 = num_str.parse().ok()?;
+    if number == 0 {
+        return None;
+    }
+    let url = format!("https://github.com/{owner}/{repo}/pull/{number}");
+    let key = url.to_ascii_lowercase();
+    Some(PullRequestUrlParts {
+        repository: format!("{owner}/{repo}"),
+        number,
+        url,
+        key,
+    })
+}
+
+fn link_record_kind(val: Option<&Value>) -> Option<(char, f64)> {
+    let obj = val?.as_object()?;
+    let k = match obj.get("k").and_then(Value::as_str) {
+        Some("l") => 'l',
+        Some("u") => 'u',
+        _ => return None,
+    };
+    let o = obj.get("o").and_then(Value::as_str)?;
+    if !matches!(o, "s" | "u" | "a") {
+        return None;
+    }
+    let t = obj.get("t").and_then(finite_f64)?;
+    Some((k, t))
+}
+
+fn lifecycle_status(meta: &Map<String, Value>, repository: &str, number: u64) -> Option<String> {
+    let url = format!(
+        "https://github.com/{}/pull/{number}",
+        repository.to_ascii_lowercase()
+    );
+    let mut best: Option<(String, u64)> = None;
+    for source in ["machine", "webhook"] {
+        let key = format!("prLifecycle:{source}:{url}");
+        let Some(raw) = meta.get(&key).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(s) = raw.get("s").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(s, "draft" | "open" | "closed" | "merged") {
+            continue;
+        }
+        let Some(u) = positive_int_u64(raw.get("u")) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, bu)| u > *bu) {
+            best = Some((s.to_string(), u));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+fn pull_request_references(
+    value: Option<&Value>,
+    states: Option<&Value>,
+    meta: &Map<String, Value>,
+) -> Vec<PullRequestReference> {
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let states_map = states.and_then(Value::as_object);
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    for raw in arr {
+        let Some(raw_obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(raw_url) = raw_obj.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(raw_status) = raw_obj.get("status").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(raw_status, "open" | "closed" | "merged" | "draft") {
+            continue;
+        }
+        let Some(parts) = parse_github_pr_url(raw_url, false) else {
+            continue;
+        };
+        if !seen.insert(parts.key.clone()) {
+            continue;
+        }
+        let unlink_key = format!("prLink:{}", parts.key);
+        if link_record_kind(meta.get(&unlink_key)).is_some_and(|(k, _)| k == 'u') {
+            continue;
+        }
+        let state_entry = states_map
+            .and_then(|m| m.get(raw_url))
+            .and_then(Value::as_object);
+        let ci = state_entry
+            .and_then(|e| e.get("s"))
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "s" | "f" | "p" | "e" | "x"))
+            .map(ToOwned::to_owned);
+        let merge = state_entry
+            .and_then(|e| e.get("m"))
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "c" | "b" | "d" | "h" | "u"))
+            .map(ToOwned::to_owned);
+        let status = lifecycle_status(meta, &parts.repository, parts.number)
+            .unwrap_or_else(|| raw_status.to_string());
+        refs.push(PullRequestReference {
+            url: parts.url,
+            repository: parts.repository,
+            number: parts.number,
+            status,
+            ci,
+            merge,
+        });
+    }
+    refs
+}
+
+fn pull_request_links(
+    meta: &Map<String, Value>,
+    associated: &[PullRequestReference],
+) -> Vec<PullRequestLink> {
+    let known: HashSet<String> = associated
+        .iter()
+        .map(|pr| pr.url.to_ascii_lowercase())
+        .collect();
+    let mut records: Vec<(f64, String, PullRequestLink)> = Vec::new();
+    for (field, value) in meta {
+        let Some(key) = field.strip_prefix("prLink:") else {
+            continue;
+        };
+        let Some((kind, at)) = link_record_kind(Some(value)) else {
+            continue;
+        };
+        if key.is_empty() || kind != 'l' || known.contains(key) {
+            continue;
+        }
+        let parts = parse_github_pr_url(key, true);
+        let check_key = format!("prLinkCheck:{key}");
+        let check = meta.get(&check_key).and_then(Value::as_object);
+        let unreadable = check.is_some_and(|c| {
+            c.get("r").and_then(Value::as_str) == Some("u")
+                && c.get("t").and_then(finite_f64).is_some_and(|t| t >= at)
+        });
+        let reason = if parts.is_none() {
+            "unsupported"
+        } else if unreadable {
+            "unreadable"
+        } else {
+            "checking"
+        };
+        records.push((
+            at,
+            key.to_string(),
+            PullRequestLink {
+                url: parts
+                    .as_ref()
+                    .map(|p| p.url.clone())
+                    .unwrap_or_else(|| key.to_string()),
+                repository: parts.as_ref().map(|p| p.repository.clone()),
+                number: parts.as_ref().map(|p| p.number),
+                reason: reason.to_string(),
+            },
+        ));
+    }
+    records.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    records.into_iter().map(|(_, _, link)| link).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Project run (`protocol/project-run.ts`)
+// ---------------------------------------------------------------------------
+
+fn project_run_of(
+    run: &Map<String, Value>,
+    pull_requests: &[PullRequestReference],
+) -> Option<ProjectRun> {
+    let id = trimmed_non_empty(run.get("id"))?;
+    let mut current = HashMap::<String, PullRequestReference>::new();
+    for pr in pull_requests {
+        current.insert(pr.repository.to_ascii_lowercase(), pr.clone());
+    }
+
+    struct Entry<'a> {
+        id: String,
+        member: &'a Map<String, Value>,
+        order: f64,
+        parent: String,
+    }
+
+    let mut entries: Vec<Entry<'_>> = run
+        .get("members")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(member_id, raw)| {
+                    let member = raw.as_object()?;
+                    if member_id.is_empty() || trimmed_non_empty(member.get("path")).is_none() {
+                        return None;
+                    }
+                    let placement = obj_field(member, "placement");
+                    let parent =
+                        if placement.get("kind").and_then(Value::as_str) == Some("submodule") {
+                            trimmed_non_empty(placement.get("parent")).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                    Some(Entry {
+                        id: member_id.clone(),
+                        member,
+                        order: member.get("o").and_then(finite_f64).unwrap_or(0.0),
+                        parent,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by(|a, b| a.order.total_cmp(&b.order));
+
+    let known: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&Entry<'_>>> = HashMap::new();
+    for entry in &entries {
+        let parent = if known.contains(entry.parent.as_str()) {
+            entry.parent.as_str()
+        } else {
+            ""
+        };
+        children.entry(parent).or_default().push(entry);
+    }
+
+    fn visit<'a>(
+        entry: &Entry<'a>,
+        depth: usize,
+        children: &HashMap<&str, Vec<&Entry<'a>>>,
+        current: &HashMap<String, PullRequestReference>,
+        visited: &mut HashSet<String>,
+        members: &mut Vec<ProjectRunMember>,
+    ) {
+        if !visited.insert(entry.id.clone()) {
+            return;
+        }
+        let source = obj_field(entry.member, "src");
+        let kind = if source.get("kind").and_then(Value::as_str) == Some("local") {
+            "local"
+        } else {
+            "github"
+        };
+        let repo_full_name = if kind == "github" {
+            trimmed_non_empty(source.get("repoFullName"))
+        } else {
+            trimmed_non_empty(entry.member.get("repoFullName"))
+        };
+        let access = trimmed_non_empty(entry.member.get("access"))
+            .filter(|a| matches!(a.as_str(), "worktree" | "additional" | "link"));
+        let diff_obj = obj_field(entry.member, "diff");
+        let add = diff_obj.get("add").and_then(finite_f64).unwrap_or(0.0) as i64;
+        let del = diff_obj.get("del").and_then(finite_f64).unwrap_or(0.0) as i64;
+        let files = diff_obj.get("files").and_then(|v| {
+            let f = finite_f64(v)?;
+            (f >= 0.0 && f.fract() == 0.0).then_some(f as i64)
+        });
+        let diff = if files.is_some() || add != 0 || del != 0 {
+            Some(SessionDiff { add, del, files })
+        } else {
+            None
+        };
+        let pull_request = repo_full_name
+            .as_deref()
+            .and_then(|r| current.get(&r.to_ascii_lowercase()))
+            .cloned();
+
+        members.push(ProjectRunMember {
+            id: entry.id.clone(),
+            path: trimmed_non_empty(entry.member.get("path")).unwrap_or_default(),
+            kind: kind.to_string(),
+            depth,
+            submodule: !entry.parent.is_empty(),
+            access,
+            repo_full_name,
+            branch: trimmed_non_empty(entry.member.get("branch")),
+            diff,
+            dirty: (entry.member.get("dirty") == Some(&Value::Bool(true))).then_some(true),
+            unpushed: (entry.member.get("unpushed") == Some(&Value::Bool(true))).then_some(true),
+            pull_request,
+        });
+        if let Some(kids) = children.get(entry.id.as_str()) {
+            for child in kids {
+                visit(child, depth + 1, children, current, visited, members);
+            }
+        }
+    }
+
+    let mut members = Vec::new();
+    let mut visited = HashSet::new();
+    if let Some(roots) = children.get("") {
+        for root in roots {
+            visit(root, 0, &children, &current, &mut visited, &mut members);
+        }
+    }
+    for entry in &entries {
+        visit(entry, 0, &children, &current, &mut visited, &mut members);
+    }
+    Some(ProjectRun {
+        id,
+        name: trimmed_non_empty(run.get("name")).unwrap_or_default(),
+        members,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Agent usage & subscription quota (`protocol/agent-usage.ts` & `subscription-quota.ts`)
+// ---------------------------------------------------------------------------
+
+const COMMON_ACCOUNT_ENV: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "NODE_OPTIONS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+];
+
+const CLAUDE_ACCOUNT_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+];
+
+const CODEX_ACCOUNT_ENV: &[&str] = &[
+    "CODEX_HOME",
+    "CODEX_PATH",
+    "CODEX_CONFIG",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_WORKLOAD_IDENTITY_CLIENT_ID",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_AUTH_CLIENT_ID",
+    "LODY_CODEX_API_KEY",
+    "LODY_CODEX_PROFILE_CONFIG",
+    "MODEL_PROVIDER",
+    "DEFAULT_AUTH_REQUEST",
+];
+
+const GROK_ACCOUNT_ENV: &[&str] = &[
+    "XAI_API_KEY",
+    "GROK_PATH",
+    "GROK_HOME",
+    "GROK_CONFIG",
+    "GROK_DEFAULT_MODEL",
+    "GROK_WEB_SEARCH_MODEL",
+];
+
+pub fn is_subscription_quota_eligible(config: &Map<String, Value>) -> bool {
+    if config.get("cliType").and_then(Value::as_str) != Some("builtin") {
+        return true;
+    }
+    let has_brand = config
+        .get("brandId")
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some(""));
+    let has_magpie = config
+        .get("magpieGatewayUrl")
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some(""));
+    let api_key_codex = obj_field(config, "codexAuth")
+        .get("mode")
+        .and_then(Value::as_str)
+        == Some("api-key");
+    if has_brand || has_magpie || api_key_codex {
+        return false;
+    }
+    let keys: Vec<String> = obj_field(config, "env")
+        .keys()
+        .map(|k| k.to_ascii_uppercase())
+        .collect();
+    if keys
+        .iter()
+        .any(|k| COMMON_ACCOUNT_ENV.contains(&k.as_str()))
+    {
+        return false;
+    }
+    match config.get("agentType").and_then(Value::as_str) {
+        Some("claude") => !keys
+            .iter()
+            .any(|k| CLAUDE_ACCOUNT_ENV.contains(&k.as_str())),
+        Some("codex") => !keys.iter().any(|k| CODEX_ACCOUNT_ENV.contains(&k.as_str())),
+        Some("grok") => !keys.iter().any(|k| GROK_ACCOUNT_ENV.contains(&k.as_str())),
+        _ => keys.is_empty(),
+    }
+}
+
+fn build_quota(
+    provider: &str,
+    id: &str,
+    raw: Option<&Value>,
+    agent_config_id: Option<String>,
+) -> AgentQuota {
+    let value = raw.and_then(Value::as_object).unwrap_or(&EMPTY_MAP);
+    let current = value.get("limitId").is_some_and(Value::is_string)
+        && !text_obj(obj_field(value, "scope"), "providerId").is_empty();
+    let fallback_input;
+    let input: &[Value] = if let Some(arr) = value.get("windows").and_then(Value::as_array) {
+        arr.as_slice()
+    } else {
+        let seven_missing = value.get("sevenDay").is_none_or(Value::is_null);
+        let five_dur = if provider == "codex" && seven_missing {
+            10080
+        } else {
+            300
+        };
+        fallback_input = vec![
+            serde_json::json!({
+                "usedPercent": value.get("fiveHour").cloned().unwrap_or(Value::Null),
+                "windowDurationMins": five_dur,
+                "resetsAt": value.get("fiveHourResetAt").cloned().unwrap_or(Value::Null),
+            }),
+            serde_json::json!({
+                "usedPercent": value.get("sevenDay").cloned().unwrap_or(Value::Null),
+                "windowDurationMins": 10080,
+                "resetsAt": value.get("sevenDayResetAt").cloned().unwrap_or(Value::Null),
+            }),
+        ];
+        &fallback_input
+    };
+
+    let windows = input
+        .iter()
+        .filter_map(|raw_window| {
+            let w = raw_window.as_object()?;
+            let mut percent = w.get("usedPercent").and_then(finite_f64)?;
+            if !current && provider == "claude" && (0.0..=1.0).contains(&percent) {
+                percent *= 100.0;
+            }
+            let mut reset = if current {
+                w.get("resetsAtEpochSeconds")
+            } else {
+                w.get("resetsAt")
+            }
+            .and_then(finite_f64)
+            .filter(|n| *n > 0.0);
+            if !current
+                && let Some(r) = reset
+                && r >= 1e12
+            {
+                reset = Some(r / 1000.0);
+            }
+            let duration_raw = if current {
+                w.get("windowDurationSeconds")
+            } else {
+                w.get("windowDurationMins")
+            }
+            .and_then(finite_f64)
+            .filter(|n| *n > 0.0);
+            let duration = duration_raw
+                .map(|d| d * if current { 1.0 } else { 60.0 })
+                .filter(|d| d.is_finite() && *d > 0.0);
+            Some(UsageWindow {
+                label: non_empty(text_obj(w, "label")),
+                used_percent: percent.clamp(0.0, 100.0),
+                duration,
+                resets_at: reset,
+            })
+        })
+        .collect();
+
+    let name = non_empty(text_obj(value, "limitName")).or_else(|| {
+        if id == "codex_bengalfox" {
+            Some("Codex Spark".to_string())
+        } else {
+            None
+        }
+    });
+    AgentQuota {
+        id: id.to_string(),
+        provider: provider.to_string(),
+        agent_config_id,
+        name,
+        windows,
+    }
+}
+
+pub fn project_agent_usage(rows: &[FlockRow], machine_id: &str) -> AgentUsage {
+    let mut configs = Vec::new();
+    let mut quotas = Vec::new();
+    for row in rows {
+        let Some(val) = row.value.as_ref().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let value = as_obj(val);
+        let head = row.key.first().and_then(Value::as_str);
+        if head == Some("rateLimit") && (row.key.len() == 3 || row.key.len() == 4) {
+            let k1 = text_val(row.key.get(1));
+            let k2 = text_val(row.key.get(2));
+            if !k1.is_empty() && !k2.is_empty() {
+                if row.key.len() == 4 {
+                    let k3 = text_val(row.key.get(3));
+                    if !k3.is_empty() {
+                        quotas.push(build_quota(&k2, &k3, Some(val), Some(k1)));
+                    }
+                } else {
+                    quotas.push(build_quota(&k1, &k2, Some(val), None));
+                }
+            }
+        }
+        if head != Some("agentConfig") || row.key.len() != 2 {
+            continue;
+        }
+        let cfg_id = text_obj(value, "id");
+        if cfg_id.is_empty()
+            || text_val(row.key.get(1)) != cfg_id
+            || text_obj(value, "machineId") != machine_id
+        {
+            continue;
+        }
+        let provider = text_obj(value, "agentType");
+        let rate_limits_available = rows.iter().any(|r| {
+            r.key.first().and_then(Value::as_str) == Some("acpCapability")
+                && r.key.len() == 2
+                && r.key[1].as_str() == Some(cfg_id.as_str())
+                && r.value.as_ref().is_some_and(|rv| {
+                    obj_field(as_obj(rv), "rateLimits")
+                        .get("version")
+                        .and_then(finite_f64)
+                        == Some(1.0)
+                })
+        });
+        configs.push(AgentUsageConfig {
+            id: cfg_id,
+            name: text_obj(value, "name"),
+            provider,
+            eligible: is_subscription_quota_eligible(value),
+            rate_limits_available: Some(rate_limits_available),
+        });
+    }
+    AgentUsage { configs, quotas }
+}
+
+pub fn legacy_agent_quotas(raw: Option<&Value>) -> Vec<AgentQuota> {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    obj.iter()
+        .map(|(key, value)| {
+            let parts: Vec<&str> = key.split("::").collect();
+            if parts.first() == Some(&"provider") && parts.len() == 4 {
+                if let (Some(cfg), Some(prov), Some(qid)) = (
+                    decode_uri_component_lossy(parts[1]),
+                    decode_uri_component_lossy(parts[2]),
+                    decode_uri_component_lossy(parts[3]),
+                ) {
+                    return build_quota(&prov, &qid, Some(value), Some(cfg));
+                }
+                return build_quota("", "", None, None);
+            }
+            if let Some((provider, rest)) = key.split_once("::") {
+                let qid = if rest.is_empty() { provider } else { rest };
+                build_quota(provider, qid, Some(value), None)
+            } else {
+                build_quota(key, key, Some(value), None)
+            }
+        })
+        .collect()
+}
+
+pub fn merge_agent_quotas(legacy: &[AgentQuota], current: &[AgentQuota]) -> Vec<AgentQuota> {
+    let providers: HashSet<String> = current
+        .iter()
+        .map(|q| {
+            format!(
+                "{}:{}",
+                q.agent_config_id.as_deref().unwrap_or(""),
+                q.provider
+            )
+        })
+        .collect();
+    let mut merged = BTreeMap::<String, AgentQuota>::new();
+    for q in legacy {
+        let pkey = format!(
+            "{}:{}",
+            q.agent_config_id.as_deref().unwrap_or(""),
+            q.provider
+        );
+        if !providers.contains(&pkey) || (q.id != q.provider && q.id.starts_with(&q.provider)) {
+            let mkey = format!(
+                "{}::{}::{}",
+                q.agent_config_id.as_deref().unwrap_or(""),
+                q.provider,
+                q.id
+            );
+            merged.insert(mkey, q.clone());
+        }
+    }
+    for q in current {
+        let mkey = format!(
+            "{}::{}::{}",
+            q.agent_config_id.as_deref().unwrap_or(""),
+            q.provider,
+            q.id
+        );
+        merged.insert(mkey, q.clone());
+    }
+    let mut out: Vec<AgentQuota> = merged.into_values().collect();
+    out.sort_by(|a, b| format!("{}:{}", a.provider, a.id).cmp(&format!("{}:{}", b.provider, b.id)));
+    out
+}
+
+fn decode_uri_component_lossy(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_digit(bytes[i + 1])?;
+            let lo = hex_digit(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}

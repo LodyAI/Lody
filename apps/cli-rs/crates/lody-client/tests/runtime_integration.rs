@@ -2932,7 +2932,7 @@ async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed
     assert_eq!(hello["workspaceId"], json!("ws-runtime-bus"));
     assert_eq!(
         hello["supportedMethods"],
-        json!(["hello", "ping", "capabilities"])
+        json!(lody_mobile_projection::supported_methods())
     );
 
     // Direct runtime_call("ping", "{}") vs ClientCommand::Extended { namespace: "runtime", action: "ping" }
@@ -2970,7 +2970,10 @@ async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed
     assert_eq!(caps["engine"], json!("rust"));
     assert_eq!(caps["e2ee"], json!(false));
     assert_eq!(caps["todayNative"], json!(true));
-    assert_eq!(caps["methods"], json!(["hello", "ping", "capabilities"]));
+    assert_eq!(
+        caps["methods"],
+        json!(lody_mobile_projection::supported_methods())
+    );
 
     // Invalid params rejected cleanly.
     let bad_proto = runtime
