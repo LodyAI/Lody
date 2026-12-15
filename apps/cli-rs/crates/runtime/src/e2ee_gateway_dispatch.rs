@@ -126,6 +126,9 @@ fn dispatch(
         "session/generate-title" => {
             session_generate_title(&context.service, principal, workspace_id, params)
         }
+        "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
+            session_preview(&context.service, principal, workspace_id, method, params)
+        }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
         method if method.starts_with("code-collab/") => {
             let port = context
@@ -499,6 +502,48 @@ fn session_generate_title(
         .to_wire_json());
     };
     json_value(port.generate_session_title(request)?.to_wire_json())
+}
+
+fn session_preview(
+    service: &Arc<dyn ApplicationService>,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    method: &str,
+    params: &Value,
+) -> PortResult<Value> {
+    let obj = params
+        .as_object()
+        .ok_or_else(|| invalid_input(format!("invalid {method} params: expected object")))?;
+    let sid_raw = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    session_id(sid_raw)?;
+    let requested_by = obj
+        .get("requestedByUserId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_input("params.requestedByUserId must not be empty"))?;
+    let expected_account = match principal {
+        VerifiedPrincipal::EncryptedMember { account_id, .. } => account_id.0.as_str(),
+        _ => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_feature_requester",
+            ));
+        }
+    };
+    if requested_by != expected_account {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_requester",
+        ));
+    }
+    if !service.has_web_preview() {
+        return Err(PortError::capability_unavailable("webPreview"));
+    }
+    service.web_preview(principal, workspace_id, method, params.clone())
 }
 
 #[derive(Deserialize)]
