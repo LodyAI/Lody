@@ -156,6 +156,16 @@ impl ApplicationService for DaemonRuntime {
         self.attach_remote_sync_handle(handle);
     }
 
+    fn cloud_diagnostics(&self) -> Option<lody_ports::RemoteCloudDiagnostics> {
+        self.remote_sync_handle_cloned()
+            .and_then(|rh| rh.cloud_diagnostics())
+    }
+
+    fn trigger_cloud_recheck(&self) -> bool {
+        self.remote_sync_handle_cloned()
+            .is_some_and(|rh| rh.trigger_cloud_recheck())
+    }
+
     fn notify_data_plane_room_changed(
         &self,
         workspace_id: &WorkspaceId,
@@ -402,7 +412,9 @@ impl ApplicationService for DaemonRuntime {
         method: &str,
         params: serde_json::Value,
     ) -> PortResult<serde_json::Value> {
-        let _hold = self.tonbo_hold.enter_work(format!("preview:{method}"));
+        let _hold = self
+            .tonbo_hold
+            .enter_work(format!("preview:{method}:{}", self.deps.ids.next_uuid()));
         self.tonbo_hold.mark_activity("web-preview");
         self.request_preview(caller, ws, method, params)
     }

@@ -329,6 +329,8 @@ fn build_coordinator(
         )
         .unwrap(),
     );
+    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
     let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
@@ -389,8 +391,14 @@ fn build_coordinator(
                 .map(|s| ((*s).to_string(), "owner".into()))
                 .collect(),
         ),
+        e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
         active_session_presence: Mutex::new(BTreeMap::new()),
         presence_states: Mutex::new(BTreeMap::new()),
+        registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
+        registration_wakeup_tx,
+        _registration_wakeup_rx,
+        catalog_wakeup_tx,
+        _catalog_wakeup_rx,
         link_ready_tx,
         _link_ready_rx,
     });

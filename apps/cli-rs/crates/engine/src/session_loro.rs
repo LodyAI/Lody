@@ -605,7 +605,7 @@ use system_notice::{
     build_system_notice_json, loro_system_notice_duplicate_or_insert_pos,
     roost_system_notice_exists, write_loro_system_notice_map,
 };
-pub(crate) use write::has_ready_mq_entry;
+pub(crate) use write::{has_ready_mq_entry, read_mq_entries};
 
 enum DrainList {
     History,

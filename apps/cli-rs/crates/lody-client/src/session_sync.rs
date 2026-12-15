@@ -798,9 +798,9 @@ impl WorkspaceSessionCoordinator {
             .ephemeral(session_presence_room(session_id), "presence")
             .observe();
         spawned.push(tokio::spawn(async move {
+            let mut presence = crate::rooms::PresenceRows::default();
             while let Some(ev) = ephem_obs.next().await {
-                if let Observed::Snapshot(entries) | Observed::Delta(entries) = ev {
-                    let converted = wire_entries_to_ephemeral(&entries);
+                if let Some(converted) = presence.apply(ev) {
                     {
                         let mut s = ephem_coord.store.lock();
                         if let Some(st) = s.sessions.get_mut(&ephem_sid) {

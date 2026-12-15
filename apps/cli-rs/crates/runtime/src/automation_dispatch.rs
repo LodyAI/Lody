@@ -537,11 +537,18 @@ fn reconcile_receipt_before_dispatch(
                 retry_at,
             };
         }
-        if p.processing_matches {
+        if p.processing_matches || p.in_doc_history || p.pending_in_meta || p.ledger_present {
             return ReconcileReceiptOutcome::Resolve {
                 state: AutomationReceiptState::Running,
                 reason: receipt.reason.clone(),
                 retry_at,
+            };
+        }
+        if p.deleted_or_archived && receipt.state == AutomationReceiptState::Queued {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Failed,
+                reason: Some("target_archived".to_string()),
+                retry_at: None,
             };
         }
         if p.mq_unreadable && in_flight {
@@ -549,6 +556,25 @@ fn reconcile_receipt_before_dispatch(
                 state: receipt.state,
                 reason: receipt.reason.clone(),
                 retry_at,
+            };
+        }
+    }
+
+    if receipt.state == AutomationReceiptState::Queued {
+        let meta_missing_or_archived = match runtime
+            .deps
+            .engine
+            .read_session_meta(workspace_id, target_sid)
+        {
+            Ok(Some(meta)) => meta.deleted || meta.status == SessionRunStatus::Archived,
+            Ok(None) => runtime.deps.engine.is_connected(),
+            Err(_) => false,
+        };
+        if meta_missing_or_archived {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Failed,
+                reason: Some("target_archived".to_string()),
+                retry_at: None,
             };
         }
     }
@@ -645,10 +671,7 @@ fn verify_receipt_evidence(
     };
     if matches!(
         receipt.state,
-        AutomationReceiptState::Submitting
-            | AutomationReceiptState::Queued
-            | AutomationReceiptState::Running
-            | AutomationReceiptState::Unknown
+        AutomationReceiptState::Queued | AutomationReceiptState::Running
     ) {
         return Ok(EvidenceCheckResult::Current);
     }
@@ -675,12 +698,26 @@ fn verify_receipt_evidence(
             .automation_store
             .read_source_checkpoint(scope, &pr_cp_id)?;
         let pr_unwrapped = pr_cp.as_ref().and_then(unwrap_source_checkpoint);
-        if let Some(ref head) = pr_unwrapped
-            && head.data.get("headSha").and_then(Value::as_str) != Some(entry.head_sha.as_str())
-        {
-            return Ok(EvidenceCheckResult::Superseded {
-                reason: "workflow_superseded",
-            });
+        if let Some(ref head) = pr_unwrapped {
+            let head_sha_mismatch =
+                head.data.get("headSha").and_then(Value::as_str) != Some(entry.head_sha.as_str());
+            let head_repo_mismatch = head
+                .data
+                .get("headRepository")
+                .and_then(Value::as_str)
+                .is_some_and(|hr| !hr.eq_ignore_ascii_case(&entry.repository));
+            let pr_merged = head.data.get("merged").and_then(Value::as_bool) == Some(true);
+            let pr_state = head
+                .data
+                .get("state")
+                .or_else(|| head.data.get("status"))
+                .and_then(Value::as_str);
+            let pr_closed = matches!(pr_state, Some("closed" | "merged"));
+            if head_sha_mismatch || head_repo_mismatch || pr_merged || pr_closed {
+                return Ok(EvidenceCheckResult::Superseded {
+                    reason: "workflow_superseded",
+                });
+            }
         }
 
         let wf_cp = runtime
@@ -1012,6 +1049,25 @@ pub(crate) async fn drive_cancelling_receipt(
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
 }
 
+async fn update_receipt_if_state_async(
+    runtime: &DaemonRuntime,
+    scope: &AutomationWorkspaceScope,
+    receipt_id: &str,
+    expected_state: AutomationReceiptState,
+    patch: AutomationReceiptPatch,
+) -> PortResult<bool> {
+    let deps_upd = Arc::clone(&runtime.deps);
+    let scope_upd = scope.clone();
+    let rid = receipt_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        deps_upd
+            .automation_store
+            .update_receipt_if_state(&scope_upd, &rid, expected_state, &patch)
+    })
+    .await
+    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+}
+
 async fn update_receipt_async(
     runtime: &DaemonRuntime,
     scope: &AutomationWorkspaceScope,
@@ -1105,9 +1161,10 @@ async fn dispatch_single_receipt(
                 reason,
                 retry_at,
             } => {
-                rt_rec.deps.automation_store.update_receipt(
+                if !rt_rec.deps.automation_store.update_receipt_if_state(
                     &scope_rec,
                     &receipt_rec.id,
+                    receipt_rec.state,
                     &AutomationReceiptPatch {
                         state,
                         reason,
@@ -1116,7 +1173,12 @@ async fn dispatch_single_receipt(
                         retry_at,
                         now_ms,
                     },
-                )?;
+                )? {
+                    lody_telemetry::tracing::debug!(
+                        receipt_id = %receipt_rec.id,
+                        "receipt reconcile CAS skipped due to concurrent state change"
+                    );
+                }
                 Ok(None)
             }
             ReconcileReceiptOutcome::DispatchNewOrUnsubmitted => Ok(Some(false)),
@@ -1141,10 +1203,11 @@ async fn dispatch_single_receipt(
         match ev_res {
             EvidenceCheckResult::Current => {}
             EvidenceCheckResult::Superseded { reason } => {
-                update_receipt_async(
+                if !update_receipt_if_state_async(
                     runtime,
                     scope,
                     &receipt.id,
+                    receipt.state,
                     AutomationReceiptPatch {
                         state: AutomationReceiptState::Superseded,
                         reason: Some(reason.to_string()),
@@ -1154,14 +1217,21 @@ async fn dispatch_single_receipt(
                         now_ms,
                     },
                 )
-                .await?;
+                .await?
+                {
+                    lody_telemetry::tracing::debug!(
+                        receipt_id = %receipt.id,
+                        "receipt supersede CAS skipped due to concurrent state change"
+                    );
+                }
                 return Ok(());
             }
             EvidenceCheckResult::Retry { reason } => {
-                update_receipt_async(
+                if !update_receipt_if_state_async(
                     runtime,
                     scope,
                     &receipt.id,
+                    receipt.state,
                     AutomationReceiptPatch {
                         state: AutomationReceiptState::Waiting,
                         reason: Some(reason.to_string()),
@@ -1171,7 +1241,13 @@ async fn dispatch_single_receipt(
                         now_ms,
                     },
                 )
-                .await?;
+                .await?
+                {
+                    lody_telemetry::tracing::debug!(
+                        receipt_id = %receipt.id,
+                        "receipt evidence retry CAS skipped due to concurrent state change"
+                    );
+                }
                 return Ok(());
             }
         }
@@ -1210,10 +1286,11 @@ async fn dispatch_single_receipt(
             } else {
                 Some(now_ms.saturating_add(SIGNING_RETRY_DELAY_MS))
             };
-            update_receipt_async(
+            let updated = update_receipt_if_state_async(
                 runtime,
                 scope,
                 &receipt.id,
+                receipt.state,
                 AutomationReceiptPatch {
                     state: AutomationReceiptState::Blocked,
                     reason: Some(reason.to_string()),
@@ -1224,12 +1301,16 @@ async fn dispatch_single_receipt(
                 },
             )
             .await?;
+            if !updated {
+                lody_telemetry::tracing::debug!(receipt_id = %receipt.id, "receipt block CAS skipped");
+            }
         }
         ContinuationGateDecision::Drop { reason } => {
-            update_receipt_async(
+            let updated = update_receipt_if_state_async(
                 runtime,
                 scope,
                 &receipt.id,
+                receipt.state,
                 AutomationReceiptPatch {
                     state: AutomationReceiptState::Failed,
                     reason: Some(reason.to_string()),
@@ -1240,16 +1321,20 @@ async fn dispatch_single_receipt(
                 },
             )
             .await?;
+            if !updated {
+                lody_telemetry::tracing::debug!(receipt_id = %receipt.id, "receipt drop CAS skipped");
+            }
         }
         ContinuationGateDecision::RetryLater {
             attempts,
             retry_at_ms,
             reason,
         } => {
-            update_receipt_async(
+            let updated = update_receipt_if_state_async(
                 runtime,
                 scope,
                 &receipt.id,
+                receipt.state,
                 AutomationReceiptPatch {
                     state: AutomationReceiptState::Waiting,
                     reason: Some(reason.to_string()),
@@ -1260,12 +1345,16 @@ async fn dispatch_single_receipt(
                 },
             )
             .await?;
+            if !updated {
+                lody_telemetry::tracing::debug!(receipt_id = %receipt.id, "receipt retry CAS skipped");
+            }
         }
         ContinuationGateDecision::FailPermanent { attempts, reason } => {
-            update_receipt_async(
+            let updated = update_receipt_if_state_async(
                 runtime,
                 scope,
                 &receipt.id,
+                receipt.state,
                 AutomationReceiptPatch {
                     state: AutomationReceiptState::Failed,
                     reason: Some(reason.to_string()),
@@ -1276,6 +1365,9 @@ async fn dispatch_single_receipt(
                 },
             )
             .await?;
+            if !updated {
+                lody_telemetry::tracing::debug!(receipt_id = %receipt.id, "receipt fail CAS skipped");
+            }
         }
         ContinuationGateDecision::DispatchTurn => {
             let turn_id = receipt
@@ -1283,10 +1375,11 @@ async fn dispatch_single_receipt(
                 .clone()
                 .unwrap_or_else(|| TurnId(format!("auto_{}", receipt.id)));
             if !adopt_unbatched_orphan && receipt.state != AutomationReceiptState::Submitting {
-                update_receipt_async(
+                let claimed = update_receipt_if_state_async(
                     runtime,
                     scope,
                     &receipt.id,
+                    receipt.state,
                     AutomationReceiptPatch {
                         state: AutomationReceiptState::Submitting,
                         reason: None,
@@ -1297,6 +1390,9 @@ async fn dispatch_single_receipt(
                     },
                 )
                 .await?;
+                if !claimed {
+                    return Ok(());
+                }
             }
 
             let rt_disp = runtime.clone();
@@ -1305,6 +1401,11 @@ async fn dispatch_single_receipt(
             let receipt_disp = receipt.clone();
             let owner_uid_disp = owner_uid.clone();
             let turn_id_disp = turn_id.clone();
+            let expected_post_submit = if adopt_unbatched_orphan {
+                receipt_disp.state
+            } else {
+                AutomationReceiptState::Submitting
+            };
             let submit_outcome =
                 tokio::task::spawn_blocking(move || -> PortResult<SubmitOutcome> {
                     let prompt_text = resolve_automation_invocation_prompt(&receipt_disp);
@@ -1319,9 +1420,10 @@ async fn dispatch_single_receipt(
                             Some(&receipt_disp),
                         ) {
                             Ok(true) => {
-                                rt_disp.deps.automation_store.update_receipt(
+                                if !rt_disp.deps.automation_store.update_receipt_if_state(
                                     &scope_disp,
                                     &receipt_disp.id,
+                                    expected_post_submit,
                                     &AutomationReceiptPatch {
                                         state: AutomationReceiptState::Queued,
                                         reason: None,
@@ -1332,14 +1434,35 @@ async fn dispatch_single_receipt(
                                         ),
                                         now_ms,
                                     },
-                                )?;
+                                )? {
+                                    lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt loro queued CAS skipped");
+                                }
                                 return Ok(SubmitOutcome::Done);
                             }
                             Ok(false) => {}
-                            Err(_) => {
-                                rt_disp.deps.automation_store.update_receipt(
+                            Err(err) if err.kind == PortErrorKind::NotFound => {
+                                if !rt_disp.deps.automation_store.update_receipt_if_state(
                                     &scope_disp,
                                     &receipt_disp.id,
+                                    expected_post_submit,
+                                    &AutomationReceiptPatch {
+                                        state: AutomationReceiptState::Failed,
+                                        reason: Some("target_archived".to_string()),
+                                        turn_id: Some(turn_id_disp),
+                                        attempts: receipt_disp.attempts.saturating_add(1),
+                                        retry_at: None,
+                                        now_ms,
+                                    },
+                                )? {
+                                    lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt archived fail CAS skipped");
+                                }
+                                return Ok(SubmitOutcome::Done);
+                            }
+                            Err(_) => {
+                                if !rt_disp.deps.automation_store.update_receipt_if_state(
+                                    &scope_disp,
+                                    &receipt_disp.id,
+                                    expected_post_submit,
                                     &AutomationReceiptPatch {
                                         state: AutomationReceiptState::Unknown,
                                         reason: Some("submit_failed_unconfirmed".to_string()),
@@ -1350,7 +1473,9 @@ async fn dispatch_single_receipt(
                                         ),
                                         now_ms,
                                     },
-                                )?;
+                                )? {
+                                    lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt unknown CAS skipped");
+                                }
                                 return Ok(SubmitOutcome::Done);
                             }
                         }
@@ -1367,9 +1492,10 @@ async fn dispatch_single_receipt(
                     ) {
                         Ok(input) => input,
                         Err(_) => {
-                            rt_disp.deps.automation_store.update_receipt(
+                            if !rt_disp.deps.automation_store.update_receipt_if_state(
                                 &scope_disp,
                                 &receipt_disp.id,
+                                expected_post_submit,
                                 &AutomationReceiptPatch {
                                     state: AutomationReceiptState::Waiting,
                                     reason: Some("signing_unavailable".to_string()),
@@ -1378,7 +1504,9 @@ async fn dispatch_single_receipt(
                                     retry_at: Some(now_ms.saturating_add(SIGNING_RETRY_DELAY_MS)),
                                     now_ms,
                                 },
-                            )?;
+                            )? {
+                                lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt signing CAS skipped");
+                            }
                             return Ok(SubmitOutcome::Done);
                         }
                     };
@@ -1396,9 +1524,10 @@ async fn dispatch_single_receipt(
                             .adopt_unbatched_automation_turn(&admitted)?
                             == AdmissionVerdict::DuplicateIgnored
                         {
-                            rt_disp.deps.automation_store.update_receipt(
+                            if !rt_disp.deps.automation_store.update_receipt_if_state(
                                 &scope_disp,
                                 &receipt_disp.id,
+                                expected_post_submit,
                                 &AutomationReceiptPatch {
                                     state: AutomationReceiptState::Running,
                                     reason: receipt_disp.reason.clone(),
@@ -1409,7 +1538,9 @@ async fn dispatch_single_receipt(
                                     ),
                                     now_ms,
                                 },
-                            )?;
+                            )? {
+                                lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt orphan CAS skipped");
+                            }
                             return Ok(SubmitOutcome::Done);
                         }
                     } else if let Err(err) = rt_disp.deps.inbox.admit_turn(&admitted) {
@@ -1418,9 +1549,10 @@ async fn dispatch_single_receipt(
                             error = %err,
                             "automation inbox admit_turn failed"
                         );
-                        rt_disp.deps.automation_store.update_receipt(
+                        if !rt_disp.deps.automation_store.update_receipt_if_state(
                             &scope_disp,
                             &receipt_disp.id,
+                            expected_post_submit,
                             &AutomationReceiptPatch {
                                 state: AutomationReceiptState::Unknown,
                                 reason: Some("submit_failed_unconfirmed".to_string()),
@@ -1429,7 +1561,9 @@ async fn dispatch_single_receipt(
                                 retry_at: Some(now_ms.saturating_add(SIGNING_RETRY_DELAY_MS)),
                                 now_ms,
                             },
-                        )?;
+                        )? {
+                            lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt inbox unknown CAS skipped");
+                        }
                         return Ok(SubmitOutcome::Done);
                     }
 
@@ -1451,9 +1585,10 @@ async fn dispatch_single_receipt(
                         ))?;
                     }
 
-                    rt_disp.deps.automation_store.update_receipt(
+                    if !rt_disp.deps.automation_store.update_receipt_if_state(
                         &scope_disp,
                         &receipt_disp.id,
+                        expected_post_submit,
                         &AutomationReceiptPatch {
                             state: AutomationReceiptState::Queued,
                             reason: None,
@@ -1462,7 +1597,9 @@ async fn dispatch_single_receipt(
                             retry_at: Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
                             now_ms,
                         },
-                    )?;
+                    )? {
+                        lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt inbox queued CAS skipped");
+                    }
                     Ok(SubmitOutcome::QueuedInbox)
                 })
                 .await
@@ -1495,6 +1632,8 @@ pub(crate) async fn dispatch_actionable_receipts(
     scope: &AutomationWorkspaceScope,
     now_ms: i64,
 ) -> PortResult<()> {
+    let dispatch_lock = runtime.automation_dispatch_lock_for(&scope.workspace_id);
+    let _dispatch_guard = dispatch_lock.lock().await;
     let deps_list = Arc::clone(&runtime.deps);
     let scope_list = scope.clone();
     let receipts = tokio::task::spawn_blocking(move || {
@@ -1506,10 +1645,24 @@ pub(crate) async fn dispatch_actionable_receipts(
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
     for receipt in receipts {
-        if let Err(err) = dispatch_single_receipt(runtime, scope, &receipt, now_ms).await {
+        let deps_fresh = Arc::clone(&runtime.deps);
+        let scope_fresh = scope.clone();
+        let rid = receipt.id.clone();
+        let fresh_receipt = tokio::task::spawn_blocking(move || {
+            deps_fresh.automation_store.get_receipt(&scope_fresh, &rid)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        let Some(latest) = fresh_receipt else {
+            continue;
+        };
+        if latest.state.is_terminal() || latest.retry_at.is_some_and(|ts| ts > now_ms) {
+            continue;
+        }
+        if let Err(err) = dispatch_single_receipt(runtime, scope, &latest, now_ms).await {
             lody_telemetry::tracing::warn!(
                 workspace_id = %scope.workspace_id.0,
-                receipt_id = %receipt.id,
+                receipt_id = %latest.id,
                 error = %err,
                 "automation receipt dispatch localized failure"
             );

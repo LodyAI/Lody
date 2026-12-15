@@ -122,6 +122,9 @@ fn dispatch(
         ),
         "session/cancel" => session_cancel(&context.service, principal, workspace_id, params),
         "session/steer" => session_steer(&context.service, principal, workspace_id, params),
+        "session/withdraw-input" => {
+            session_withdraw_input(&context.service, principal, workspace_id, params)
+        }
         "session/fork" => session_fork(&context.service, principal, workspace_id, params),
         "session/generate-title" => {
             session_generate_title(&context.service, principal, workspace_id, params)
@@ -430,6 +433,68 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn session_withdraw_input(
+    service: &Arc<dyn ApplicationService>,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: &Value,
+) -> PortResult<Value> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SessionWithdrawInputParams {
+        session_id: String,
+        user_turn_id: String,
+        requester_session_id: String,
+        user_id: String,
+    }
+
+    let params: SessionWithdrawInputParams = parse_params(params, "session/withdraw-input")?;
+    let session_id = session_id(&params.session_id)?;
+    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
+    let requester_session_id = session_id_field(params.requester_session_id, "requesterSessionId")?;
+    let expected_uid = require_non_empty(params.user_id, "userId")?;
+    let caller_uid = verified_user_id(principal)?;
+    if expected_uid != caller_uid {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "session/withdraw-input userId does not match verified principal",
+        ));
+    }
+    let command = lody_app::AppCommand::McpSessionManage {
+        req: lody_app::McpSessionManageRequest {
+            workspace_id: workspace_id.clone(),
+            invoking_session_id: requester_session_id,
+            action: lody_app::McpSessionManageAction::WithdrawInput {
+                session_id: session_id.0.clone(),
+                user_turn_id: user_turn_id.clone(),
+            },
+        },
+    };
+    match service.execute(principal, command)? {
+        lody_app::AppResponse::McpOrchestration(lody_app::McpOrchestrationOutcome::Json {
+            payload,
+        }) => Ok(payload),
+        lody_app::AppResponse::McpOrchestration(lody_app::McpOrchestrationOutcome::Error {
+            error,
+        }) => Ok(json!({
+            "type": "session/withdraw-input_response",
+            "sessionId": session_id.0,
+            "userTurnId": user_turn_id,
+            "outcome": "error",
+            "error": error.message,
+        })),
+        other => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("unexpected withdraw-input response: {other:?}"),
+        )),
+    }
+}
+
+fn session_id_field(raw: String, key: &str) -> PortResult<SessionId> {
+    let trimmed = require_non_empty(raw, key)?;
+    Ok(SessionId(trimmed))
 }
 
 fn session_fork(

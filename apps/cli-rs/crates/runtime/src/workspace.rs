@@ -1,7 +1,7 @@
 use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
-use crate::pr_poller_runner::{PrPollTargetSpec, poll_github_targets};
+use crate::pr_poller_runner::{collect_workspace_pr_poll_targets, poll_github_targets};
 use crate::remote_sync_runner::{
     RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
 };
@@ -88,6 +88,7 @@ pub struct RemoteSyncState {
     pub supervisor_abort: Option<AbortHandle>,
     pub managed_runs: Arc<ManagedRunRegistry>,
     pub active_automation_checks: Arc<Mutex<HashSet<String>>>,
+    pub automation_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for RemoteSyncState {
@@ -98,6 +99,7 @@ impl Default for RemoteSyncState {
             supervisor_abort: None,
             managed_runs: Arc::new(ManagedRunRegistry::default()),
             active_automation_checks: Arc::new(Mutex::new(HashSet::new())),
+            automation_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -142,6 +144,7 @@ pub struct SupervisorResources {
     pub wake: Arc<Notify>,
     pub managed_runs: Arc<ManagedRunRegistry>,
     pub active_automation_checks: Arc<Mutex<HashSet<String>>>,
+    pub automation_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     pub sync: Arc<Mutex<WorkspaceRemoteSyncState>>,
 }
 
@@ -224,6 +227,13 @@ impl WorkspaceMount {
         }
     }
 
+    pub fn automation_dispatch_lock(&self) -> Option<&Arc<tokio::sync::Mutex<()>>> {
+        match &self.state {
+            MountState::Active { sync, .. } => Some(&sync.automation_dispatch_lock),
+            MountState::Detaching { .. } => None,
+        }
+    }
+
     pub fn supervisor_is_alive(&self) -> bool {
         match &self.state {
             MountState::Active { sync, .. } => sync
@@ -247,6 +257,7 @@ impl WorkspaceMount {
                 wake: Arc::clone(&sync.supervisor_wake),
                 managed_runs: Arc::clone(&sync.managed_runs),
                 active_automation_checks: Arc::clone(&sync.active_automation_checks),
+                automation_dispatch_lock: Arc::clone(&sync.automation_dispatch_lock),
                 sync: Arc::clone(&sync.sync),
             }),
             MountState::Detaching { .. } => None,
@@ -511,6 +522,7 @@ pub(crate) fn spawn_workspace_supervisor(
         wake: wake_notify,
         managed_runs,
         active_automation_checks: active_checks,
+        automation_dispatch_lock: _,
         sync: remote_sync_state,
     } = res;
     let supervisor_spawner = spawner.clone();
@@ -574,51 +586,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let auto_scope = AutomationWorkspaceScope {
-                    machine_id: rt_clone.deps.machine_id.clone(),
-                    workspace_id: ws_clone.clone(),
-                };
-                let mut active_pr_sessions = rt_clone
-                    .deps
-                    .automation_store
-                    .wants_read_sessions(&auto_scope, "github.pullRequests")
-                    .unwrap_or_default();
-                if let Ok(wf_sessions) = rt_clone
-                    .deps
-                    .automation_store
-                    .wants_read_sessions(&auto_scope, "github.workflowRuns")
-                {
-                    active_pr_sessions.extend(wf_sessions);
-                }
-                let pr_targets: Vec<PrPollTargetSpec> = rt_clone
-                    .deps
-                    .engine
-                    .list_session_metas(&ws_clone)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|m| !m.deleted && m.status != lody_ports::SessionRunStatus::Archived)
-                    .flat_map(|m| {
-                        let ws_id = ws_clone.clone();
-                        let sid = m.session_id.clone();
-                        let scope_key = format!("{}:{}", ws_clone.0, m.owner_user_id.0);
-                        let interval_ms = if active_pr_sessions.contains(&sid) {
-                            15_000
-                        } else {
-                            60_000
-                        };
-                        m.linked_pull_requests
-                            .into_iter()
-                            .filter(|pr| !pr.url.trim().is_empty())
-                            .map(move |pr| PrPollTargetSpec {
-                                workspace_id: ws_id.clone(),
-                                session_id: sid.clone(),
-                                pr_url: pr.url,
-                                scope_key: scope_key.clone(),
-                                interval_ms,
-                                token: None,
-                            })
-                    })
-                    .collect();
+                let pr_targets = collect_workspace_pr_poll_targets(&rt_clone, &ws_clone).await;
                 let pr_next = if pr_targets.is_empty() {
                     None
                 } else {
@@ -1781,6 +1749,7 @@ mod tests {
                 cwd: cwd.to_path_buf(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             })
         }
         fn ensure_installed(&self, _: &str, _: &str) -> PortResult<lody_ports::InstalledArtifact> {

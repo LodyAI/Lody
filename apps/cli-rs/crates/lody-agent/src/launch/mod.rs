@@ -352,10 +352,12 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
         };
 
     let mut launch_env = launch_env;
-    let node = if crate::node_runtime::EMBEDDED
+    let needs_shared_node_runtime = crate::node_runtime::EMBEDDED
         && req.config.cli_type == "builtin"
-        && (command == Path::new("node") || command == Path::new("npx"))
-    {
+        && (command == Path::new("node")
+            || command == Path::new("npx")
+            || req.config.agent_type == "kimi");
+    let node = if needs_shared_node_runtime {
         let exe = crate::node_runtime::ensure(req.install_root, req.source, req.proxy_url)
             .map_err(|e| AcpFailure::LaunchConfig {
                 agent_type: req.config.agent_type.clone(),
@@ -387,6 +389,7 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
 
     let mut args = args;
     let command = if let Some(exe) = node {
+        let replace_command = command == Path::new("node") || command == Path::new("npx");
         if command == Path::new("npx") {
             args.insert(
                 0,
@@ -413,7 +416,7 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
                 value
             );
         }
-        exe
+        if replace_command { exe } else { command }
     } else {
         command
     };
@@ -610,6 +613,7 @@ mod tests {
                         env: resolved.env.clone(),
                         mcp_mounts: vec![],
                         resume_session_id: None,
+                        session_config: None,
                     };
                     assert_eq!(
                         crate::StdioAcpLauncher::default().effective_handshake_timeout(&spawn),
@@ -1382,5 +1386,118 @@ mod tests {
             out.get("npm_config_cache").map(String::as_str),
             Some(data_dir.join("npm-cache").to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn dsh_model_override_changes_source_version_and_kimi_override_prepends_shared_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let data_dir = temp.path().join("data");
+        let custom_kimi = temp.path().join("custom-kimi");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(&custom_kimi, "#!/usr/bin/env node\n").unwrap();
+        crate::node_runtime::seed_cached_node(&data_dir);
+
+        let installer = crate::ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
+            .with_launch_paths(base_test_env(&home, &data_dir));
+        let base_env = installer.launch_paths;
+        let in_flight = InFlightRegistry::default();
+        let source = ManagedArtifactSource::Disabled;
+        let noop_progress = |_p: AcpBinaryProgress| {};
+        let dsh_node = |_env: &BTreeMap<String, String>, _cwd: Option<&Path>| {
+            Ok("/usr/local/bin/node".to_string())
+        };
+
+        let mut env_a = BTreeMap::new();
+        env_a.insert("DEEPSEEK_API_KEY".to_string(), "sk-test".to_string());
+        env_a.insert(
+            "ACP_EXTENSION_DSH_MODELS".to_string(),
+            r#"{"m-a":{"label":"A"}}"#.to_string(),
+        );
+        let cfg_a = make_config("builtin", "deepseek", None, env_a);
+        let mut req_a = LaunchRequest::new(
+            &in_flight,
+            &source,
+            &data_dir,
+            None,
+            &cfg_a,
+            &base_env,
+            &noop_progress,
+        );
+        req_a.data_dir = Some(&data_dir);
+        req_a.dsh_node_resolver = Some(&dsh_node);
+        let res_a = resolve(&req_a).expect("resolve dsh A");
+
+        let mut env_b = BTreeMap::new();
+        env_b.insert("DEEPSEEK_API_KEY".to_string(), "sk-test".to_string());
+        env_b.insert(
+            "ACP_EXTENSION_DSH_MODELS".to_string(),
+            r#"{"m-b":{"label":"B"}}"#.to_string(),
+        );
+        let cfg_b = make_config("builtin", "deepseek", None, env_b);
+        let mut req_b = LaunchRequest::new(
+            &in_flight,
+            &source,
+            &data_dir,
+            None,
+            &cfg_b,
+            &base_env,
+            &noop_progress,
+        );
+        req_b.data_dir = Some(&data_dir);
+        req_b.dsh_node_resolver = Some(&dsh_node);
+        let res_b = resolve(&req_b).expect("resolve dsh B");
+        assert_ne!(
+            res_a.source_version, res_b.source_version,
+            "DSH source_version must change when ACP_EXTENSION_DSH_MODELS changes"
+        );
+
+        let kimi_cfg = make_config(
+            "builtin",
+            "kimi",
+            Some(json!({ "kimiPath": custom_kimi.to_string_lossy() })),
+            BTreeMap::new(),
+        );
+        let mut kimi_req = LaunchRequest::new(
+            &in_flight,
+            &source,
+            &data_dir,
+            None,
+            &kimi_cfg,
+            &base_env,
+            &noop_progress,
+        );
+        kimi_req.data_dir = Some(&data_dir);
+        let kimi_res = resolve(&kimi_req).expect("resolve kimi custom path");
+        assert_eq!(kimi_res.command, custom_kimi);
+        if crate::node_runtime::EMBEDDED {
+            let expected_node = crate::node_runtime::ensure(&data_dir, &source, None).unwrap();
+            assert_eq!(
+                std::env::split_paths(&kimi_res.env["PATH"])
+                    .next()
+                    .as_deref(),
+                expected_node.parent(),
+                "custom kimiPath under EMBEDDED mode must still have shared Node on PATH"
+            );
+            let auth_launch = builtin::resolve_builtin_auth_launch(
+                &in_flight,
+                &source,
+                &data_dir,
+                None,
+                &kimi_cfg,
+                &base_env,
+                &noop_progress,
+            )
+            .expect("resolve kimi auth launch")
+            .expect("kimi has login auth launch");
+            assert_eq!(auth_launch.command, custom_kimi);
+            assert_eq!(
+                std::env::split_paths(&auth_launch.env["PATH"])
+                    .next()
+                    .as_deref(),
+                expected_node.parent()
+            );
+        }
     }
 }

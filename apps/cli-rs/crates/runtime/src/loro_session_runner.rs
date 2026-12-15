@@ -79,6 +79,11 @@ use rpc_turns::{PreStartCanceledMap, RpcPendingTurnMap, TerminalTurnMap};
 pub(crate) use settlement::{LoroTurnSettlement, TurnSettlementHook, take_settled_turn_ids};
 
 type SteerLockMap = Arc<Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>;
+pub(crate) type PreviewCleanupCallback = Arc<
+    dyn Fn(&WorkspaceId, &str, &str, Option<PathBuf>, Arc<crate::tonbo_hold::TonboHoldManager>)
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -89,6 +94,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
     settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
+    preview_cleanup: Arc<RwLock<Option<PreviewCleanupCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
@@ -141,6 +147,7 @@ impl LoroSessionRunner {
             roost_mutated: Arc::new(RwLock::new(None)),
             settlement_hook: Arc::new(RwLock::new(None)),
             supervisor_wake: Arc::new(RwLock::new(None)),
+            preview_cleanup: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             mcp_workspace_trust: None,
@@ -1653,6 +1660,10 @@ impl LoroSessionRunner {
                                 fingerprint: fingerprint.to_string(),
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
+                                session_config:
+                                    crate::session_history_sink::session_startup_config_from_turn(
+                                        turn,
+                                    ),
                                 generation,
                                 slot: Arc::clone(slot),
                                 sink: sink.clone(),

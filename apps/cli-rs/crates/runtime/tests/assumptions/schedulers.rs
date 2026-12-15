@@ -1674,6 +1674,7 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
                 merged: false,
                 head_sha: "deadbeef1234".to_string(),
                 updated_at_ms: 1_000_000,
+                ..Default::default()
             })
         }
 
@@ -1695,6 +1696,7 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
                     conclusion: Some("success".to_string()),
                     head_sha: head_sha.to_string(),
                     html_url: Some("https://github.com/LodyAI/Lody/actions/runs/77".to_string()),
+                    ..Default::default()
                 }],
                 observed_at_ms: 1_000_000,
             })

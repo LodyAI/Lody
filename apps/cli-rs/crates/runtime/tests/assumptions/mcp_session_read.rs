@@ -41,6 +41,7 @@ impl ArtifactRegistryPort for LocalTestArtifacts {
             cwd: cwd.to_path_buf(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         })
     }
     fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
@@ -1688,6 +1689,109 @@ async fn mcp_read_tracks_roost_upsert_permission_wait_options_and_crash_recovery
     assert_eq!(recovered_hist["items"][1]["text"], "partial before crash");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_session_status_many_preserves_settled_config_options_across_turn_completion() {
+    let mid = "m_mcp_status_cfg_opts";
+    let uid = "u_status_cfg";
+    let acp_state = Arc::new(LiveAcpState::default());
+    let (runtime, hub, _clock) = build_hub_runtime(mid, 1_760_000_400_000, Arc::clone(&acp_state));
+    let ws = WorkspaceId("ws_mcp_status_cfg_opts".to_string());
+    seed_machine_agent_config(&hub, &ws, mid, "cfg-builtin");
+
+    let sid_parent = "sess-status-cfg-parent";
+    let sid_child = "sess-status-cfg-child";
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_parent,
+        vec![("machineId", json!(mid)), ("userId", json!(uid))],
+    );
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        sid_child,
+        "turn-cfg-1",
+        uid,
+        "switch config",
+        "2026-12-15T12:00:00.000Z",
+        false,
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_child,
+        vec![
+            ("machineId", json!(mid)),
+            ("userId", json!(uid)),
+            ("agentConfigId", json!("cfg-builtin")),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("ok")),
+            ("createdAt", json!("2026-12-15T11:59:00.000Z")),
+            ("lastMessageAt", json!("2026-12-15T12:00:00.000Z")),
+            ("latestUserMsgId", json!("turn-cfg-1")),
+        ],
+    );
+
+    let prompt_wait = acp_state.prompt_notify.subscribe_next();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(3), prompt_wait)
+        .await
+        .expect("prompt dispatched");
+
+    let expected_opts = vec![
+        json!({
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gpt-6.2-sol"
+        }),
+        json!({
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "low"
+        }),
+    ];
+    let sink = acp_state
+        .sinks
+        .lock()
+        .expect("sinks lock")
+        .last()
+        .cloned()
+        .expect("live acp sink");
+    sink.on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
+        config_options: expected_opts.clone(),
+    });
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+
+    let caller = agent_caller(&ws, sid_parent, mid, uid);
+    wait_until_mcp_execution_state(&runtime, &caller, &ws, sid_child, "idle").await;
+
+    let settled_st = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionStatuses {
+                    workspace_id: ws.clone(),
+                    session_ids: vec![sid_child.to_string()],
+                },
+            )
+            .await
+            .expect("settled status many"),
+    );
+    let item = &settled_st["items"][0];
+    assert_eq!(item["ok"], true, "{settled_st}");
+    assert_eq!(item["value"]["execution"]["executionState"], "idle");
+    assert_eq!(item["value"]["configOptions"], json!(expected_opts));
+
+    runtime.shutdown().await;
+}
+
 fn unwrap_mcp_cancel_json(resp: AppResponse) -> Value {
     match resp {
         AppResponse::McpSessionCancel(McpSessionCancelOutcome::Json { payload }) => payload,
@@ -2578,6 +2682,330 @@ async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_prot
         "#4290 stop protection must not promote queued mq draft after pause_inbox=true"
     );
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_list_session_queue_and_unread_ack_on_history_read() {
+    use lody_ports::{OperationItemStatus, UnreadCompletedItemSummary};
+
+    struct UnreadTrackingInbox {
+        unread: Mutex<Vec<UnreadCompletedItemSummary>>,
+    }
+    impl InboxStorePort for UnreadTrackingInbox {
+        fn store_name(&self) -> &'static str {
+            "unread-tracking"
+        }
+        fn admit_turn(&self, _input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+            Ok(AdmissionVerdict::Admitted)
+        }
+        fn claim_next_runnable(
+            &self,
+            _ws: &WorkspaceId,
+            _sid: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn update_submission_stage(
+            &self,
+            _ws: &WorkspaceId,
+            _sid: &SessionId,
+            _tid: &TurnId,
+            _stage: SubmissionStage,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn set_inbox_paused(
+            &self,
+            _ws: &WorkspaceId,
+            _sid: &SessionId,
+            _paused: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn list_unread_completed_items(
+            &self,
+            _ws: &WorkspaceId,
+            _req: &SessionId,
+            _uid: &UserId,
+            _limit: usize,
+        ) -> PortResult<Vec<UnreadCompletedItemSummary>> {
+            Ok(self.unread.lock().unwrap().clone())
+        }
+        fn acknowledge_read_assistant_turns(
+            &self,
+            _ws: &WorkspaceId,
+            _req: &SessionId,
+            _uid: &UserId,
+            target_session_id: &str,
+            assistant_turn_ids: &[String],
+            _now_ms: i64,
+        ) -> PortResult<Vec<String>> {
+            let mut list = self.unread.lock().unwrap();
+            let mut acked = Vec::new();
+            list.retain(|item| {
+                let matched = item.target_session_id == target_session_id
+                    && item
+                        .assistant_turn_id
+                        .as_deref()
+                        .is_some_and(|aid| assistant_turn_ids.iter().any(|id| id == aid));
+                if matched {
+                    acked.push(item.operation_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            Ok(acked)
+        }
+    }
+
+    let acp_state = Arc::new(LiveAcpState::default());
+    let mid = MachineId("m_queue_unread".to_string());
+    let uid = "u_queue_unread";
+    let ws = WorkspaceId("ws_queue_unread".to_string());
+    let parent_sid = "sess_parent_q";
+    let child_sid = "sess_child_q";
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let inbox = Arc::new(UnreadTrackingInbox {
+        unread: Mutex::new(vec![UnreadCompletedItemSummary {
+            operation_id: "op_ack_1".to_string(),
+            target_session_id: child_sid.to_string(),
+            status: OperationItemStatus::Succeeded,
+            assistant_turn_id: Some("asst_ack_1".to_string()),
+            completed_at: Some("2026-12-12T12:00:05.000Z".to_string()),
+        }]),
+    });
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(MemoryHistory::default()),
+            inbox,
+            projects: Arc::new(LocalNoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(LocalTestArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(LiveTestAcpLauncher { state: acp_state }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(1_760_000_500_000)),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    seed_meta_map(
+        &hub,
+        &ws,
+        parent_sid,
+        vec![
+            ("id", json!(parent_sid)),
+            ("userId", json!(uid)),
+            ("machineId", json!(mid.0)),
+            ("createdAt", json!("2026-12-12T12:00:00.000Z")),
+        ],
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        child_sid,
+        vec![
+            ("id", json!(child_sid)),
+            ("userId", json!(uid)),
+            ("machineId", json!(mid.0)),
+            ("parentSessionId", json!(parent_sid)),
+            ("createdAt", json!("2026-12-12T12:00:00.000Z")),
+        ],
+    );
+    // Completed turn + two queued inputs (one pending history turn owned by parent, one mq draft).
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        child_sid,
+        "u_done_1",
+        uid,
+        "first task",
+        "2026-12-12T12:00:01.000Z",
+        true,
+    );
+    seed_loro_assistant_turn(
+        &hub,
+        &ws,
+        child_sid,
+        "asst_ack_1",
+        "u_done_1",
+        "very long assistant reply payload",
+        "2026-12-12T12:00:05.000Z",
+    );
+    hub.mutate_loro_session_doc(
+        &ws,
+        child_sid,
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "u_queued_hist".to_string(),
+            user_id: uid.to_string(),
+            author: Some(json!({ "kind": "agent", "sessionId": parent_sid })),
+            status: "pending".to_string(),
+            text: "queued history task".to_string(),
+            items: None,
+            input_config: json!({ "prompt": "queued history task" }),
+            timestamp: "2026-12-12T12:00:06.000Z".to_string(),
+        },
+    )
+    .expect("append queued pending history turn");
+    seed_loro_mq_draft(&hub, &ws, child_sid, "u_queued_mq", uid, "queued mq task");
+
+    let caller = agent_caller(&ws, parent_sid, &mid.0, uid);
+
+    // 1. McpListSessionQueue returns both queued history turn and mq draft.
+    let listed = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpListSessionQueue {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: SessionId(parent_sid.to_string()),
+                    session_id: child_sid.to_string(),
+                },
+            )
+            .await
+            .expect("list session queue"),
+    );
+    assert_eq!(listed["sessionId"], child_sid);
+    let q_items = listed["items"].as_array().expect("queue items array");
+    assert_eq!(q_items.len(), 2);
+    assert_eq!(q_items[0]["userTurnId"], "u_queued_hist");
+    assert_eq!(q_items[0]["own"], true);
+    assert_eq!(q_items[0]["sender"]["sessionId"], parent_sid);
+    assert_eq!(q_items[1]["userTurnId"], "u_queued_mq");
+
+    // 2. Status reports unreadCompletedOperations before reading assistant turn.
+    let st_before = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionStatuses {
+                    workspace_id: ws.clone(),
+                    session_ids: vec![child_sid.to_string()],
+                },
+            )
+            .await
+            .expect("status before"),
+    );
+    assert_eq!(
+        st_before["items"][0]["value"]["unreadCompletedOperations"][0]["operationId"],
+        "op_ack_1"
+    );
+    assert_eq!(
+        st_before["items"][0]["value"]["unreadCompletedOperations"][0]["assistantTurnId"],
+        "asst_ack_1"
+    );
+
+    // 3. Truncated history read must NOT acknowledge the unread operation.
+    let _trunc = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionHistory {
+                    workspace_id: ws.clone(),
+                    params: McpSessionHistoryQuery {
+                        session_id: Some(child_sid.to_string()),
+                        cursor: None,
+                        limit: None,
+                        direction: None,
+                        role: Some("assistant".to_string()),
+                        since: None,
+                        max_chars: Some(4),
+                        max_tokens: None,
+                        format: None,
+                        turn_id: None,
+                        offset: None,
+                        verbose: None,
+                    },
+                },
+            )
+            .await
+            .expect("truncated history read"),
+    );
+    let st_mid = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionStatuses {
+                    workspace_id: ws.clone(),
+                    session_ids: vec![child_sid.to_string()],
+                },
+            )
+            .await
+            .expect("status mid"),
+    );
+    assert!(
+        st_mid["items"][0]["value"]
+            .get("unreadCompletedOperations")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.len() == 1),
+        "truncated read must preserve unreadCompletedOperations"
+    );
+
+    // 4. Complete history read clears unreadCompletedOperations.
+    let _full = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionHistory {
+                    workspace_id: ws.clone(),
+                    params: McpSessionHistoryQuery {
+                        session_id: Some(child_sid.to_string()),
+                        cursor: None,
+                        limit: Some(10),
+                        direction: None,
+                        role: Some("assistant".to_string()),
+                        since: None,
+                        max_chars: None,
+                        max_tokens: None,
+                        format: None,
+                        turn_id: None,
+                        offset: None,
+                        verbose: None,
+                    },
+                },
+            )
+            .await
+            .expect("full history read"),
+    );
+    let st_after = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionStatuses {
+                    workspace_id: ws.clone(),
+                    session_ids: vec![child_sid.to_string()],
+                },
+            )
+            .await
+            .expect("status after"),
+    );
+    assert!(
+        st_after["items"][0]["value"]
+            .get("unreadCompletedOperations")
+            .is_none(),
+        "full read must acknowledge and clear unreadCompletedOperations: {st_after}"
+    );
     runtime.shutdown().await;
 }
 
