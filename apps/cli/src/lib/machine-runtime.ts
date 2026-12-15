@@ -65,10 +65,7 @@ export class MachineRuntime {
       throw new Error('e2ee_feature_unavailable');
     // Owner-only policy entries must execute as this machine's own membership. The
     // receiver already refuses members fast; this is the last gate before side effects.
-    if (
-      e2eeRpcPolicy(request.method)?.ownerOnly === true &&
-      context?.machineOwner !== true
-    )
+    if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
       throw new Error('Verified machine owner required');
     const config = this.options.handlerConfig;
     if (

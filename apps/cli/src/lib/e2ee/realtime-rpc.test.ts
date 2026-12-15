@@ -1618,12 +1618,13 @@ for (const method of ['sorbet/host-settings-update', 'sorbet/credentials-logout'
           machineId: f.machineId,
           native: f.nativeReceiver,
           journal: () => f.receipts,
-          authorize: () =>
-            Effect.succeed({ _tag: 'Authorized' as const, principal }),
+          authorize: () => Effect.succeed({ _tag: 'Authorized' as const, principal }),
           authorizeRead: () => Effect.die('write must not borrow read authority'),
           isOpen: () => true,
           client: streams.client,
-          handle: async (request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest) => {
+          handle: async (
+            request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest
+          ) => {
             calls.push(request.method);
             return { ok: false as const, error: 'synthetic outcome' };
           },
@@ -1661,8 +1662,7 @@ for (const method of ['sorbet/host-settings-update', 'sorbet/credentials-logout'
         );
         expect(calls).toEqual([method]);
       })
-    )
-  );
+    ));
 }
 
 it('connects the renderer feature facade to the CLI listener with large encrypted request and response chunks', async () => {

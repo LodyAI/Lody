@@ -256,10 +256,7 @@ export const isQuotaExhaustedACPError = (error: unknown): boolean => {
       if (getStringField(parsed.data, 'errorKind') === 'quota_exceeded') return true;
     }
     if (
-      matchesAnyPattern(
-        getACPDiagnosticText(link, parsed ?? undefined),
-        QUOTA_EXHAUSTION_PATTERNS
-      )
+      matchesAnyPattern(getACPDiagnosticText(link, parsed ?? undefined), QUOTA_EXHAUSTION_PATTERNS)
     )
       return true;
   }

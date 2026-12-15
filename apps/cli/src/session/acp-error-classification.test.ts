@@ -500,7 +500,7 @@ describe('ACP error classification', () => {
 
     const isoCopy = extractCapacityResetAt({
       code: ACP_ERROR_CODES.INTERNAL_ERROR,
-      message: "usage limit exceeded, resets at 2033-02-03T04:05:00Z",
+      message: 'usage limit exceeded, resets at 2033-02-03T04:05:00Z',
     });
     expect(isoCopy).toBe('2033-02-03T04:05:00.000Z');
 
