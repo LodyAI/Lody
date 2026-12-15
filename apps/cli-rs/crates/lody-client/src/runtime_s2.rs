@@ -29,10 +29,10 @@ pub(crate) async fn handle_runtime_call(
         "sessionLiveStatus" => {
             handle_session_live_status(runtime, effective_workspace, params).await
         }
-        other => Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            format!("unsupported_method: {other}"),
-        )),
+        other => {
+            crate::runtime_s3_s4::handle_runtime_call(runtime, effective_workspace, other, params)
+                .await
+        }
     }
 }
 

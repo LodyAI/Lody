@@ -12,7 +12,7 @@ use lody_mobile_projection::{
     SessionCacheEventPayload, SessionEventPayload, SessionLiveStatusBanner,
     SessionLiveStatusParams, SessionLiveStatusResult, SessionProjectionInput,
     SessionProjectionOutput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
-    build_item_detail, inspect_session_live_status, next_older_window_start,
+    SteerReceipt, build_item_detail, inspect_session_live_status, next_older_window_start,
     project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
     session_event_envelope, session_subscriptions_envelope,
 };
@@ -68,6 +68,10 @@ struct TrackedSession {
     pending_since_ms: Option<u64>,
     last_publish_ms: Option<u64>,
     is_working: bool,
+    billable_turn_count: usize,
+    steer_receipts: HashMap<String, SteerReceipt>,
+    rpc_delivered_turns: HashSet<String>,
+    uncertain_inputs: HashSet<String>,
     order_seq: u64,
     tasks: Vec<JoinHandle<()>>,
     flush_task: Option<JoinHandle<()>>,
@@ -94,6 +98,10 @@ impl TrackedSession {
             pending_since_ms: None,
             last_publish_ms: None,
             is_working: false,
+            billable_turn_count: 0,
+            steer_receipts: HashMap::new(),
+            rpc_delivered_turns: HashSet::new(),
+            uncertain_inputs: HashSet::new(),
             order_seq,
             tasks: Vec::new(),
             flush_task: None,
@@ -283,12 +291,11 @@ impl WorkspaceSessionCoordinator {
             .map(|c| c.presence_snapshot())
             .unwrap_or_default();
 
-        let steer_receipts = HashMap::new();
-        let rpc_delivered = HashSet::new();
-
         let mut store = self.store.lock();
         let is_current = store.current.as_ref() == Some(session_id);
         let st = store.sessions.get_mut(session_id)?;
+        let steer_receipts = st.steer_receipts.clone();
+        let rpc_delivered = st.rpc_delivered_turns.clone();
 
         // Combine session room presence + workspace meta presence to derive liveStatus banner.
         let combined_presence: Vec<(&str, Option<&Value>)> = st
@@ -356,6 +363,7 @@ impl WorkspaceSessionCoordinator {
         );
 
         st.is_working = output.is_working;
+        st.billable_turn_count = output.envelope.billable_turn_count.unwrap_or(0);
         if st.history_anchor_id.is_none() {
             st.history_anchor_id = output.history_anchor_id.clone();
         }
@@ -1200,6 +1208,80 @@ impl WorkspaceSessionCoordinator {
             session_meta.as_ref(),
             now_ms as i64,
         )
+    }
+
+    pub(crate) fn set_steer_receipt(
+        &self,
+        session_id: &SessionId,
+        turn_id: String,
+        target_id: String,
+        state: &str,
+    ) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.steer_receipts.insert(
+                turn_id,
+                SteerReceipt {
+                    target_id,
+                    state: state.to_string(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn mark_rpc_delivered(&self, session_id: &SessionId, turn_id: String) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.rpc_delivered_turns.insert(turn_id.clone());
+            st.uncertain_inputs.remove(&turn_id);
+        }
+    }
+
+    pub(crate) fn clear_uncertain_input(&self, session_id: &SessionId, input_id: &str) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.uncertain_inputs.remove(input_id);
+        }
+    }
+
+    pub(crate) fn billable_turn_count(&self, session_id: &SessionId) -> Option<usize> {
+        self.store
+            .lock()
+            .sessions
+            .get(session_id)
+            .filter(|st| st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
+            .map(|st| st.billable_turn_count)
+    }
+
+    pub(crate) fn session_doc_and_roost_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(bool, Option<Value>, Vec<RawRoostTurn>)> {
+        self.store
+            .lock()
+            .sessions
+            .get(session_id)
+            .map(|st| (st.synced, st.doc_value.clone(), st.roost_turns.clone()))
+    }
+
+    pub(crate) fn set_doc_value_and_flush(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        doc_value: Value,
+    ) {
+        let present = {
+            let mut store = self.store.lock();
+            if let Some(st) = store.sessions.get_mut(session_id) {
+                st.doc_value = Some(doc_value);
+                st.dirty = true;
+                true
+            } else {
+                false
+            }
+        };
+        if present {
+            self.flush_session_now(session_id);
+        }
     }
 
     pub(crate) fn abort_all(&self) {
