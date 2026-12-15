@@ -90,6 +90,12 @@ pub enum PromptDirective {
     McpDelegate {
         child_prompt: String,
     },
+    McpCall {
+        server_name: String,
+        tool_name: String,
+        arguments_json: String,
+    },
+    InspectAttachments,
     Crash,
     OutOfTurn,
     ToolMeta {
@@ -157,6 +163,20 @@ pub fn parse_prompt_directive(prompt_text: &str) -> PromptDirective {
             child_prompt: rest.to_string(),
         };
     }
+    if let Some(rest) = directive.strip_prefix("MCP_CALL:") {
+        let mut parts = rest.splitn(3, ':');
+        let server_name = parts.next().unwrap_or("lody").trim().to_string();
+        let tool_name = parts.next().unwrap_or("").trim().to_string();
+        let arguments_json = parts.next().unwrap_or("{}").trim().to_string();
+        return PromptDirective::McpCall {
+            server_name,
+            tool_name,
+            arguments_json,
+        };
+    }
+    if directive == "INSPECT_ATTACHMENTS" {
+        return PromptDirective::InspectAttachments;
+    }
     if directive == "CRASH" {
         return PromptDirective::Crash;
     }
@@ -203,6 +223,38 @@ fn extract_last_tag(text: &str, prefix: &str) -> Option<String> {
         }
     }
     found
+}
+
+fn summarize_prompt_attachments(params: &Value) -> (usize, Vec<String>, usize) {
+    let mut images = 0usize;
+    let mut image_bytes_total = 0usize;
+    let mut links = Vec::new();
+    if let Some(blocks) = params.get("prompt").and_then(Value::as_array) {
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("image") => {
+                    images += 1;
+                    if let Some(data) = block.get("data").and_then(Value::as_str) {
+                        image_bytes_total += data.len();
+                    }
+                }
+                Some("resource_link") => {
+                    let name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("file")
+                        .to_string();
+                    let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
+                    let file_ok = uri
+                        .strip_prefix("file://")
+                        .is_some_and(|p| Path::new(p).is_file());
+                    links.push(format!("{name}(exists={file_ok})"));
+                }
+                _ => {}
+            }
+        }
+    }
+    (images, links, image_bytes_total)
 }
 
 fn extract_prompt_text(params: &Value) -> String {
@@ -767,7 +819,20 @@ fn process_requests<W: Write + Send + 'static>(
                     .insert(session_id.clone(), false);
                 let text = extract_prompt_text(&params);
                 let marker = extract_marker(&text);
-                let directive = parse_prompt_directive(&text);
+                let (att_images, att_links, att_img_b64_len) =
+                    summarize_prompt_attachments(&params);
+                let mut directive = parse_prompt_directive(&text);
+                if matches!(directive, PromptDirective::Reply { .. })
+                    && text.trim().is_empty()
+                    && (att_images > 0 || !att_links.is_empty())
+                {
+                    directive = PromptDirective::Reply {
+                        text: format!(
+                            "ATTACHMENTS:images={att_images},imgB64Len={att_img_b64_len},links={}",
+                            att_links.join(",")
+                        ),
+                    };
+                }
                 let mode_name = match &directive {
                     PromptDirective::Title => "title",
                     PromptDirective::Reply { .. } => "reply",
@@ -777,6 +842,8 @@ fn process_requests<W: Write + Send + 'static>(
                     PromptDirective::Activity { .. } => "activity",
                     PromptDirective::McpInfo => "mcp-info",
                     PromptDirective::McpDelegate { .. } => "mcp-delegate",
+                    PromptDirective::McpCall { .. } => "mcp-call",
+                    PromptDirective::InspectAttachments => "inspect-attachments",
                     PromptDirective::Crash => "crash",
                     PromptDirective::OutOfTurn => "out-of-turn",
                     PromptDirective::ToolMeta { .. } => "tool-meta",
@@ -1167,6 +1234,76 @@ fn process_requests<W: Write + Send + 'static>(
                             &id,
                             &session_id,
                             "mcp-delegate",
+                            marker,
+                            "end_turn",
+                        )?;
+                    }
+                    PromptDirective::McpCall {
+                        server_name,
+                        tool_name,
+                        arguments_json,
+                    } => {
+                        let mcp_entry = sessions.lock().unwrap().get(&session_id).and_then(|s| {
+                            let arr = s.mcp_servers.as_array()?;
+                            if server_name == "first" || server_name.is_empty() {
+                                arr.first().cloned()
+                            } else {
+                                arr.iter()
+                                    .find(|e| {
+                                        e.get("name").and_then(Value::as_str)
+                                            == Some(server_name.as_str())
+                                    })
+                                    .cloned()
+                            }
+                        });
+                        let args_val = serde_json::from_str::<Value>(&arguments_json)
+                            .unwrap_or_else(|_| json!({}));
+                        let outcome = match mcp_entry {
+                            Some(entry) => {
+                                let res = invoke_loopback_mcp_tool(&entry, &tool_name, args_val);
+                                format!("MCP_CALL_RESULT:{server_name}:{tool_name}:{res}")
+                            }
+                            None => format!("MCP_CALL_ERR:server_not_mounted:{server_name}"),
+                        };
+                        recorder.record(RecordedAcpEvent {
+                            pid,
+                            event: "mcp-call".to_string(),
+                            session_id: Some(session_id.clone()),
+                            mode: Some("mcp-call".to_string()),
+                            marker: marker.clone(),
+                            outcome: Some(outcome.clone()),
+                            stop_reason: None,
+                        });
+                        emit_text_chunk(writer, &session_id, &outcome)?;
+                        finish_prompt(
+                            writer,
+                            recorder,
+                            pid,
+                            &id,
+                            &session_id,
+                            "mcp-call",
+                            marker,
+                            "end_turn",
+                        )?;
+                    }
+                    PromptDirective::InspectAttachments => {
+                        let summary = json!({
+                            "images": att_images,
+                            "imgB64Len": att_img_b64_len,
+                            "links": att_links,
+                        });
+                        emit_text_chunk(
+                            writer,
+                            &session_id,
+                            &format!("ATTACHMENTS_JSON:{summary}"),
+                        )?;
+                        finish_prompt(
+                            writer,
+                            recorder,
+                            pid,
+                            &id,
+                            &session_id,
+                            "inspect-attachments",
                             marker,
                             "end_turn",
                         )?;
@@ -1671,14 +1808,22 @@ fn send_error<W: Write>(
 }
 
 fn parse_mcp_rpc_result(rpc_json: &Value) -> String {
-    let is_err = rpc_json
-        .get("result")
-        .and_then(|r| r.get("isError"))
+    if let Some(err) = rpc_json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("rpc_error");
+        return format!("rejected:{msg}");
+    }
+    let Some(result) = rpc_json.get("result") else {
+        return "rejected:missing_result".to_string();
+    };
+    let is_err = result
+        .get("isError")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let text = rpc_json
-        .get("result")
-        .and_then(|r| r.get("content"))
+        .unwrap_or(false);
+    let text = result
+        .get("content")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("text"))
@@ -1811,8 +1956,8 @@ fn invoke_loopback_mcp_tool(mcp_entry: &Value, tool_name: &str, tool_args: Value
     let Ok(mut stream) = TcpStream::connect(host_port) else {
         return "err:connect_failed".to_string();
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let body = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
@@ -1829,15 +1974,25 @@ fn invoke_loopback_mcp_tool(mcp_entry: &Value, tool_name: &str, tool_args: Value
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
+    let mut has_auth_header = false;
     if let Some(headers) = mcp_entry.get("headers").and_then(Value::as_array) {
         for h in headers {
             if let (Some(k), Some(v)) = (
                 h.get("name").and_then(Value::as_str),
                 h.get("value").and_then(Value::as_str),
             ) {
+                if k.eq_ignore_ascii_case("authorization") {
+                    has_auth_header = true;
+                }
                 req.push_str(&format!("{k}: {v}\r\n"));
             }
         }
+    }
+    if !has_auth_header
+        && let Some(token) = mcp_entry.get("bearerToken").and_then(Value::as_str)
+        && !token.is_empty()
+    {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
     req.push_str("\r\n");
 
@@ -1849,11 +2004,38 @@ fn invoke_loopback_mcp_tool(mcp_entry: &Value, tool_name: &str, tool_args: Value
     let mut resp_bytes = Vec::new();
     let _ = stream.read_to_end(&mut resp_bytes);
     let resp_str = String::from_utf8_lossy(&resp_bytes);
-    let Some((_, payload_part)) = resp_str.split_once("\r\n\r\n") else {
+    let Some((header_part, payload_part)) = resp_str.split_once("\r\n\r\n") else {
         return "err:invalid_http".to_string();
     };
-    let Ok(rpc_json) = serde_json::from_str::<Value>(payload_part.trim()) else {
-        return format!("err:non_json:{}", payload_part.trim());
+    let is_chunked = header_part.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+    let decoded_payload: String = if is_chunked {
+        let mut out = String::new();
+        let mut rest = payload_part;
+        while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+            let hex_len = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(chunk_len) = usize::from_str_radix(hex_len, 16) else {
+                break;
+            };
+            if chunk_len == 0 {
+                break;
+            }
+            if let Some(chunk_data) = after_size.get(..chunk_len) {
+                out.push_str(chunk_data);
+                rest = after_size[chunk_len..].strip_prefix("\r\n").unwrap_or("");
+            } else {
+                out.push_str(after_size);
+                break;
+            }
+        }
+        out
+    } else {
+        payload_part.to_string()
+    };
+    let Ok(rpc_json) = serde_json::from_str::<Value>(decoded_payload.trim()) else {
+        return format!("err:non_json:{}", decoded_payload.trim());
     };
     parse_mcp_rpc_result(&rpc_json)
 }
@@ -1956,5 +2138,59 @@ mod tests {
             fs::read_to_string(workdir.join("hello.txt")).unwrap(),
             "hello world"
         );
+    }
+
+    #[test]
+    fn parses_mcp_call_and_forwards_bearer_token_and_attachment_summary() {
+        assert_eq!(
+            parse_prompt_directive("[SCRIPTED:MCP_CALL:ext-http:ping:{\"k\":\"v\"}]"),
+            PromptDirective::McpCall {
+                server_name: "ext-http".to_string(),
+                tool_name: "ping".to_string(),
+                arguments_json: "{\"k\":\"v\"}".to_string(),
+            }
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"auth-ok"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            raw
+        });
+
+        let out = invoke_loopback_mcp_tool(
+            &json!({
+                "name": "ext-http",
+                "url": format!("http://{addr}/mcp"),
+                "bearerToken": "tok-123",
+                "headers": [{ "name": "X-Custom", "value": "hdr-456" }]
+            }),
+            "ping",
+            json!({ "probe": 1 }),
+        );
+        let req_raw = handle.join().unwrap();
+        assert!(req_raw.contains("X-Custom: hdr-456\r\n"));
+        assert!(req_raw.contains("Authorization: Bearer tok-123\r\n"));
+        assert_eq!(out, "accepted:auth-ok");
+
+        let (imgs, links, _) = summarize_prompt_attachments(&json!({
+            "prompt": [
+                { "type": "image", "mimeType": "image/png", "data": "abcd" },
+                { "type": "resource_link", "name": "note.txt", "uri": "file:///nonexistent-test-file.txt" }
+            ]
+        }));
+        assert_eq!(imgs, 1);
+        assert_eq!(links, vec!["note.txt(exists=false)".to_string()]);
     }
 }

@@ -651,15 +651,22 @@ pub(crate) fn record_uploaded_session_attachments_with(
     Ok(Some((entry_id, "new_entry".to_string())))
 }
 
+pub(crate) struct MaterializedTurn {
+    pub(crate) turn: lody_ports::LoroPendingUserTurn,
+    pub(crate) trusted_local_paths: std::collections::BTreeSet<std::path::PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn materialize_turn_async(
     deps: Arc<crate::DaemonDependencies>,
     attachments: Arc<dyn SessionAttachmentPort>,
+    e2ee_control: Option<Arc<dyn crate::LocalE2eeControlPort>>,
     workspace_id: &lody_ports::WorkspaceId,
     session_id: &str,
     cwd: &Path,
     turn: &lody_ports::LoroPendingUserTurn,
     workspace_encrypted: bool,
-) -> lody_ports::LoroPendingUserTurn {
+) -> MaterializedTurn {
     let needs_processing = turn.input_blocks.iter().any(|b| {
         matches!(
             b.get("type").and_then(serde_json::Value::as_str),
@@ -667,7 +674,10 @@ pub(crate) async fn materialize_turn_async(
         )
     });
     if !needs_processing {
-        return turn.clone();
+        return MaterializedTurn {
+            turn: turn.clone(),
+            trusted_local_paths: std::collections::BTreeSet::new(),
+        };
     }
     let ws = workspace_id.clone();
     let sid = session_id.to_string();
@@ -678,6 +688,7 @@ pub(crate) async fn materialize_turn_async(
         materialize_effective_turn_attachments_blocking(
             &deps,
             &attachments,
+            e2ee_control.as_deref(),
             &ws,
             &sid,
             &cwd_buf,
@@ -686,7 +697,10 @@ pub(crate) async fn materialize_turn_async(
         )
     })
     .await
-    .unwrap_or(fallback)
+    .unwrap_or_else(|_| MaterializedTurn {
+        turn: fallback,
+        trusted_local_paths: std::collections::BTreeSet::new(),
+    })
 }
 
 fn sanitize_attachment_basename(raw: &str) -> String {
@@ -709,19 +723,23 @@ fn sanitize_attachment_basename(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_effective_turn_attachments_blocking(
     deps: &crate::DaemonDependencies,
     attachments: &Arc<dyn SessionAttachmentPort>,
+    e2ee_control: Option<&dyn crate::LocalE2eeControlPort>,
     workspace_id: &lody_ports::WorkspaceId,
     session_id: &str,
     cwd: &Path,
     mut turn: lody_ports::LoroPendingUserTurn,
     workspace_encrypted: bool,
-) -> lody_ports::LoroPendingUserTurn {
+) -> MaterializedTurn {
     use lody_ports::SessionId;
+    use lody_telemetry::ResultObserveExt as _;
     use serde_json::{Value, json};
 
     let mut out_blocks = Vec::with_capacity(turn.input_blocks.len());
+    let mut trusted_local_paths = std::collections::BTreeSet::new();
     let attachments_dir = cwd.join(".lody").join("attachments");
     let uploader = deps
         .backend
@@ -791,6 +809,7 @@ fn materialize_effective_turn_attachments_blocking(
                 {
                     resolved_bytes = Some(bytes);
                 }
+                let mut e2ee_materialized = false;
                 if resolved_bytes.is_none()
                     && !workspace_encrypted
                     && !file_id.is_empty()
@@ -808,12 +827,39 @@ fn materialize_effective_turn_attachments_blocking(
                             resolved_bytes = Some(bytes);
                         }
                     }
+                } else if resolved_bytes.is_none()
+                    && workspace_encrypted
+                    && let Some(ctrl) = e2ee_control
+                    && let Some(manifest) = block.get("encryption").filter(|v| v.is_object())
+                    && fs::create_dir_all(&attachments_dir).is_ok()
+                {
+                    let dl_sid = storage_sid
+                        .map(|s| SessionId(s.to_string()))
+                        .unwrap_or_else(|| current_sid.clone());
+                    if ctrl
+                        .download_encrypted_file(&workspace_id.0, &dl_sid.0, manifest, &dest_path)
+                        .is_ok()
+                        && let Ok(bytes) = fs::read(&dest_path)
+                    {
+                        let sha_ok = expected_sha
+                            .is_none_or(|exp| sha256_hex(&bytes).eq_ignore_ascii_case(exp));
+                        if sha_ok {
+                            e2ee_materialized = true;
+                            resolved_bytes = Some(bytes);
+                        } else {
+                            fs::remove_file(&dest_path)
+                                .log_warn_if_err("e2ee_attachment_sha_cleanup");
+                        }
+                    }
                 }
 
                 if let Some(bytes) = resolved_bytes
                     && fs::create_dir_all(&attachments_dir).is_ok()
-                    && fs::write(&dest_path, &bytes).is_ok()
+                    && (e2ee_materialized || fs::write(&dest_path, &bytes).is_ok())
                 {
+                    if e2ee_materialized {
+                        trusted_local_paths.insert(dest_path.clone());
+                    }
                     let actual_size = bytes.len() as u64;
                     out_blocks.push(json!({
                         "type": "local_attachment",
@@ -878,6 +924,43 @@ fn materialize_effective_turn_attachments_blocking(
                         out_blocks.push(cloned);
                         inlined = true;
                     }
+                } else if workspace_encrypted
+                    && let Some(ctrl) = e2ee_control
+                    && let Some(manifest) = block.get("encryption").filter(|v| v.is_object())
+                    && fs::create_dir_all(&attachments_dir).is_ok()
+                {
+                    let dl_sid = storage_sid
+                        .map(|s| SessionId(s.to_string()))
+                        .unwrap_or_else(|| current_sid.clone());
+                    let suffix = if image_id.is_empty() {
+                        "img".to_string()
+                    } else {
+                        sanitize_attachment_basename(image_id)
+                    };
+                    let tmp_path =
+                        attachments_dir.join(format!(".e2ee-img-{}-{}", out_blocks.len(), suffix));
+                    if ctrl
+                        .download_encrypted_file(&workspace_id.0, &dl_sid.0, manifest, &tmp_path)
+                        .is_ok()
+                    {
+                        let read_res = fs::read(&tmp_path);
+                        fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
+                        if let Ok(bytes) = read_res
+                            && !bytes.is_empty()
+                        {
+                            let mut cloned = block.clone();
+                            if let Some(obj) = cloned.as_object_mut() {
+                                obj.insert(
+                                    "data".to_string(),
+                                    Value::String(STANDARD.encode(&bytes)),
+                                );
+                            }
+                            out_blocks.push(cloned);
+                            inlined = true;
+                        }
+                    } else if tmp_path.exists() {
+                        fs::remove_file(&tmp_path).log_warn_if_err("e2ee_image_tmp_cleanup");
+                    }
                 }
                 if !inlined {
                     let name = block
@@ -901,7 +984,10 @@ fn materialize_effective_turn_attachments_blocking(
         }
     }
     turn.input_blocks = out_blocks;
-    turn
+    MaterializedTurn {
+        turn,
+        trusted_local_paths,
+    }
 }
 
 #[cfg(test)]
@@ -1479,13 +1565,15 @@ mod upload_attachment_tests {
         let effective = materialize_turn_async(
             Arc::clone(&deps),
             Arc::clone(&attachments),
+            None,
             &ws,
             &sid.0,
             &workdir,
             &turn,
             false,
         )
-        .await;
+        .await
+        .turn;
         let prompt_blocks =
             build_loro_prompt_blocks(&attachments, &ws, &sid.0, &effective, false, Some("u-1"))
                 .await
@@ -1509,5 +1597,211 @@ mod upload_attachment_tests {
             1,
             "downloaded cloud image must inline as ACP image block"
         );
+    }
+
+    #[tokio::test]
+    async fn e2ee_attachments_materialize_trusted_links_and_inlined_images_while_blocking_raw_crdt_local_paths()
+     {
+        use crate::loro_prompt_blocks::build_loro_prompt_blocks_with_trusted;
+
+        struct StubE2eeControl {
+            file_bytes: Vec<u8>,
+            image_bytes: Vec<u8>,
+        }
+
+        impl crate::LocalE2eeControlPort for StubE2eeControl {
+            fn handle_local_e2ee_pairing(
+                &self,
+                _payload: serde_json::Value,
+            ) -> lody_ports::PortResult<serde_json::Value> {
+                unreachable!()
+            }
+            fn handle_local_e2ee_reset_identity(
+                &self,
+                _payload: serde_json::Value,
+            ) -> lody_ports::PortResult<serde_json::Value> {
+                unreachable!()
+            }
+            fn pair_remote_machine_offer(
+                &self,
+                _offer_token: &str,
+                _json_output: bool,
+            ) -> lody_ports::PortResult<serde_json::Value> {
+                unreachable!()
+            }
+            fn download_encrypted_file(
+                &self,
+                _workspace_id: &str,
+                _session_id: &str,
+                manifest: &serde_json::Value,
+                dest_path: &std::path::Path,
+            ) -> lody_ports::PortResult<serde_json::Value> {
+                let rid = manifest
+                    .get("resourceId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let bytes = if rid == "res-img" {
+                    &self.image_bytes
+                } else {
+                    &self.file_bytes
+                };
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(dest_path, bytes).unwrap();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("workdir");
+        fs::create_dir_all(&workdir).expect("mkdir workdir");
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let mid = MachineId("m-e2ee".to_string());
+        let attachments: Arc<dyn SessionAttachmentPort> =
+            Arc::new(LocalSessionAttachmentStore::new(
+                mid.0.clone(),
+                dir.path().join("att"),
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+            ));
+        let deps = Arc::new(DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: dir.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(StubEngine),
+            history: Arc::new(StubHistory),
+            inbox: Arc::new(StubInbox),
+            projects: Arc::new(StubProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(StubDiff),
+            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(StubLauncher),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(StubWorktree),
+            backend: None,
+            clock,
+            ids,
+        });
+
+        let file_bytes = b"decrypted E2EE file payload".to_vec();
+        let file_sha = sha256_hex(&file_bytes);
+        let img_bytes = b"\x89PNG\r\n\x1a\nE2EE_IMG".to_vec();
+        let ctrl: Arc<dyn crate::LocalE2eeControlPort> = Arc::new(StubE2eeControl {
+            file_bytes: file_bytes.clone(),
+            image_bytes: img_bytes.clone(),
+        });
+
+        let ws = WorkspaceId("ws-e2ee".to_string());
+        let sid = SessionId("sess-e2ee".to_string());
+        let turn = LoroPendingUserTurn {
+            turn_id: "t-e2ee-1".to_string(),
+            user_id: Some("u-sender".to_string()),
+            prompt: String::new(),
+            input_blocks: vec![
+                json!({
+                    "type": "file",
+                    "fileId": "f-e2ee-1",
+                    "fileName": "secret.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": file_bytes.len(),
+                    "sha256": file_sha,
+                    "transport": "e2ee",
+                    "encryption": { "resourceId": "res-file", "parts": ["f-e2ee-1"] }
+                }),
+                json!({
+                    "type": "image",
+                    "imageId": "img-e2ee-1",
+                    "fileName": "pic.png",
+                    "mimeType": "image/png",
+                    "sizeBytes": img_bytes.len(),
+                    "transport": "e2ee",
+                    "encryption": { "resourceId": "res-img", "parts": ["img-e2ee-1"] }
+                }),
+            ],
+            mcp_server_ids: Vec::new(),
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+
+        let materialized = materialize_turn_async(
+            deps,
+            Arc::clone(&attachments) as Arc<dyn SessionAttachmentPort>,
+            Some(ctrl),
+            &ws,
+            &sid.0,
+            &workdir,
+            &turn,
+            true,
+        )
+        .await;
+        let blocks = build_loro_prompt_blocks_with_trusted(
+            &(attachments.clone() as Arc<dyn SessionAttachmentPort>),
+            &ws,
+            &sid.0,
+            &materialized.turn,
+            true,
+            Some("u-other-owner"),
+            &materialized.trusted_local_paths,
+        )
+        .await
+        .expect("e2ee attachment-only turn must succeed");
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, AcpPromptBlock::ResourceLink { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, AcpPromptBlock::Image { .. }))
+                .count(),
+            1
+        );
+
+        let spoofed_path = workdir.join("spoofed.txt");
+        fs::write(&spoofed_path, b"untrusted").unwrap();
+        let spoofed_turn = LoroPendingUserTurn {
+            input_blocks: vec![json!({
+                "type": "local_attachment",
+                "machineId": "m-e2ee",
+                "path": spoofed_path.to_string_lossy(),
+                "kind": "file",
+                "fileName": "spoofed.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 9
+            })],
+            ..turn
+        };
+        let err = build_loro_prompt_blocks_with_trusted(
+            &(attachments as Arc<dyn SessionAttachmentPort>),
+            &ws,
+            &sid.0,
+            &spoofed_turn,
+            true,
+            Some("u-other-owner"),
+            &materialized.trusted_local_paths,
+        )
+        .await
+        .expect_err("untrusted CRDT local_attachment must remain blocked in E2EE workspace");
+        assert_eq!(err.kind, lody_ports::PortErrorKind::Forbidden);
     }
 }

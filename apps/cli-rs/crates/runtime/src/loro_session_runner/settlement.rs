@@ -332,4 +332,33 @@ impl LoroSessionRunner {
             msg,
         ));
     }
+
+    pub(super) fn finish_prepare_start_failed(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+        assistant_id: &str,
+        reason: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) {
+        let (ownership_lost, archived) = {
+            let guard = slot.lock();
+            (guard.ownership_lost, guard.state.is_archived())
+        };
+        let settled_ids = take_settled_turn_ids(slot, turn_id);
+        if !ownership_lost && !archived {
+            for tid in &settled_ids {
+                self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
+            }
+        }
+        self.emit_turn_settlement(LoroTurnSettlement::failed(
+            workspace_id,
+            session_id,
+            settled_ids,
+            assistant_id,
+            reason,
+        ));
+        super::roost_steer::clear_slot_active_assistant_id(slot);
+    }
 }

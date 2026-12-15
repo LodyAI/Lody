@@ -161,6 +161,13 @@ export async function startFakeE2eeCloud(options: {
   durableStreamsUpstreamUrl?: string;
   enableStreamsWebSocket?: boolean;
   now?: () => number;
+  githubRepositories?: Array<{
+    id: number;
+    name: string;
+    private: boolean;
+    fullName: string;
+    defaultBranch: string | null;
+  }>;
   /** The test's authorized signer prepares the original future ledger record. */
   upgradeRecordForVersion?: (input: {
     requiredVersion: number;
@@ -204,6 +211,8 @@ export async function startFakeE2eeCloud(options: {
   const tokens = new Map<string, { device: string; expiresAt: number }>();
   const attachmentTokens = new Map<string, { device: string; expiresAt: number }>();
   const attachments = new Map<string, Buffer>();
+  const plaintextAttachmentHits: string[] = [];
+  let githubRepositories = options.githubRepositories ? [...options.githubRepositories] : [];
   const groups = new Map<string, { group: StageEpochGroupRequest['group']; committed: boolean }>();
   const sharing = new Map<string, E2eeMachineSharingVersion[]>();
   const pairings = new Map<
@@ -467,6 +476,12 @@ export async function startFakeE2eeCloud(options: {
         const url = new URL(req.url ?? '/', baseUrl);
         if (frame === undefined) {
           audit.scanRequest(req, url);
+          if (
+            /\/session-(files|images)\//.test(url.pathname) ||
+            url.pathname.startsWith('/api/attachments')
+          ) {
+            plaintextAttachmentHits.push(`${req.method ?? 'GET'} ${url.pathname}`);
+          }
           if (!/^\/api\/[^/]+\/sync$/.test(url.pathname)) return;
           controlSockets.add(req.socket);
           req.socket.once('close', () => controlSockets.delete(req.socket));
@@ -552,6 +567,12 @@ export async function startFakeE2eeCloud(options: {
           return json(200, { ok: true });
         }
         audit.scanRequest(req, url);
+        if (
+          /\/session-(files|images)\//.test(url.pathname) ||
+          url.pathname.startsWith('/api/attachments')
+        ) {
+          plaintextAttachmentHits.push(`${req.method ?? 'GET'} ${url.pathname}`);
+        }
         let convexPath = '';
         if (/^\/api\/(query|mutation|action)$/.test(url.pathname)) {
           try {
@@ -671,6 +692,12 @@ export async function startFakeE2eeCloud(options: {
           };
         }
         switch (path) {
+          case 'github:listWorkspaceRepositoriesForCliToken': {
+            const input = wire as { cliToken?: string; token?: string };
+            const tok = input.cliToken ?? input.token;
+            if (tok !== cliToken) return { valid: false, repositories: [] };
+            return { valid: true, repositories: githubRepositories };
+          }
           case 'e2eeWorkspaces:create': {
             const input = wire as E2eeWorkspaceCreateRequest;
             if (input.accountId !== userId || input.developerMode !== true)
@@ -922,6 +949,19 @@ export async function startFakeE2eeCloud(options: {
     registerCanary: audit.registerCanary,
     getViolations: audit.getViolations,
     listAttachments: () => [...attachments.keys()],
+    getAttachmentBytes: (fileId: string) => attachments.get(fileId),
+    getPlaintextAttachmentHits: () => [...plaintextAttachmentHits],
+    setGithubRepositories(
+      repos: Array<{
+        id: number;
+        name: string;
+        private: boolean;
+        fullName: string;
+        defaultBranch: string | null;
+      }>
+    ) {
+      githubRepositories = [...repos];
+    },
     holdNextRequest(pattern: string | RegExp, matchNumber = 1) {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {

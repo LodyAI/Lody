@@ -21,7 +21,8 @@ impl DaemonRuntime {
             self.permission_timeout,
             self.cancel_drain_timeout,
         )
-        .with_data_dir(self.project_catalog_data_dir.clone());
+        .with_data_dir(self.project_catalog_data_dir.clone())
+        .with_local_e2ee_control(Arc::clone(&self.local_e2ee_control));
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);

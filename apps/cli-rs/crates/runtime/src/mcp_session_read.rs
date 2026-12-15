@@ -1014,29 +1014,25 @@ impl DaemonRuntime {
         };
         let remote =
             !target_meta.machine_id.is_empty() && target_meta.machine_id != self.deps.machine_id.0;
-        if remote
-            && (!crate::remote_sync_runner::is_cloud_workspace_id(&workspace_id)
-                || !matches!(
-                    crate::invocation_context::effective_workspace_security_mode(
-                        self,
-                        &workspace_id
-                    ),
-                    lody_ports::WorkspaceSecurityMode::Plaintext
-                )
-                || !matches!(
-                    self.resolve_workspace_mode(&workspace_id),
-                    Ok(lody_ports::WorkspaceSecurityMode::Plaintext)
-                ))
-        {
-            return Ok(AppResponse::McpSessionCancel(
-                McpSessionCancelOutcome::Error {
-                    error: McpStructuredError::new(
-                        "UNSUPPORTED",
-                        "Remote session cancel requires a verified plaintext workspace mode",
-                        false,
-                    ),
-                },
-            ));
+        if remote {
+            if !crate::remote_sync_runner::is_cloud_workspace_id(&workspace_id) {
+                return Ok(AppResponse::McpSessionCancel(
+                    McpSessionCancelOutcome::Error {
+                        error: McpStructuredError::new(
+                            "UNSUPPORTED",
+                            "Remote session cancel requires a cloud or verified E2EE workspace",
+                            false,
+                        ),
+                    },
+                ));
+            }
+            if let Err(err) =
+                self.verify_remote_workspace_security_mode(&workspace_id, "Remote session cancel")
+            {
+                return Ok(AppResponse::McpSessionCancel(
+                    McpSessionCancelOutcome::Error { error: err },
+                ));
+            }
         }
         let requester_user_id =
             if remote && matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
@@ -1048,6 +1044,34 @@ impl DaemonRuntime {
                 )? {
                     Some(ctx) if !ctx.requester_user_id.trim().is_empty() => {
                         UserId(ctx.requester_user_id)
+                    }
+                    _ if matches!(
+                        self.resolve_workspace_mode(&workspace_id),
+                        Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+                    ) =>
+                    {
+                        match self
+                            .resolve_invoking_state(caller, &workspace_id, &caller_sid, true)
+                            .await
+                        {
+                            Ok((uid, ..)) if !uid.0.trim().is_empty() => uid,
+                            Ok(_) => {
+                                return Ok(AppResponse::McpSessionCancel(
+                                    McpSessionCancelOutcome::Error {
+                                        error: McpStructuredError::new(
+                                            "SESSION_NOT_ACTIVE",
+                                            "Remote cancellation requires an active turn",
+                                            false,
+                                        ),
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                return Ok(AppResponse::McpSessionCancel(
+                                    McpSessionCancelOutcome::Error { error: err },
+                                ));
+                            }
+                        }
                     }
                     _ => {
                         return Ok(AppResponse::McpSessionCancel(

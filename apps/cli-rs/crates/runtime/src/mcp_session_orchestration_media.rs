@@ -1168,10 +1168,77 @@ impl DaemonRuntime {
         if attachments.is_empty() {
             return Ok(Vec::new());
         }
+        let mode = self
+            .resolve_workspace_mode(workspace_id)
+            .map_err(map_port_err)?;
+        if let WorkspaceSecurityMode::Encrypted { genesis_hash } = &mode {
+            if is_remote {
+                self.verify_remote_workspace_security_mode(workspace_id, "Remote attachments")?;
+            } else if !self
+                .e2ee_gateway
+                .has_verified_workspace_trust(workspace_id, genesis_hash)
+            {
+                return Err(err_struct(
+                    "UNSUPPORTED",
+                    "Encrypted attachments require an unlocked, ledger-verified E2EE workspace",
+                    false,
+                ));
+            }
+            let Some(ctrl) = self.local_e2ee_control() else {
+                return Err(err_struct(
+                    "UNAVAILABLE",
+                    "E2EE attachment control is unavailable for encrypted workspace",
+                    false,
+                ));
+            };
+            if !ctrl.is_workspace_encrypted(&workspace_id.0) {
+                return Err(err_struct(
+                    "UNSUPPORTED",
+                    "E2EE controller is not encrypted for workspace",
+                    false,
+                ));
+            }
+            let ws = workspace_id.clone();
+            let sid = SessionId(target_session_id.to_string());
+            let items = attachments.to_vec();
+            return tokio::task::spawn_blocking(move || {
+                let mut blocks = Vec::with_capacity(items.len());
+                for item in &items {
+                    let kind = if item.is_image { "image" } else { "file" };
+                    let mut record = ctrl
+                        .upload_encrypted_file(
+                            &ws.0,
+                            &sid.0,
+                            kind,
+                            &item.resolved_path,
+                            &item.file_name,
+                            &item.mime_type,
+                        )
+                        .map_err(map_port_err)?;
+                    if let Some(obj) = record.as_object_mut() {
+                        obj.insert("storageSessionId".to_string(), json!(sid.0));
+                        if item.is_image {
+                            obj.insert("type".to_string(), json!("image"));
+                            if !obj.contains_key("imageId")
+                                && let Some(fid) = obj.get("fileId").cloned()
+                            {
+                                obj.insert("imageId".to_string(), fid);
+                            }
+                            obj.remove("fileId");
+                            obj.remove("textPreview");
+                            obj.remove("sha256");
+                        } else {
+                            obj.insert("type".to_string(), json!("file"));
+                        }
+                    }
+                    blocks.push(record);
+                }
+                Ok(blocks)
+            })
+            .await
+            .map_err(|e| err_struct("INTERNAL_ERROR", e.to_string(), false))?;
+        }
         if is_remote {
-            let mode = self
-                .resolve_workspace_mode(workspace_id)
-                .map_err(map_port_err)?;
             if !matches!(mode, WorkspaceSecurityMode::Plaintext) {
                 return Err(err_struct(
                     "UNSUPPORTED",
