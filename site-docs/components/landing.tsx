@@ -519,8 +519,8 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
             <Dispatch locale={locale} />
           </Feature>
-          <FeatureRail copy={t.workflow} language={language} />
           <Handoff locale={locale} language={language} />
+          <FeatureRail copy={t.workflow} language={language} />
           <AgentWorkflow locale={locale} />
         </div>
         <section className="landing-close">

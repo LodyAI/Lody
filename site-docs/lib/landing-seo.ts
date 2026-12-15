@@ -574,8 +574,8 @@ const META_DESCRIPTION_BY_LOCALE: Record<LandingSeoLocale, string> = {
 
 const PAGE_TITLE_BY_LOCALE: Record<LandingSeoLocale, string> = {
   en: 'Lody — One Workspace for All Your AI Coding Agents',
-  zh: 'Lody — 不同的 AI 编程 Agent，同一个工作区',
-  'zh-hant': 'Lody — 不同的 AI 程式設計 Agent，同一個工作區',
+  zh: 'Lody — 一个工作区，连接你的所有 AI 编程 Agent',
+  'zh-hant': 'Lody — 一個工作區，連結你所有的 AI 程式設計 Agent',
   ja: 'Lody — AI コーディングエージェントをひとつのワークスペースに',
   ko: 'Lody — 모든 AI 코딩 에이전트를 한 작업 공간에서',
   es: 'Lody — Un espacio para todos tus agentes de código con IA',

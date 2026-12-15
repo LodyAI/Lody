@@ -583,14 +583,17 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   }
 
   .landing-home[data-locale^='zh'] .landing-hero__title {
-    font-size: min(9.75vw, 52px);
+    font-size: min(7.2vw, 52px);
   }
 
   .landing-home[data-locale='ja'] .landing-hero__title {
     font-size: clamp(22px, 6.65vw, 42px);
   }
 
-  .landing-home[data-locale='es'] .landing-hero__title,
+  .landing-home[data-locale='es'] .landing-hero__title {
+    font-size: min(6.7vw, 48px);
+  }
+
   .landing-home[data-locale='fr'] .landing-hero__title,
   .landing-home[data-locale='ru'] .landing-hero__title {
     font-size: min(7.55vw, 48px);

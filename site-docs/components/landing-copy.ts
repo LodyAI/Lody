@@ -69,7 +69,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   en: {
     skipToContent: 'Skip to content',
     title: ['One workspace', 'for all your coding agents'],
-    lead: 'Use your existing subscription for Codex, Claude Code or Antigravity.\nRun agents on your own machines and hand\u00a0off live sessions to your team',
+    lead: 'Keep using your existing Codex, Claude\u00a0Code or Antigravity subscription.\nWork across your devices and share live sessions with your team.',
     acp: 'ACP agents',
     workspace:
       'A teammate asks for a save indicator after a Lody agent adds autosave and tests draft recovery.',
@@ -99,11 +99,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: 'See how agents collaborate',
     },
     team: {
-      link: 'Share a session with your team',
-      title: 'Pick up where a teammate left off',
-      body: 'Join a live session with the full chat and uncommitted changes in the same worktree',
-      session: 'Continue from your phone',
-      diff: 'Review each turn’s diff and comment on any line',
+      link: 'How session handoff works',
+      title: 'Start by sharing a conversation',
+      body: 'Want a second opinion? Send a read-only link so a teammate can see how you and your agent tracked down a bug',
+      session: 'Pick up the same session',
+      diff: 'With edit access, a teammate can review the diff on their phone and ask the agent to make changes',
       preview: {
         title: 'Point out a change',
         body: 'Click any element in the live preview to leave a note for the agent',
@@ -156,11 +156,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   zh: {
     skipToContent: '跳到正文',
-    title: ['不同的 Coding Agent', '同一个工作区'],
+    title: ['一个工作区', '连接你的所有 Coding Agent'],
     lead: [
-      'Codex、Claude Code、Antigravity，',
-      '原来的订阅都能继续使用，',
-      '在自己的机器上运行，',
+      '继续使用你已有的 Codex、',
+      'Claude\u00a0Code 或 Antigravity 订阅',
+      '在不同设备间无缝切换，',
       '随时与队友共享会话、接力开发',
     ],
     acp: 'ACP Agent',
@@ -191,11 +191,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: '了解 Agent 如何协作',
     },
     team: {
-      link: '了解会话分享',
-      title: '把会话交给队友',
-      body: '队友能看到完整对话，在同一工作树里接手未提交的改动',
-      session: '在手机上接着聊',
-      diff: '逐轮查看改动，直接在代码行上留言',
+      link: '了解如何交接会话',
+      title: '从分享一段对话开始',
+      body: '想听听队友的意见？发个只读链接，让对方看看你和 Agent 是怎么排查问题的',
+      session: '在同一个会话里接着做',
+      diff: '有编辑权限的队友可以在手机上查看改动，直接告诉 Agent 哪里还要改',
       preview: {
         title: '一起看运行中的页面',
         body: '点选页面元素，把批注发给 Agent',
@@ -245,12 +245,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   'zh-hant': {
     skipToContent: '跳至主要內容',
-    title: ['不同的 Coding Agent', '同一個工作區'],
+    title: ['一個工作區', '連結你所有的 Coding Agent'],
     lead: [
-      'Codex、Claude Code、Antigravity，',
-      '原來的訂閱都能繼續使用，',
-      '在自己的電腦上執行，',
-      '隨時與隊友分享對話、接力開發',
+      '沿用你現有的 Codex、',
+      'Claude\u00a0Code 或 Antigravity 訂閱',
+      '換台裝置也能繼續開發，',
+      '隨時與隊友共享工作階段、接手工作',
     ],
     acp: 'ACP Agent',
     workspace:
@@ -280,11 +280,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: '瞭解 Agent 如何協作',
     },
     team: {
-      link: '瞭解如何分享對話',
-      title: '讓隊友接手同一段對話',
-      body: '共用對話和工作樹，隊友能接手尚未提交的變更',
-      session: '在手機上接著聊',
-      diff: '逐輪檢視變更，直接在程式碼行上留言',
+      link: '瞭解如何交接工作階段',
+      title: '從分享一段對話開始',
+      body: '想聽聽隊友的意見？傳個唯讀連結，讓對方看看你和 Agent 是怎麼找出問題的',
+      session: '接手同一個工作階段',
+      diff: '有編輯權限的隊友可以在手機上檢視變更，直接告訴 Agent 哪裡還要改',
       preview: {
         title: '一起看執行中的網頁',
         body: '點選網頁元素，將註解傳給 Agent',
@@ -334,8 +334,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   ja: {
     skipToContent: 'メインコンテンツへスキップ',
-    title: ['コーディングエージェントを', 'ひとつの場所で'],
-    lead: '自分のマシンでエージェントを実行。チームメイトはスマホからでも進行中のセッションを引き継げます',
+    title: ['コーディングエージェントを', 'ひとつのワークスペースに'],
+    lead: 'Codex、Claude\u00a0Code、Antigravity の契約はそのまま。端末を切り替えて作業を続けたり、進行中のセッションをチームで共有したりできます',
     acp: 'ACP 対応',
     workspace:
       'Lody でエージェントが下書きの自動保存を実装し、復元を検証。チームメイトが保存済みの表示を提案しています。',
@@ -365,11 +365,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: 'エージェントの連携を見る',
     },
     team: {
-      link: 'セッションの共有方法',
-      title: '作業の続きはチームメンバーに',
-      body: '会話と作業ツリーを共有して、未コミットの変更も引き継げます',
-      session: 'スマホで会話を続ける',
-      diff: 'ターンごとの差分を確認し、行ごとにコメント',
+      link: 'セッションを引き継ぐ方法',
+      title: 'まずは会話を共有',
+      body: '誰かの意見を聞きたいときは、閲覧専用リンクでエージェントと一緒にバグの原因を探った過程を共有できます',
+      session: '同じセッションで作業を引き継ぐ',
+      diff: '編集権限があれば、スマホで差分を確認し、その場でエージェントに修正を依頼できます',
       preview: {
         title: 'プレビューを一緒に確認',
         body: '画面の要素を選び、コメントをエージェントに送信',
@@ -419,8 +419,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   ko: {
     skipToContent: '본문으로 건너뛰기',
-    title: ['코딩 에이전트를', '한 작업 공간에서'],
-    lead: '내 컴퓨터에서 에이전트를 실행하세요. 팀원이 어떤 기기에서든 진행 중인 세션을 이어받을 수 있어요',
+    title: ['모든 코딩 에이전트를', '한 작업 공간에서'],
+    lead: 'Codex, Claude\u00a0Code, Antigravity 구독을 그대로 사용하세요. 기기를 옮겨 가며 작업하고 진행 중인 세션을 팀원과 공유할 수 있어요',
     acp: 'ACP 에이전트',
     workspace:
       'Lody에서 에이전트가 초안 자동 저장과 복원 테스트를 마치자 팀원이 저장 상태 표시를 제안합니다.',
@@ -449,11 +449,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: '에이전트 협업 방식 보기',
     },
     team: {
-      link: '세션 공유 방법 보기',
-      title: '팀원이 하던 작업을 그대로 이어 가세요',
-      body: '대화와 작업 트리를 공유해 커밋 전 변경 사항까지 이어받으세요',
-      session: '휴대폰에서 대화 이어 가기',
-      diff: '턴마다 변경 사항을 보고 코드 줄에 댓글을 남기세요',
+      link: '세션 인계 방법',
+      title: '대화 공유부터 시작하세요',
+      body: '동료의 의견이 필요할 때 읽기 전용 링크를 보내세요. 에이전트와 함께 버그의 원인을 찾은 과정을 보여 줄 수 있어요',
+      session: '같은 세션에서 작업 이어받기',
+      diff: '편집 권한이 있는 팀원은 휴대폰에서 변경 사항을 확인하고 에이전트에게 수정을 요청할 수 있어요',
       preview: {
         title: '실시간 미리보기 함께 확인하기',
         body: '화면 요소를 선택해 에이전트에게 의견을 보내세요',
@@ -503,8 +503,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   es: {
     skipToContent: 'Ir al contenido principal',
-    title: ['Un solo espacio', 'para tus agentes de código'],
-    lead: 'Ejecuta agentes en tus equipos y pasa la sesión en curso a un compañero para que la continúe desde cualquier dispositivo',
+    title: ['Todos tus agentes de código', 'en un solo espacio'],
+    lead: 'Sigue usando tu suscripción a Codex, Claude\u00a0Code o Antigravity. Cambia de dispositivo y comparte sesiones en curso con tu equipo.',
     acp: 'agentes ACP',
     workspace:
       'En Lody, un agente añade el guardado automático y prueba la recuperación de borradores. Una compañera pide un indicador de guardado.',
@@ -534,11 +534,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: 'Ver cómo colaboran los agentes',
     },
     team: {
-      link: 'Cómo compartir una sesión',
-      title: 'Retoma el trabajo de un compañero',
-      body: 'Retoma la sesión con el chat y los cambios sin confirmar en el mismo árbol de trabajo',
-      session: 'Sigue desde el móvil',
-      diff: 'Revisa los cambios de cada turno y comenta cualquier línea',
+      link: 'Cómo pasar el relevo',
+      title: 'Empieza por compartir una conversación',
+      body: '¿Quieres una segunda opinión? Envía un enlace de solo lectura para mostrar cómo diste con el error junto a tu agente',
+      session: 'Retoma la misma sesión',
+      diff: 'Con permiso de edición, un compañero puede revisar los cambios desde el móvil y pedirle ajustes al agente',
       preview: {
         title: 'Revisad juntos la vista previa',
         body: 'Selecciona un elemento y envía tu comentario al agente',
@@ -600,8 +600,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   fr: {
     skipToContent: 'Aller au contenu principal',
-    title: ['Un seul espace', 'pour vos agents de code'],
-    lead: 'Lancez vos agents sur vos machines et passez le relais à un collègue en pleine session, sur n’importe quel appareil',
+    title: ['Tous vos agents de code', 'dans un seul espace'],
+    lead: 'Gardez votre abonnement à Codex, Claude\u00a0Code ou Antigravity. Passez d’un appareil à l’autre et partagez vos sessions en cours avec votre équipe.',
     acp: 'agents ACP',
     workspace:
       'Dans Lody, l’agent ajoute la sauvegarde automatique des brouillons et teste leur restauration. Une collègue propose un indicateur de sauvegarde.',
@@ -631,11 +631,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: 'Découvrir la collaboration entre agents',
     },
     team: {
-      link: 'Partager une session en équipe',
-      title: 'Passez le relais à votre équipe',
-      body: 'Reprenez la session avec la conversation et les changements non commités dans le même arbre de travail',
-      session: 'Continuez sur votre téléphone',
-      diff: 'Vérifiez chaque diff et commentez une ligne de code',
+      link: 'Comment passer le relais',
+      title: 'Commencez par partager une conversation',
+      body: 'Besoin d’un autre avis ? Envoyez un lien en lecture seule pour montrer à un collègue comment vous avez trouvé le bug avec votre agent',
+      session: 'Reprenez la même session',
+      diff: 'Avec les droits de modification, un collègue peut relire les changements sur son téléphone et demander des corrections à l’agent',
       preview: {
         title: 'Vérifiez ensemble l’aperçu en direct',
         body: 'Sélectionnez un élément et envoyez votre remarque à l’agent',
@@ -694,8 +694,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   ru: {
     skipToContent: 'Перейти к основному содержимому',
-    title: ['Ваши ИИ-агенты', 'в одном пространстве'],
-    lead: 'Запускайте агентов на своих компьютерах и передавайте сеанс коллеге, даже если у него под рукой только телефон',
+    title: ['Все агенты для кода', 'в одном пространстве'],
+    lead: 'Используйте свою подписку на Codex, Claude\u00a0Code или Antigravity. Работайте на разных устройствах и делитесь активными сеансами с командой.',
     acp: 'агенты ACP',
     workspace:
       'В Lody агент добавил автосохранение и проверил восстановление черновика. Коллега предлагает показывать статус сохранения.',
@@ -724,11 +724,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       link: 'Как агенты работают вместе',
     },
     team: {
-      link: 'Как поделиться сессией',
-      title: 'Передайте работу коллеге',
-      body: 'Продолжайте сеанс с историей диалога и всеми изменениями в том же рабочем дереве',
-      session: 'Продолжайте с телефона',
-      diff: 'Проверяйте изменения за каждый ход и комментируйте строки',
+      link: 'Как передать сеанс коллеге',
+      title: 'Поделитесь разговором с агентом',
+      body: 'Нужен взгляд со стороны? Отправьте коллеге ссылку только для чтения, чтобы показать, как вы с агентом нашли ошибку',
+      session: 'Продолжайте в том же сеансе',
+      diff: 'С правами на редактирование коллега может проверить изменения на телефоне и попросить агента внести правки',
       preview: {
         title: 'Проверьте страницу вместе',
         body: 'Выберите элемент страницы и отправьте замечание агенту',
