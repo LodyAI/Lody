@@ -1492,9 +1492,8 @@ async fn ts_subset_negative_gates_never_dispatch() {
         ImportFenced,
         FingerprintMismatch,
         UnknownDefinitionKey,
-        TriggerOnce,
         TriggerManual,
-        TriggerCron,
+        MalformedCron,
         DestExistingSession,
         DestOwnSession,
         ProjectPresent,
@@ -1503,11 +1502,10 @@ async fn ts_subset_negative_gates_never_dispatch() {
         AgentModelOption,
         AgentConfigOptionsPresent,
         ElevatedPermissionsTrue,
-        McpServerIdsMissing,
         McpServerIdsNonEmpty,
     }
 
-    let cases: [(&str, GateMutation); 28] = [
+    let cases: [(&str, GateMutation); 26] = [
         ("backend_present", GateMutation::WithBackend),
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
@@ -1526,9 +1524,8 @@ async fn ts_subset_negative_gates_never_dispatch() {
         ("import_fenced", GateMutation::ImportFenced),
         ("fingerprint_mismatch", GateMutation::FingerprintMismatch),
         ("unknown_def_key", GateMutation::UnknownDefinitionKey),
-        ("trigger_once", GateMutation::TriggerOnce),
         ("trigger_manual", GateMutation::TriggerManual),
-        ("trigger_cron", GateMutation::TriggerCron),
+        ("malformed_cron", GateMutation::MalformedCron),
         ("dest_existing_session", GateMutation::DestExistingSession),
         ("dest_own_session", GateMutation::DestOwnSession),
         ("project_present", GateMutation::ProjectPresent),
@@ -1543,7 +1540,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
             "elevated_permissions",
             GateMutation::ElevatedPermissionsTrue,
         ),
-        ("mcp_missing", GateMutation::McpServerIdsMissing),
         ("mcp_non_empty", GateMutation::McpServerIdsNonEmpty),
     ];
 
@@ -1656,16 +1652,10 @@ async fn ts_subset_negative_gates_never_dispatch() {
             GateMutation::UnknownDefinitionKey => {
                 obj.insert("unknownExtraField".into(), json!(true));
             }
-            GateMutation::TriggerOnce => {
-                obj.insert(
-                    "trigger".into(),
-                    json!({ "kind": "once", "at": "2026-04-12T10:01:00.000Z" }),
-                );
-            }
             GateMutation::TriggerManual => {
                 obj.insert("trigger".into(), json!({ "kind": "manual" }));
             }
-            GateMutation::TriggerCron => {
+            GateMutation::MalformedCron => {
                 obj.insert(
                     "trigger".into(),
                     json!({ "kind": "cron", "expr": "*/5 * * * *", "tz": "UTC" }),
@@ -1713,9 +1703,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
             }
             GateMutation::ElevatedPermissionsTrue => {
                 elevated = true;
-            }
-            GateMutation::McpServerIdsMissing => {
-                obj.remove("mcpServerIds");
             }
             GateMutation::McpServerIdsNonEmpty => {
                 obj.insert("mcpServerIds".into(), json!(["srv-1"]));

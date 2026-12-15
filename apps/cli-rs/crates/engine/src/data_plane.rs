@@ -1301,15 +1301,21 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 .filter(Value::is_object)
                 .unwrap_or_else(|| json!({}));
             if !is_acp_identity(&next["cliType"], &next["agentType"]) {
-                let config = self
+                let config = match self
                     .read_agent_config(workspace_id, machine_id, config_id)?
                     .filter(|config| is_acp_identity(&config["cliType"], &config["agentType"]))
-                    .ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "ACP auth methods require an agent config with cliType and agentType",
-                        )
-                    })?;
+                {
+                    Some(config) => config,
+                    None => self
+                        .read_provider_config(workspace_id, machine_id, config_id)?
+                        .filter(|config| is_acp_identity(&config["cliType"], &config["agentType"]))
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::InvalidInput,
+                                "ACP auth methods require an agent config with cliType and agentType",
+                            )
+                        })?,
+                };
                 next["cliType"] = config["cliType"].clone();
                 next["agentType"] = config["agentType"].clone();
             }
@@ -1478,7 +1484,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
             mutation,
             None,
         )?;
-        if is_roost && !matches!(mutation, LoroSessionDocMutation::EnqueueMqMessage { .. }) {
+        if is_roost
+            && !matches!(
+                mutation,
+                LoroSessionDocMutation::EnqueueMqMessage { .. }
+                    | LoroSessionDocMutation::WithdrawMqMessage { .. }
+            )
+        {
             self.notify_push_sink(
                 &workspace_id.0,
                 DataPlaneRoom::RoostStream {

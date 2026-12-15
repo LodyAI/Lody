@@ -90,11 +90,14 @@ impl Drop for DrainActiveGuard {
 
 pub(crate) struct InFlightTurnGuard {
     pub slot: Arc<Mutex<SessionSlot>>,
+    pub session_id: String,
 }
 
 impl Drop for InFlightTurnGuard {
     fn drop(&mut self) {
-        self.slot.lock().in_flight_turn_id = None;
+        let mut guard = self.slot.lock();
+        guard.in_flight_turn_id = None;
+        guard.sync_work_hold(&self.session_id);
     }
 }
 
@@ -127,6 +130,8 @@ pub(crate) struct SessionSlot {
     pub resolved_workdir: Option<PathBuf>,
     pub cancel_drain_deadline_ms: Option<u64>,
     pub turn_input_configs: BTreeMap<String, Value>,
+    pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
+    pub active_work_hold_id: Option<String>,
 }
 
 impl SessionSlot {
@@ -169,6 +174,43 @@ impl SessionSlot {
             resolved_workdir: None,
             cancel_drain_deadline_ms: None,
             turn_input_configs: BTreeMap::new(),
+            tonbo_hold: None,
+            active_work_hold_id: None,
+        }
+    }
+
+    pub(crate) fn set_tonbo_hold(&mut self, hold: Arc<crate::tonbo_hold::TonboHoldManager>) {
+        self.tonbo_hold = Some(hold);
+    }
+
+    pub(crate) fn sync_work_hold(&mut self, session_id: &str) {
+        let Some(hold) = self.tonbo_hold.as_ref() else {
+            return;
+        };
+        let desired = match &self.state.phase {
+            SessionPhase::Preparing { invocation, .. }
+            | SessionPhase::Settling { invocation, .. } => {
+                Some(format!("turn:{session_id}:{}", invocation.turn_id))
+            }
+            SessionPhase::Running(running) => running
+                .pending_permissions
+                .is_empty()
+                .then(|| format!("turn:{session_id}:{}", running.invocation.turn_id)),
+            SessionPhase::Idle { .. } | SessionPhase::Archived => self
+                .in_flight_turn_id
+                .as_ref()
+                .filter(|_| !self.state.is_archived() && !self.ownership_lost)
+                .map(|tid| format!("turn:{session_id}:{tid}")),
+        };
+        if self.active_work_hold_id == desired {
+            return;
+        }
+        if let Some(prev) = self.active_work_hold_id.take() {
+            hold.end_work(&prev);
+        }
+        if let Some(next) = desired {
+            hold.begin_work(next.clone());
+            self.active_work_hold_id = Some(next);
         }
     }
 
@@ -187,7 +229,17 @@ impl SessionSlot {
         }
         self.cancel_drain_deadline_ms
     }
+}
 
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        if let (Some(hold), Some(id)) = (&self.tonbo_hold, self.active_work_hold_id.take()) {
+            hold.end_work(&id);
+        }
+    }
+}
+
+impl SessionSlot {
     pub(crate) fn set_drain_active(&mut self, active: bool) {
         self.drain_active = active;
         self.drain_active_tx.send_replace(active);

@@ -544,10 +544,13 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                rt_clone
-                    .deliver_operation_receipts(&ws_clone)
-                    .await
-                    .log_warn_if_err("inbox.deliver_operation_receipts");
+                let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
+                    Ok(next) => next,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("inbox.deliver_operation_receipts");
+                        None
+                    }
+                };
                 let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
                     .await
                     .ok()
@@ -571,6 +574,22 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
+                let auto_scope = AutomationWorkspaceScope {
+                    machine_id: rt_clone.deps.machine_id.clone(),
+                    workspace_id: ws_clone.clone(),
+                };
+                let mut active_pr_sessions = rt_clone
+                    .deps
+                    .automation_store
+                    .wants_read_sessions(&auto_scope, "github.pullRequests")
+                    .unwrap_or_default();
+                if let Ok(wf_sessions) = rt_clone
+                    .deps
+                    .automation_store
+                    .wants_read_sessions(&auto_scope, "github.workflowRuns")
+                {
+                    active_pr_sessions.extend(wf_sessions);
+                }
                 let pr_targets: Vec<PrPollTargetSpec> = rt_clone
                     .deps
                     .engine
@@ -582,6 +601,11 @@ pub(crate) fn spawn_workspace_supervisor(
                         let ws_id = ws_clone.clone();
                         let sid = m.session_id.clone();
                         let scope_key = format!("{}:{}", ws_clone.0, m.owner_user_id.0);
+                        let interval_ms = if active_pr_sessions.contains(&sid) {
+                            15_000
+                        } else {
+                            60_000
+                        };
                         m.linked_pull_requests
                             .into_iter()
                             .filter(|pr| !pr.url.trim().is_empty())
@@ -590,7 +614,7 @@ pub(crate) fn spawn_workspace_supervisor(
                                 session_id: sid.clone(),
                                 pr_url: pr.url,
                                 scope_key: scope_key.clone(),
-                                interval_ms: 60_000,
+                                interval_ms,
                                 token: None,
                             })
                     })
@@ -606,7 +630,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [remote_next, sched_next, auto_next, pr_next]
+                let combined = [remote_next, inbox_next, sched_next, auto_next, pr_next]
                     .into_iter()
                     .flatten()
                     .min();
@@ -784,6 +808,7 @@ impl DaemonRuntime {
         expected_turn_id: Option<&str>,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        self.tonbo_hold.mark_activity("rpc:session/steer");
         let fut =
             self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

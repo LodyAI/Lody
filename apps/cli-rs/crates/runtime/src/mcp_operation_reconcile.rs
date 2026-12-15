@@ -664,10 +664,12 @@ impl DaemonRuntime {
             .is_some_and(|o| o.state == OperationState::Finished)
         {
             self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
-            if !decision.standalone
-                && let Some(runner) = &self.loro_runner
-            {
-                runner.schedule_session_drain(ws, op.requester_session_id.clone());
+            crate::mcp_session_orchestration::notify_wait_operation(
+                &op.requester_session_id,
+                &op.operation_id,
+            );
+            if !decision.standalone {
+                self.wake_workspace_supervisor(&ws);
             }
         }
         settled_out

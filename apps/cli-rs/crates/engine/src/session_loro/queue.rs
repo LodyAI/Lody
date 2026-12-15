@@ -247,8 +247,40 @@ fn build_queued_user_entry(item: &Value, turn_id: &str, timestamp: &str) -> Valu
     }
     map.insert("fileDiff".to_string(), json!([]));
     let mut entry = Value::Object(map);
-    append_json_streaming_text(&mut entry, "text", task);
+    if let Some(items) = queued_turn_items_with_attachments(task, item.get("acpSessionConfig")) {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("items".to_string(), Value::Array(items));
+        }
+    } else {
+        append_json_streaming_text(&mut entry, "text", task);
+    }
     entry
+}
+
+fn queued_turn_items_with_attachments(
+    task: &str,
+    acp_session_config: Option<&Value>,
+) -> Option<Vec<Value>> {
+    let blocks = acp_session_config?.get("inputBlocks")?.as_array()?;
+    let attachments: Vec<Value> = blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("image" | "file")
+            )
+        })
+        .cloned()
+        .collect();
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(attachments.len() + 1);
+    if !task.trim().is_empty() {
+        items.push(json!({ "type": "text", "text": task }));
+    }
+    items.extend(attachments);
+    Some(items)
 }
 
 fn append_loro_history_entry(
@@ -288,7 +320,13 @@ fn append_loro_history_entry(
     }
     map.insert_container("fileDiff", LoroList::new())
         .map_err(map_loro_err)?;
-    append_streaming_text_item(&map, "text", task)
+    if let Some(items) = queued_turn_items_with_attachments(task, item.get("acpSessionConfig")) {
+        map.insert("items", json_to_loro_value(&Value::Array(items)))
+            .map_err(map_loro_err)?;
+        Ok(())
+    } else {
+        append_streaming_text_item(&map, "text", task)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

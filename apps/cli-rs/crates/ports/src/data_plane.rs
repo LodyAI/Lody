@@ -1067,6 +1067,10 @@ pub enum LoroSessionDocMutation {
     EnqueueMqMessage {
         item: Value,
     },
+    WithdrawMqMessage {
+        operation_id: String,
+        turn_id: String,
+    },
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,
     },

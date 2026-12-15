@@ -234,10 +234,13 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
         let gap = (total_count > runs.len() as u64)
             .then(|| format!("truncated:{}/{}", runs.len(), total_count));
         let now_ms = self.clock.now_epoch_ms().as_i64();
+        let runs_json = serde_json::to_string(&runs).unwrap_or_default();
+        let revision =
+            lody_kernel::automation_identity(&[head_sha, gap.as_deref().unwrap_or(""), &runs_json]);
         Ok(GithubWorkflowRunsSnapshot {
             repository: repository.to_string(),
             head_sha: head_sha.to_string(),
-            revision: format!("{head_sha}:{now_ms}"),
+            revision,
             gap,
             runs,
             observed_at_ms: now_ms,

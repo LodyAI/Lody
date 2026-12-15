@@ -2801,7 +2801,10 @@ export async function startMobileSelfhostServer(
 }
 
 async function runCli() {
+  const rawArgs = process.argv.slice(2);
+  const cliArgs = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
   const { values } = parseArgs({
+    args: cliArgs,
     options: {
       port: { type: 'string', default: String(DEFAULT_PORT) },
       host: { type: 'string', default: DEFAULT_HOST },

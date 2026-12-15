@@ -238,9 +238,11 @@ impl CloudCoordinator {
             let deadline = tokio::time::sleep(std::time::Duration::from_secs(if auth_start {
                 295
             } else {
-                180
+                // Allow cold npx startup (ACP_COLD_NPX_INIT_TIMEOUT = 300s) to finish cleanly.
+                310
             }));
             tokio::pin!(deadline);
+            let mut authenticated = false;
             loop {
                 let ev = tokio::select! {
                     _=provider_link.cancel.cancelled()=>None,
@@ -250,6 +252,7 @@ impl CloudCoordinator {
                 let Some(mut event) = ev else {
                     drop(rx);
                     if auth_start
+                        && !authenticated
                         && let (Some(check), Some(id)) =
                             (owner.ctx.provider_check.clone(), local_login)
                     {
@@ -267,7 +270,12 @@ impl CloudCoordinator {
                         if let Some(object) = response.as_object_mut() {
                             object.remove("result");
                         }
-                        response["error"] = json!({"code":"request_failed","message":"Provider operation timed out"});
+                        let message = if authenticated {
+                            "Authentication succeeded, but capability verification timed out"
+                        } else {
+                            "Provider operation timed out"
+                        };
+                        response["error"] = json!({"code":"request_failed","message":message});
                         owner
                             .send_provider_result(&provider_link, &reply, &response)
                             .await;
@@ -275,6 +283,7 @@ impl CloudCoordinator {
                     return;
                 };
                 if auth_start && event["status"] == "authenticated" {
+                    authenticated = true;
                     let refresh = tokio::time::sleep(std::time::Duration::from_secs(60));
                     if refresh.deadline() < deadline.deadline() {
                         deadline.set(refresh);
@@ -307,7 +316,11 @@ impl CloudCoordinator {
                     result["requestId"] = request_id
                 }
                 let publish = result["type"] == "machine/acp-capabilities-refresh_response"
-                    || result["capabilitiesRefreshed"] == true;
+                    || result["capabilitiesRefreshed"] == true
+                    || (result["authRequired"] == true
+                        && result["authMethods"]
+                            .as_array()
+                            .is_some_and(|methods| !methods.is_empty()));
                 if auth_start
                     && result["disposition"] == "authenticated"
                     && let Some(attempt) = attempt.filter(Value::is_number)

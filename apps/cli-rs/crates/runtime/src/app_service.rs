@@ -224,6 +224,7 @@ impl ApplicationService for DaemonRuntime {
         session_id: &SessionId,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
+        self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
         if let Some(runner) = &self.loro_runner {
             return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
         }
@@ -401,6 +402,8 @@ impl ApplicationService for DaemonRuntime {
         method: &str,
         params: serde_json::Value,
     ) -> PortResult<serde_json::Value> {
+        let _hold = self.tonbo_hold.enter_work(format!("preview:{method}"));
+        self.tonbo_hold.mark_activity("web-preview");
         self.request_preview(caller, ws, method, params)
     }
 

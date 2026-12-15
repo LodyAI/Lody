@@ -37,6 +37,33 @@ pub(crate) fn notify_supervisor_wake(
     }
 }
 
+pub(crate) struct DrainSupervisorWakeGuard {
+    supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
+    workspace_id: WorkspaceId,
+    pub ran_any_turn: bool,
+}
+
+impl DrainSupervisorWakeGuard {
+    pub(crate) fn new(
+        supervisor_wake: &Arc<RwLock<Option<SupervisorWakeCallback>>>,
+        workspace_id: &WorkspaceId,
+    ) -> Self {
+        Self {
+            supervisor_wake: Arc::clone(supervisor_wake),
+            workspace_id: workspace_id.clone(),
+            ran_any_turn: false,
+        }
+    }
+}
+
+impl Drop for DrainSupervisorWakeGuard {
+    fn drop(&mut self) {
+        if self.ran_any_turn {
+            notify_supervisor_wake(&self.supervisor_wake, &self.workspace_id);
+        }
+    }
+}
+
 pub(crate) fn collect_active_session_ids(
     slots: &Mutex<SessionSlotMap>,
     now_ms: u64,
@@ -45,11 +72,33 @@ pub(crate) fn collect_active_session_ids(
     let mut active = Vec::new();
     for ((_, sid), slot) in &*map {
         let guard = slot.lock();
-        if guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms) {
+        if guard.in_flight_turn_id.is_some()
+            || guard.state.is_busy()
+            || guard.state.has_live_out_of_turn_work(now_ms)
+        {
             active.push(sid.clone());
         }
     }
     active
+}
+
+pub(crate) fn collect_busy_or_draining_session_ids(
+    slots: &Mutex<SessionSlotMap>,
+    now_ms: u64,
+) -> Vec<String> {
+    let map = slots.lock();
+    let mut busy = Vec::new();
+    for ((_, sid), slot) in &*map {
+        let guard = slot.lock();
+        if guard.drain_active
+            || guard.in_flight_turn_id.is_some()
+            || guard.state.is_busy()
+            || guard.state.has_live_out_of_turn_work(now_ms)
+        {
+            busy.push(sid.clone());
+        }
+    }
+    busy
 }
 
 /// Serializes Meta-room reconciliation per workspace and tracks once-per-workspace

@@ -1,7 +1,7 @@
 use crate::DaemonRuntime;
 use lody_app::{UserId, WorkspaceId};
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, MachineAccessCheck, MachineAccessDecision,
+    DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
     PURE_LOCAL_FORBIDDEN_FILES, RemoteRoomConnectionSyncStatus, StorageLeaseMode,
     TsExecutableSchedule, WorkspaceSecurityMode, has_e2ee_catalog_evidence,
     pure_local_catalog_owner,
@@ -534,6 +534,7 @@ pub(crate) async fn verify_connected_schedule_member_access(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     owner_user_id: &UserId,
+    local_project_id: Option<LocalProjectId>,
 ) -> bool {
     let Some(backend) = runtime.deps.backend.as_ref().map(Arc::clone) else {
         return false;
@@ -545,7 +546,7 @@ pub(crate) async fn verify_connected_schedule_member_access(
         workspace_id: workspace_id.clone(),
         requester_user_id: owner_user_id.clone(),
         machine_id: Some(runtime.deps.machine_id.clone()),
-        local_project_id: None,
+        local_project_id,
     };
     let res =
         tokio::task::spawn_blocking(move || backend.control_plane().verify_machine_access(&check))
