@@ -1273,7 +1273,6 @@ export class LodyFleet {
       ...this.failedStartWorkspaceIds,
     ]);
 
-    // Remove workspaces no longer present.
     for (const workspaceId of prevIds) {
       if (nextIds.has(workspaceId)) continue;
       this.waitingForPairing.delete(workspaceId);

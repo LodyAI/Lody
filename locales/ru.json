@@ -5143,6 +5143,7 @@
   "commands.session.focusInput": "Перевести фокус на поле ввода",
   "commands.session.saveCurrentFile": "Сохранить текущий файл",
   "commands.session.toggleExplorerSidebar": "Показать или скрыть панель файлов и изменений",
+  "commands.session.togglePlan": "Переключить режим плана",
   "commands.session.copyCurrentBranch": "Скопировать текущую ветку",
   "commands.session.copyUrl": "Скопировать текущий URL",
   "commands.session.renameCurrent": "Переименовать текущий чат",

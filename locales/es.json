@@ -5141,6 +5141,7 @@
   "commands.session.focusInput": "Enfocar entrada actual",
   "commands.session.saveCurrentFile": "Guardar archivo actual",
   "commands.session.toggleExplorerSidebar": "Alternar barra lateral de archivos y cambios",
+  "commands.session.togglePlan": "Alternar modo Plan",
   "commands.session.copyCurrentBranch": "Copiar rama actual",
   "commands.session.copyUrl": "Copiar URL actual",
   "commands.session.renameCurrent": "Renombrar chat actual",

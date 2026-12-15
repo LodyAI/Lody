@@ -5140,6 +5140,7 @@
   "commands.session.focusInput": "현재 입력창에 포커스",
   "commands.session.saveCurrentFile": "현재 파일 저장",
   "commands.session.toggleExplorerSidebar": "파일 및 변경 사항 사이드바 전환",
+  "commands.session.togglePlan": "플랜 모드 전환",
   "commands.session.copyCurrentBranch": "현재 브랜치 복사",
   "commands.session.copyUrl": "현재 URL 복사",
   "commands.session.renameCurrent": "현재 채팅 이름 변경",

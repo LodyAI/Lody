@@ -5141,6 +5141,7 @@
   "commands.session.focusInput": "Activer la zone de saisie actuelle",
   "commands.session.saveCurrentFile": "Enregistrer le fichier actuel",
   "commands.session.toggleExplorerSidebar": "Afficher/masquer le panneau Fichiers et modifications",
+  "commands.session.togglePlan": "Activer/désactiver le mode Plan",
   "commands.session.copyCurrentBranch": "Copier la branche actuelle",
   "commands.session.copyUrl": "Copier l'URL actuelle",
   "commands.session.renameCurrent": "Renommer la discussion actuelle",

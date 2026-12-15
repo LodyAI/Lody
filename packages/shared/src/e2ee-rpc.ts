@@ -55,6 +55,11 @@ export type E2eeRpcPolicy = {
   readonly lane: 'read' | 'write';
   readonly scope: 'machine' | 'session-read' | 'session' | 'project';
   readonly remoteControl?: true;
+  /**
+   * Machine owner's own membership only — Sorbet stores and host settings are
+   * the owner's: a shared member never reads its credential catalog or rewrites
+   * its host defaults, whatever the lane.
+   */
   readonly ownerOnly?: true;
 };
 const machineRead = { lane: 'read', scope: 'machine' } as const;
@@ -106,8 +111,6 @@ export const E2EE_RPC_POLICIES = {
   'session/preview-status': { lane: 'write', scope: 'session' },
   'machine/acp-interaction': machineWrite,
   'machine/agent-config': machineWrite,
-  // Sorbet stores and host settings are the machine owner's: a shared member never
-  // reads its credential catalog or rewrites its host defaults.
   'sorbet/credentials-list': { ...machineWrite, ownerOnly: true },
   'sorbet/credentials-logout': { ...machineWrite, ownerOnly: true },
   'sorbet/providers-list': { ...machineWrite, ownerOnly: true },

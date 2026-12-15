@@ -5372,6 +5372,7 @@
   "commands.session.focusInput": "聚焦目前輸入框",
   "commands.session.saveCurrentFile": "儲存目前檔案",
   "commands.session.toggleExplorerSidebar": "切換檔案與變更側邊欄",
+  "commands.session.togglePlan": "切換計畫模式",
   "commands.session.copyCurrentBranch": "複製目前分支",
   "commands.session.copyUrl": "複製目前 URL",
   "commands.session.renameCurrent": "重新命名目前對話",

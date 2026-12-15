@@ -5375,6 +5375,7 @@
   "commands.session.focusInput": "Focus Current Input",
   "commands.session.saveCurrentFile": "Save Current File",
   "commands.session.toggleExplorerSidebar": "Toggle Files and Changes Sidebar",
+  "commands.session.togglePlan": "Toggle Plan Mode",
   "commands.session.copyCurrentBranch": "Copy Current Branch",
   "commands.session.copyUrl": "Copy Current URL",
   "commands.session.renameCurrent": "Rename Current Chat",

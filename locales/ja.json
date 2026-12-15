@@ -5140,6 +5140,7 @@
   "commands.session.focusInput": "現在の入力欄にフォーカス",
   "commands.session.saveCurrentFile": "現在のファイルを保存",
   "commands.session.toggleExplorerSidebar": "ファイルと変更のサイドバーを切り替え",
+  "commands.session.togglePlan": "プランモードを切り替え",
   "commands.session.copyCurrentBranch": "現在のブランチをコピー",
   "commands.session.copyUrl": "現在の URL をコピー",
   "commands.session.renameCurrent": "現在のチャット名を変更",

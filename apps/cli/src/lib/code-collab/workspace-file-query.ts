@@ -297,8 +297,7 @@ async function listPathsByWalk(
           }
           paths.push(rel);
         } catch {
-          // Skip dangling or unreadable symlinks.
-        }
+            }
       }
     }
   }

@@ -95,8 +95,7 @@ export interface ProcNetTcpQuery {
  */
 export function findPeerUidInProcNetTcp(content: string, query: ProcNetTcpQuery): number | null {
   const lines = content.split('\n');
-  // Skip the header line.
-  for (let i = 1; i < lines.length; i++) {
+    for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
     // Format: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid ...

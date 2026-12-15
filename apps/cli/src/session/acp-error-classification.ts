@@ -310,10 +310,8 @@ export const extractCapacityResetAt = (error: unknown): string | undefined => {
   return parseFailureResetAt(text, Date.now());
 };
 export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedReason => {
-  // Balance/quota exhaustion evidence outranks the auth copy it is often
-  // wrapped in (observed: DeepSeek reports an empty balance through generic
-  // 401/429 text), because the remedy differs: signing in again cannot refill
-  // credits, and waiting out a quota window is not an overload retry.
+  // Balance/quota evidence outranks the auth copy it is often wrapped in (DeepSeek reports
+  // an empty balance through generic 401/429 text): signing in again cannot refill credits.
   if (isBillingExhaustedACPError(error)) {
     return 'acp_billing_exhausted';
   }
@@ -322,9 +320,8 @@ export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedRea
   }
   switch (error.code) {
     case ACP_ERROR_CODES.INTERNAL_ERROR:
-      // Some ACP adapters wrap a stale JSON-RPC transport as "-32603 Internal error".
-      // Treat known transport-disposal text as a recoverable agent disconnect instead
-      // of surfacing a generic "Agent internal error" to users.
+      // Some adapters wrap a stale JSON-RPC transport as "-32603 Internal error"; treat
+      // transport-disposal text as a recoverable disconnect, not a generic "Agent internal error".
       if (isAgentDisconnectedError(error) || isAcpSessionNotFoundError(error)) {
         return 'agent_disconnected';
       }
@@ -372,9 +369,8 @@ export const shouldTerminateOnACPError = (
     return false;
   }
   if (failureReason === 'acp_quota_exhausted' || failureReason === 'acp_billing_exhausted') {
-    // The process is healthy: the provider refused the request. After a top-up
-    // or the quota reset the same session continues, so killing the agent would
-    // only discard its context.
+    // The process is healthy; the provider refused. After a top-up or quota reset the same
+    // session continues, so killing the agent would only discard its context.
     return false;
   }
   return error.code === ACP_ERROR_CODES.INTERNAL_ERROR;

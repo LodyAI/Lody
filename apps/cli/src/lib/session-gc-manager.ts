@@ -666,7 +666,6 @@ export class SessionGCManager {
         continue;
       }
 
-      // Skip sessions with no idle time (just created)
       if (idleMs === 0) {
         continue;
       }
