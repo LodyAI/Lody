@@ -5,7 +5,7 @@ use crate::execution::{CustomCommandSpec, LocalProjectGitSummary};
 use crate::identity::{LocalProjectId, MachineId, SessionId, TurnId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1133,6 +1133,30 @@ pub trait AutomationStorePort: Send + Sync {
         Ok(Vec::new())
     }
     fn erase_workspace_store(&self, scope: &AutomationWorkspaceScope) -> PortResult<()>;
+    fn wants_read_sessions(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _resource: &str,
+    ) -> PortResult<HashSet<SessionId>> {
+        Ok(HashSet::new())
+    }
+    fn invalidate_reads(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _resource: &str,
+        _session_id: &SessionId,
+        _now_ms: i64,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
+    fn wake_session_blocked(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &SessionId,
+        _now_ms: i64,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
     fn has_pending_supervisor_work(
         &self,
         _scope: &AutomationWorkspaceScope,

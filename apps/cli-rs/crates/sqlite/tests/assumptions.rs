@@ -3126,3 +3126,251 @@ fn erase_workspace_automation_store_is_idempotent_on_missing_and_surfaces_real_e
     );
     assert!(db_path.exists(), "blocking directory remains observable");
 }
+
+#[test]
+fn sqlite_automation_fast_exit_failure_outcome_inflight_cancel_and_read_invalidation() {
+    use lody_ports::{
+        AutomationMatchResult, AutomationReceiptPatch, AutomationReceiptState,
+        AutomationRegistrationInput, AutomationRunExit, AutomationRunInput, AutomationRunOutcome,
+        AutomationStorePort, AutomationWaitCompletion, AutomationWaitState,
+        AutomationWorkspaceScope, TurnId,
+    };
+    use lody_sqlite::SqliteAutomationStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_auto_parity");
+    let store = SqliteAutomationStore::new(layout);
+    let scope = AutomationWorkspaceScope {
+        machine_id: MachineId("mach_auto_parity".to_string()),
+        workspace_id: WorkspaceId("ws-auto-parity".to_string()),
+    };
+    let sid = SessionId("00000000-0000-4000-8000-000000000901".to_string());
+    let uid = UserId("u_parity".to_string());
+
+    // 1) Fast-exit race: record_run_exit before finish_wait_not_ready must keep immediate due_at.
+    let run_wait = store
+        .register_run(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRunInput {
+                command: "echo".to_string(),
+                args: vec!["ok".to_string()],
+                cwd: None,
+                env: None,
+                reason: Some("fast exit".to_string()),
+            },
+            1_000,
+        )
+        .unwrap();
+    let claimed = store
+        .claim_wait(&scope, &run_wait.id, 1_010)
+        .unwrap()
+        .unwrap();
+    assert!(store.claim_run_start(&scope, &claimed.id, 1_010).unwrap());
+    let _ = store
+        .record_run_exit(
+            &scope,
+            &claimed.id,
+            &AutomationRunExit {
+                ended_at: 1_015,
+                outcome: AutomationRunOutcome::Exited,
+                exit_code: Some(0),
+                signal: None,
+                error: None,
+                tail: "ok\n".to_string(),
+                log_truncated: false,
+            },
+            1_015,
+        )
+        .unwrap();
+    store
+        .finish_wait_not_ready(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: claimed.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: 1_020,
+            },
+            61_020,
+        )
+        .unwrap();
+    let after_race = store.get_wait(&scope, &claimed.id).unwrap().unwrap();
+    assert!(
+        after_race.next_check_at <= 1_020,
+        "finished run must not be pushed +60s, got {}",
+        after_race.next_check_at
+    );
+
+    // 2) wants_read_sessions + invalidate_reads on waiting condition.
+    let wf_wait = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async ({ ctx }) => false".to_string(),
+                key: Some("ci-wait".to_string()),
+                reason: Some("wait ci".to_string()),
+                interval_ms: 60_000,
+                expires_at: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    let wf_claimed = store
+        .claim_wait(&scope, &wf_wait.id, 2_000)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_wait_not_ready(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wf_claimed.id.clone(),
+                reads: vec!["github.workflowRuns".to_string()],
+                evidence: Vec::new(),
+                now_ms: 2_000,
+            },
+            62_000,
+        )
+        .unwrap();
+    let sessions = store
+        .wants_read_sessions(&scope, "github.workflowRuns")
+        .unwrap();
+    assert!(sessions.contains(&sid));
+    let invalidated = store
+        .invalidate_reads(&scope, "github.workflowRuns", &sid, 5_000)
+        .unwrap();
+    assert_eq!(invalidated, 1);
+    assert_eq!(
+        store
+            .get_wait(&scope, &wf_wait.id)
+            .unwrap()
+            .unwrap()
+            .next_check_at,
+        5_000
+    );
+
+    // 3) Terminal wait failure commits automation.condition.failed receipt once.
+    store
+        .claim_wait(&scope, &wf_wait.id, 5_000)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_wait_error(
+            &scope,
+            &wf_wait.id,
+            "AUTOMATION_RESULT_WITHOUT_OBSERVATION",
+            true,
+            5_000,
+            5_000,
+        )
+        .unwrap();
+    let failed_wait = store.get_wait(&scope, &wf_wait.id).unwrap().unwrap();
+    assert_eq!(failed_wait.state, AutomationWaitState::Failed);
+    let fail_rcpt_id = failed_wait.invocation_id.expect("failure receipt created");
+    let fail_rcpt = store.get_receipt(&scope, &fail_rcpt_id).unwrap().unwrap();
+    assert_eq!(fail_rcpt.state, AutomationReceiptState::Accepted);
+    assert_eq!(fail_rcpt.event["type"], "automation.condition.failed");
+    assert_eq!(
+        fail_rcpt.event["data"]["failure"]["error"],
+        "AUTOMATION_RESULT_WITHOUT_OBSERVATION"
+    );
+
+    // 4) cancel_item transitions in-flight receipt to Cancelling (not premature Cancelled).
+    store
+        .update_receipt(
+            &scope,
+            &fail_rcpt.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: None,
+                turn_id: Some(TurnId("t_inflight".to_string())),
+                attempts: 1,
+                retry_at: Some(10_000),
+                now_ms: 5_100,
+            },
+        )
+        .unwrap();
+    let cancelled = store
+        .cancel_item(&scope, &fail_rcpt.id, 5_200)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled["state"], "cancelling");
+    assert_eq!(cancelled["reason"], "user_cancel_requested");
+    let cancelling = store.get_receipt(&scope, &fail_rcpt.id).unwrap().unwrap();
+    assert_eq!(cancelling.state, AutomationReceiptState::Cancelling);
+    store
+        .update_receipt(
+            &scope,
+            &fail_rcpt.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Cancelled,
+                reason: Some("user_cancel_requested".to_string()),
+                turn_id: cancelling.turn_id.clone(),
+                attempts: 1,
+                retry_at: None,
+                now_ms: 5_300,
+            },
+        )
+        .unwrap();
+
+    // 5) Blocked recovery with scheduled retry_at and immediate wake_session_blocked.
+    let m_wait = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: Some("wake-blocked".to_string()),
+                reason: Some("wake".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            6_000,
+        )
+        .unwrap();
+    store.claim_wait(&scope, &m_wait.id, 6_000).unwrap();
+    let b_rcpt = store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: m_wait.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: 6_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "matched".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .update_receipt(
+            &scope,
+            &b_rcpt.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Blocked,
+                reason: Some("target_stopped".to_string()),
+                turn_id: b_rcpt.turn_id.clone(),
+                attempts: 0,
+                retry_at: Some(21_000),
+                now_ms: 6_000,
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .actionable_receipts(&scope, 6_500, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.wake_session_blocked(&scope, &sid, 6_500).unwrap(), 1);
+    let woken = store.actionable_receipts(&scope, 6_500, 10).unwrap();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].id, b_rcpt.id);
+}

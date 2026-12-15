@@ -7,6 +7,7 @@ pub mod actor;
 mod agent_switch_handover;
 mod app_service;
 mod attachments;
+pub(crate) mod automation_dispatch;
 pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
@@ -1068,6 +1069,17 @@ impl DaemonRuntime {
                         deps.engine
                             .upsert_session_meta(&meta)
                             .log_warn_if_err("runtime.upsert_session_meta");
+                        let auto_scope = AutomationWorkspaceScope {
+                            machine_id: deps.machine_id.clone(),
+                            workspace_id: ws_persist.clone(),
+                        };
+                        deps.automation_store
+                            .wake_session_blocked(
+                                &auto_scope,
+                                &sid_persist,
+                                deps.clock.now_epoch_ms().as_i64(),
+                            )
+                            .log_warn_if_err("runtime.wake_session_blocked");
                     }
                     Ok(None) => {
                         let root_sid = sid_persist.clone();
@@ -1111,6 +1123,7 @@ impl DaemonRuntime {
             custom_acp,
         )?;
         handle.wake_inbox().await?;
+        self.wake_workspace_supervisor(&workspace_id);
 
         Ok(AppResponse::SessionAccepted {
             session_id,
@@ -1710,19 +1723,22 @@ impl DaemonRuntime {
                         .await?;
                         let has_run = wait.run.is_some();
                         let wait_id = wait.id.clone();
+                        let inv_id = wait.invocation_id.clone();
+                        let wait_sid = wait.session_id.clone();
                         let rt = self.clone();
+                        let scope_c = scope.clone();
                         let payload = tokio::task::spawn_blocking(move || -> PortResult<Value> {
                             drop(
                                 rt.deps
                                     .automation_store
-                                    .cancel_item(&scope, &wait.id, now_ms)?,
+                                    .cancel_item(&scope_c, &wait.id, now_ms)?,
                             );
                             let updated = rt
                                 .deps
                                 .automation_store
-                                .get_wait(&scope, &wait.id)?
+                                .get_wait(&scope_c, &wait.id)?
                                 .unwrap_or(wait);
-                            rt.public_wait_json(&scope, &updated)
+                            rt.public_wait_json(&scope_c, &updated)
                         })
                         .await
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
@@ -1730,7 +1746,29 @@ impl DaemonRuntime {
                             && let Some((_, runs, _, _)) =
                                 self.managed_runs_for_workspace(&workspace_id)
                         {
-                            runs.stop(&wait_id);
+                            runs.stop_and_wait(&wait_id).await;
+                        }
+                        if let Some(rcpt_id) = inv_id {
+                            let deps_r = Arc::clone(&self.deps);
+                            let scope_r = scope.clone();
+                            if let Ok(Some(rcpt)) = tokio::task::spawn_blocking(move || {
+                                deps_r.automation_store.get_receipt(&scope_r, &rcpt_id)
+                            })
+                            .await
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+                                && rcpt.state == lody_ports::AutomationReceiptState::Cancelling
+                            {
+                                let target_sid = rcpt.session_id.clone().unwrap_or(wait_sid);
+                                automation_dispatch::drive_cancelling_receipt(
+                                    self,
+                                    &scope,
+                                    &rcpt,
+                                    &target_sid,
+                                    now_ms,
+                                )
+                                .await
+                                .log_warn_if_err("automation.cancel_receipt_drive");
+                            }
                         }
                         self.wake_workspace_supervisor(&workspace_id);
                         Ok(AppResponse::AutomationResult { payload })
@@ -1745,15 +1783,51 @@ impl DaemonRuntime {
                             .await?;
                         }
                         let deps = Arc::clone(&self.deps);
-                        let payload = tokio::task::spawn_blocking(move || {
+                        let scope_c = scope.clone();
+                        let item_id_c = item_id.clone();
+                        let mut payload = tokio::task::spawn_blocking(move || {
                             Ok::<_, PortError>(
                                 deps.automation_store
-                                    .cancel_item(&scope, &item_id, now_ms)?
+                                    .cancel_item(&scope_c, &item_id_c, now_ms)?
                                     .unwrap_or(Value::Null),
                             )
                         })
                         .await
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                        if let Ok(updated_rcpt) = serde_json::from_value::<
+                            lody_ports::AutomationReceiptRecord,
+                        >(payload.clone())
+                            && updated_rcpt.state == lody_ports::AutomationReceiptState::Cancelling
+                        {
+                            let target_sid = updated_rcpt
+                                .session_id
+                                .clone()
+                                .or_else(|| receipt.session_id.clone());
+                            if let Some(sid) = target_sid {
+                                automation_dispatch::drive_cancelling_receipt(
+                                    self,
+                                    &scope,
+                                    &updated_rcpt,
+                                    &sid,
+                                    now_ms,
+                                )
+                                .await
+                                .log_warn_if_err("automation.cancel_receipt_drive");
+                                let deps_r = Arc::clone(&self.deps);
+                                let scope_r = scope.clone();
+                                let rid = updated_rcpt.id.clone();
+                                if let Ok(Some(fresh)) = tokio::task::spawn_blocking(move || {
+                                    deps_r.automation_store.get_receipt(&scope_r, &rid)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    PortError::new(PortErrorKind::Internal, e.to_string())
+                                })? && let Ok(v) = serde_json::to_value(fresh)
+                                {
+                                    payload = v;
+                                }
+                            }
+                        }
                         self.wake_workspace_supervisor(&workspace_id);
                         Ok(AppResponse::AutomationResult { payload })
                     }

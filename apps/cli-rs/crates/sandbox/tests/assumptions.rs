@@ -245,4 +245,16 @@ fn sandbox_validates_function_shape_evaluates_async_reads_and_enforces_call_time
             .message
             .contains("AUTOMATION_PROGRAM_TIMEOUT")
     );
+
+    let unobserved_match = sandbox.evaluate_program(
+        "() => ({ resumeText: 'guessed without observation' })",
+        &ctx,
+        std::sync::Arc::clone(&ops),
+    );
+    assert!(
+        unobserved_match
+            .unwrap_err()
+            .message
+            .contains("AUTOMATION_RESULT_WITHOUT_OBSERVATION")
+    );
 }

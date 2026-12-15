@@ -12,7 +12,7 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -691,6 +691,11 @@ fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> 
         .pointer("/data/workId")
         .and_then(Value::as_str);
 
+    let indexed_retry_at = if receipt.state == AutomationReceiptState::Blocked {
+        receipt.retry_at.unwrap_or(i64::MAX)
+    } else {
+        receipt.retry_at.unwrap_or(0)
+    };
     tx.execute(
         "INSERT OR REPLACE INTO receipts
          (id, delivery_id, state, updated_at, payload, session_id, scope_session_id,
@@ -714,7 +719,7 @@ fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> 
             correlation_key,
             policy,
             work_id,
-            receipt.retry_at.unwrap_or(0),
+            indexed_retry_at,
         ],
     )
     .map_err(map_sql_err)?;
@@ -775,6 +780,232 @@ fn disable_condition_rule_tx(
     Ok(())
 }
 
+fn commit_wait_outcome_tx(
+    tx: &Transaction<'_>,
+    wait: &AutomationWaitRecord,
+    evidence: &[lody_ports::AutomationEvidenceEntry],
+    event_type: &str,
+    event_data: Map<String, Value>,
+    now_ms: i64,
+) -> PortResult<AutomationReceiptRecord> {
+    let rule_id = wait.id.clone();
+    let event_id = wait.id.clone();
+    let event_source = format!("automation/{}", wait.id);
+    let event_key = automation_identity_json(&[json!(&event_source), json!(&event_id)]);
+    let delivery_id = automation_identity_json(&[json!(&event_key), json!(&rule_id), json!(1)]);
+    let receipt_id = automation_identity_json(&[json!(&delivery_id), json!("resume")]);
+    let turn_id = automation_identity_json(&[json!(&receipt_id), json!("turn")]);
+    let activation_sequence: i64 = tx
+        .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
+            r.get(0)
+        })
+        .map_err(map_sql_err)?;
+    let rule_name = wait
+        .reason
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect::<String>())
+        .unwrap_or_else(|| "Session condition".to_string());
+    let invocation_json = json!({
+        "target": {
+            "kind": "existing",
+            "sessionId": wait.session_id.0,
+            "onUnavailable": "blocked"
+        },
+        "input": {
+            "kind": "external_event",
+            "ref": wait.id
+        },
+        "ifBusy": "enqueue"
+    });
+
+    let rule_json = json!({
+        "id": rule_id,
+        "revision": 1,
+        "name": rule_name,
+        "ownerUserId": wait.owner_user_id.0,
+        "ownerMachineId": wait.owner_machine_id.0,
+        "activationSequence": activation_sequence,
+        "scope": {
+            "workspaceId": wait.workspace_id.0,
+            "sessionId": wait.session_id.0
+        },
+        "selector": {
+            "types": ["automation.condition.completed", "automation.condition.failed"],
+            "sources": [event_source]
+        },
+        "enabled": true,
+        "handler": {
+            "kind": "agent",
+            "invocation": invocation_json
+        },
+        "grants": {
+            "actions": ["agent.invoke"],
+            "sessionIds": [wait.session_id.0],
+            "bindingIds": [],
+            "agentRoleIds": [],
+            "allowLinkedSession": false,
+            "allowCapacityAttempt": false
+        },
+        "budget": {
+            "maxActionsPerEvent": 1,
+            "maxInvocationsPerCorrelation": 1,
+            "maxPendingActions": 1,
+            "maxDepth": 1
+        },
+        "createdAt": wait.created_at,
+        "updatedAt": now_ms
+    });
+    tx.execute(
+        "INSERT OR REPLACE INTO rules (id, payload) VALUES (?1, ?2)",
+        params![&rule_id, rule_json.to_string()],
+    )
+    .map_err(map_sql_err)?;
+
+    let event_json = json!({
+        "id": event_id,
+        "source": event_source,
+        "type": event_type,
+        "version": 1,
+        "subject": wait.id,
+        "observedAt": now_ms,
+        "scope": {
+            "workspaceId": wait.workspace_id.0,
+            "sessionId": wait.session_id.0
+        },
+        "data": Value::Object(event_data),
+        "provenance": "callback",
+        "completeness": "observed",
+        "depth": 0
+    });
+    tx.execute(
+        "INSERT OR IGNORE INTO events
+         (event_key, payload, type, source, subject, session_id, project_id, work_id, observed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7)",
+        params![
+            event_key,
+            event_json.to_string(),
+            event_type,
+            &event_source,
+            &wait.id,
+            &wait.session_id.0,
+            now_ms,
+        ],
+    )
+    .map_err(map_sql_err)?;
+
+    let delivery_json = json!({
+        "id": delivery_id,
+        "state": "settled",
+        "rule": rule_json,
+        "event": event_json,
+        "updatedAt": now_ms
+    });
+    tx.execute(
+        "INSERT OR REPLACE INTO deliveries
+         (id, state, payload, rule_id, owner_user_id, scope_session_id, event_source, event_id, event_work_id, updated_at)
+         VALUES (?1, 'settled', ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+        params![
+            &delivery_id,
+            delivery_json.to_string(),
+            &rule_id,
+            &wait.owner_user_id.0,
+            &wait.session_id.0,
+            &event_source,
+            &event_id,
+            now_ms,
+        ],
+    )
+    .map_err(map_sql_err)?;
+
+    let intent_json = json!({
+        "key": "resume",
+        "condition": {
+            "kind": "automation.wait.ready",
+            "parameters": { "waitId": wait.id }
+        },
+        "action": {
+            "kind": "agent.invoke",
+            "parameters": invocation_json
+        }
+    });
+
+    let receipt = AutomationReceiptRecord {
+        id: receipt_id,
+        delivery_id,
+        evidence: (!evidence.is_empty()).then(|| evidence.to_vec()),
+        causal: wait.causal.clone(),
+        state: AutomationReceiptState::Accepted,
+        reason: None,
+        rule: rule_json,
+        event: event_json,
+        intent: intent_json,
+        session_id: Some(wait.session_id.clone()),
+        turn_id: Some(TurnId(turn_id)),
+        attempts: 0,
+        retry_at: Some(0),
+        capacity_wake_revision: None,
+        prepared: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+        extra: std::collections::BTreeMap::new(),
+    };
+    write_receipt_tx(tx, &receipt)?;
+    Ok(receipt)
+}
+
+fn format_wait_failure_resume_text(wait: &AutomationWaitRecord, attempts: u32) -> String {
+    let run_prefix = wait
+        .run
+        .as_ref()
+        .map(|run| {
+            let mut parts = Vec::with_capacity(1 + run.args.len());
+            parts.push(run.command.as_str());
+            for arg in &run.args {
+                parts.push(arg.as_str());
+            }
+            format!("Command: {}. ", parts.join(" "))
+        })
+        .unwrap_or_default();
+    let error_line = if attempts > 1 {
+        format!("The check failed {attempts} times in a row; the last error is frozen below.")
+    } else {
+        "The check error is frozen below.".to_string()
+    };
+    format!("This automation wait failed and will not run again. {run_prefix}{error_line}")
+}
+
+fn cancel_receipt_tx(
+    tx: &Transaction<'_>,
+    receipt: &mut AutomationReceiptRecord,
+    now_ms: i64,
+) -> PortResult<()> {
+    if receipt.state.is_terminal() {
+        return Ok(());
+    }
+    if matches!(
+        receipt.state,
+        AutomationReceiptState::Accepted
+            | AutomationReceiptState::Waiting
+            | AutomationReceiptState::Resolved
+            | AutomationReceiptState::Blocked
+    ) {
+        receipt.state = AutomationReceiptState::Cancelled;
+        receipt.reason = Some("cancelled_by_user".to_string());
+        receipt.retry_at = None;
+    } else {
+        receipt.state = AutomationReceiptState::Cancelling;
+        if receipt.reason.as_deref() != Some("guard:slot_superseded") {
+            receipt.reason = Some("user_cancel_requested".to_string());
+        }
+        receipt.retry_at = Some(now_ms);
+    }
+    receipt.updated_at = now_ms;
+    write_receipt_tx(tx, receipt)?;
+    disable_condition_rule_tx(tx, receipt, now_ms)?;
+    Ok(())
+}
+
 pub struct SqliteAutomationStore {
     layout: SqliteDataLayout,
     connections: Mutex<BTreeMap<String, Arc<Mutex<Connection>>>>,
@@ -786,6 +1017,13 @@ impl SqliteAutomationStore {
             layout,
             connections: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn has_workspace_db(&self, scope: &AutomationWorkspaceScope) -> bool {
+        let storage_key =
+            automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
+        let map = self.connections.lock();
+        map.contains_key(&storage_key) || self.layout.automation_workspace_db(&storage_key).exists()
     }
 
     fn connection_for(
@@ -1413,7 +1651,11 @@ impl AutomationStorePort for SqliteAutomationStore {
             && !wait.state.is_terminal()
         {
             wait.state = AutomationWaitState::Waiting;
-            wait.next_check_at = next_check_at;
+            wait.next_check_at = if wait.run.as_ref().is_some_and(|r| r.exit.is_some()) {
+                wait.next_check_at.min(completion.now_ms)
+            } else {
+                next_check_at
+            };
             wait.consecutive_errors = 0;
             wait.last_error = None;
             wait.reads = Some(completion.reads.clone());
@@ -1467,178 +1709,23 @@ impl AutomationStorePort for SqliteAutomationStore {
             return Ok(None);
         }
 
-        let rule_id = wait.id.clone();
-        let event_id = wait.id.clone();
-        let event_source = format!("automation/{}", wait.id);
-        let event_key = automation_identity_json(&[json!(&event_source), json!(&event_id)]);
-        let delivery_id = automation_identity_json(&[json!(&event_key), json!(&rule_id), json!(1)]);
-        let receipt_id = automation_identity_json(&[json!(&delivery_id), json!("resume")]);
-        let turn_id = automation_identity_json(&[json!(&receipt_id), json!("turn")]);
-        let activation_sequence: i64 = tx
-            .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |r| {
-                r.get(0)
-            })
-            .map_err(map_sql_err)?;
-        let rule_name = wait
-            .reason
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(200).collect::<String>())
-            .unwrap_or_else(|| "Session condition".to_string());
-        let invocation_json = json!({
-            "target": {
-                "kind": "existing",
-                "sessionId": wait.session_id.0,
-                "onUnavailable": "blocked"
-            },
-            "input": {
-                "kind": "external_event",
-                "ref": wait.id
-            },
-            "ifBusy": "enqueue"
-        });
-
-        let rule_json = json!({
-            "id": rule_id,
-            "revision": 1,
-            "name": rule_name,
-            "ownerUserId": wait.owner_user_id.0,
-            "ownerMachineId": wait.owner_machine_id.0,
-            "activationSequence": activation_sequence,
-            "scope": {
-                "workspaceId": wait.workspace_id.0,
-                "sessionId": wait.session_id.0
-            },
-            "selector": {
-                "types": ["automation.condition.completed", "automation.condition.failed"],
-                "sources": [event_source]
-            },
-            "enabled": true,
-            "handler": {
-                "kind": "agent",
-                "invocation": invocation_json
-            },
-            "grants": {
-                "actions": ["agent.invoke"],
-                "sessionIds": [wait.session_id.0],
-                "bindingIds": [],
-                "agentRoleIds": [],
-                "allowLinkedSession": false,
-                "allowCapacityAttempt": false
-            },
-            "budget": {
-                "maxActionsPerEvent": 1,
-                "maxInvocationsPerCorrelation": 1,
-                "maxPendingActions": 1,
-                "maxDepth": 1
-            },
-            "createdAt": wait.created_at,
-            "updatedAt": completion.now_ms
-        });
-        tx.execute(
-            "INSERT OR REPLACE INTO rules (id, payload) VALUES (?1, ?2)",
-            params![&rule_id, rule_json.to_string()],
-        )
-        .map_err(map_sql_err)?;
-
         let mut event_data = Map::new();
         event_data.insert("resumeText".to_string(), json!(result.resume_text));
         if let Some(ref payload_val) = result.payload {
             event_data.insert("payload".to_string(), payload_val.clone());
         }
-        let event_json = json!({
-            "id": event_id,
-            "source": event_source,
-            "type": "automation.condition.completed",
-            "version": 1,
-            "subject": wait.id,
-            "observedAt": completion.now_ms,
-            "scope": {
-                "workspaceId": wait.workspace_id.0,
-                "sessionId": wait.session_id.0
-            },
-            "data": Value::Object(event_data),
-            "provenance": "callback",
-            "completeness": "observed",
-            "depth": 0
-        });
-        tx.execute(
-            "INSERT OR IGNORE INTO events
-             (event_key, payload, type, source, subject, session_id, project_id, work_id, observed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7)",
-            params![
-                event_key,
-                event_json.to_string(),
-                "automation.condition.completed",
-                &event_source,
-                &wait.id,
-                &wait.session_id.0,
-                completion.now_ms,
-            ],
-        )
-        .map_err(map_sql_err)?;
-
-        let delivery_json = json!({
-            "id": delivery_id,
-            "state": "settled",
-            "rule": rule_json,
-            "event": event_json,
-            "updatedAt": completion.now_ms
-        });
-        tx.execute(
-            "INSERT OR REPLACE INTO deliveries
-             (id, state, payload, rule_id, owner_user_id, scope_session_id, event_source, event_id, event_work_id, updated_at)
-             VALUES (?1, 'settled', ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
-            params![
-                &delivery_id,
-                delivery_json.to_string(),
-                &rule_id,
-                &wait.owner_user_id.0,
-                &wait.session_id.0,
-                &event_source,
-                &event_id,
-                completion.now_ms,
-            ],
-        )
-        .map_err(map_sql_err)?;
-
-        let intent_json = json!({
-            "key": "resume",
-            "condition": {
-                "kind": "automation.wait.ready",
-                "parameters": { "waitId": wait.id }
-            },
-            "action": {
-                "kind": "agent.invoke",
-                "parameters": invocation_json
-            }
-        });
-
-        let receipt = AutomationReceiptRecord {
-            id: receipt_id.clone(),
-            delivery_id,
-            evidence: (!completion.evidence.is_empty()).then(|| completion.evidence.clone()),
-            causal: wait.causal.clone(),
-            state: AutomationReceiptState::Accepted,
-            reason: None,
-            rule: rule_json,
-            event: event_json,
-            intent: intent_json,
-            session_id: Some(wait.session_id.clone()),
-            turn_id: Some(TurnId(turn_id)),
-            attempts: 0,
-            retry_at: Some(0),
-            capacity_wake_revision: None,
-            prepared: None,
-            created_at: completion.now_ms,
-            updated_at: completion.now_ms,
-            extra: std::collections::BTreeMap::new(),
-        };
-        write_receipt_tx(&tx, &receipt)?;
+        let receipt = commit_wait_outcome_tx(
+            &tx,
+            &wait,
+            &completion.evidence,
+            "automation.condition.completed",
+            event_data,
+            completion.now_ms,
+        )?;
 
         wait.state = AutomationWaitState::Matched;
         wait.result = Some(result.clone());
-        wait.invocation_id = Some(receipt_id);
+        wait.invocation_id = Some(receipt.id.clone());
         wait.consecutive_errors = 0;
         wait.last_error = None;
         wait.reads = Some(completion.reads.clone());
@@ -1667,14 +1754,37 @@ impl AutomationStorePort for SqliteAutomationStore {
         if let Some(mut wait) = read_wait_tx(&tx, wait_id)?
             && !wait.state.is_terminal()
         {
-            wait.consecutive_errors = wait.consecutive_errors.saturating_add(1);
-            wait.last_error = Some(error_msg.chars().take(2_000).collect());
+            let attempts = wait.consecutive_errors.saturating_add(1);
+            let bounded: String = error_msg.chars().take(2_000).collect();
+            wait.consecutive_errors = attempts;
+            wait.last_error = Some(bounded.clone());
             wait.next_check_at = next_check_at;
-            wait.state = if failed {
-                AutomationWaitState::Failed
+            if failed {
+                let mut event_data = Map::new();
+                event_data.insert(
+                    "resumeText".to_string(),
+                    json!(format_wait_failure_resume_text(&wait, attempts)),
+                );
+                event_data.insert(
+                    "failure".to_string(),
+                    json!({
+                        "error": bounded,
+                        "attempts": attempts,
+                    }),
+                );
+                let receipt = commit_wait_outcome_tx(
+                    &tx,
+                    &wait,
+                    &[],
+                    "automation.condition.failed",
+                    event_data,
+                    now_ms,
+                )?;
+                wait.state = AutomationWaitState::Failed;
+                wait.invocation_id = Some(receipt.id);
             } else {
-                AutomationWaitState::Waiting
-            };
+                wait.state = AutomationWaitState::Waiting;
+            }
             wait.updated_at = now_ms;
             write_wait_tx(&tx, &wait)?;
         }
@@ -1741,13 +1851,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             {
                 let mut receipt: AutomationReceiptRecord = serde_json::from_str(&raw_rcpt)
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                if !receipt.state.is_terminal() {
-                    receipt.state = AutomationReceiptState::Cancelled;
-                    receipt.reason = Some("cancelled_by_user".to_string());
-                    receipt.updated_at = now_ms;
-                    write_receipt_tx(&tx, &receipt)?;
-                    disable_condition_rule_tx(&tx, &receipt, now_ms)?;
-                }
+                cancel_receipt_tx(&tx, &mut receipt, now_ms)?;
             }
             let out = serde_json::to_value(&wait)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
@@ -1766,13 +1870,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         if let Some(raw) = raw_receipt {
             let mut receipt: AutomationReceiptRecord = serde_json::from_str(&raw)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            if !receipt.state.is_terminal() {
-                receipt.state = AutomationReceiptState::Cancelled;
-                receipt.reason = Some("cancelled_by_user".to_string());
-                receipt.updated_at = now_ms;
-                write_receipt_tx(&tx, &receipt)?;
-                disable_condition_rule_tx(&tx, &receipt, now_ms)?;
-            }
+            cancel_receipt_tx(&tx, &mut receipt, now_ms)?;
             let out = serde_json::to_value(&receipt)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             tx.commit().map_err(map_sql_err)?;
@@ -1816,7 +1914,6 @@ impl AutomationStorePort for SqliteAutomationStore {
             .prepare(
                 "SELECT payload FROM receipts
                  WHERE state IN ('accepted','waiting','resolved','submitting','queued','running','blocked','unknown','cancelling')
-                   AND state != 'blocked'
                    AND retry_at <= ?1
                  ORDER BY retry_at ASC, updated_at ASC, id ASC
                  LIMIT ?2",
@@ -2166,8 +2263,8 @@ impl AutomationStorePort for SqliteAutomationStore {
             .query_row(
                 "SELECT MIN(retry_at) FROM receipts
                  WHERE state IN ('accepted','waiting','resolved','submitting','queued','running','blocked','unknown','cancelling')
-                   AND state != 'blocked'",
-                [],
+                   AND NOT (state = 'blocked' AND retry_at = ?1)",
+                params![i64::MAX],
                 |r| r.get(0),
             )
             .map_err(map_sql_err)?;
@@ -2179,19 +2276,134 @@ impl AutomationStorePort for SqliteAutomationStore {
         Ok([wait_due, rcpt_due, obs_due].into_iter().flatten().min())
     }
 
+    fn wants_read_sessions(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        resource: &str,
+    ) -> PortResult<HashSet<SessionId>> {
+        if !self.has_workspace_db(scope) {
+            return Ok(HashSet::new());
+        }
+        let conn_arc = self.connection_for(scope)?;
+        let conn = conn_arc.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT w.session_id
+                 FROM waits w
+                 JOIN wait_reads r ON r.wait_id = w.id
+                 WHERE r.resource = ?1
+                   AND w.state IN ('waiting', 'checking')",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![resource], |r| r.get::<_, String>(0))
+            .map_err(map_sql_err)?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(SessionId(row.map_err(map_sql_err)?));
+        }
+        Ok(out)
+    }
+
+    fn invalidate_reads(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        resource: &str,
+        session_id: &SessionId,
+        now_ms: i64,
+    ) -> PortResult<usize> {
+        if !self.has_workspace_db(scope) {
+            return Ok(0);
+        }
+        let conn_arc = self.connection_for(scope)?;
+        let mut conn = conn_arc.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let wait_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT w.id
+                     FROM waits w
+                     JOIN wait_reads r ON r.wait_id = w.id
+                     WHERE r.resource = ?1
+                       AND w.session_id = ?2
+                       AND w.state = 'waiting'
+                       AND w.next_check_at > ?3",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![resource, &session_id.0, now_ms], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(map_sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+        };
+        let mut updated = 0usize;
+        for wait_id in wait_ids {
+            if let Some(mut wait) = read_wait_tx(&tx, &wait_id)?
+                && wait.state == AutomationWaitState::Waiting
+                && wait.next_check_at > now_ms
+            {
+                wait.next_check_at = wait.next_check_at.min(now_ms);
+                write_wait_tx(&tx, &wait)?;
+                updated = updated.saturating_add(1);
+            }
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(updated)
+    }
+
+    fn wake_session_blocked(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &SessionId,
+        now_ms: i64,
+    ) -> PortResult<usize> {
+        if !self.has_workspace_db(scope) {
+            return Ok(0);
+        }
+        let conn_arc = self.connection_for(scope)?;
+        let mut conn = conn_arc.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let payloads: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT payload FROM receipts
+                     WHERE state = 'blocked'
+                       AND (session_id = ?1 OR scope_session_id = ?1)
+                       AND retry_at > ?2",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&session_id.0, now_ms], |r| r.get::<_, String>(0))
+                .map_err(map_sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+        };
+        let mut updated = 0usize;
+        for raw in payloads {
+            let mut receipt: AutomationReceiptRecord = serde_json::from_str(&raw)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            if receipt.state == AutomationReceiptState::Blocked
+                && receipt.retry_at.unwrap_or(0) > now_ms
+            {
+                receipt.retry_at = Some(now_ms);
+                write_receipt_tx(&tx, &receipt)?;
+                updated = updated.saturating_add(1);
+            }
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(updated)
+    }
+
     fn has_pending_supervisor_work(
         &self,
         scope: &AutomationWorkspaceScope,
         owner_user_id: Option<&UserId>,
     ) -> PortResult<bool> {
-        let storage_key =
-            automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
-        let db_exists = {
-            let map = self.connections.lock();
-            map.contains_key(&storage_key)
-                || self.layout.automation_workspace_db(&storage_key).exists()
-        };
-        if !db_exists {
+        if !self.has_workspace_db(scope) {
             return Ok(false);
         }
         let conn_arc = self.connection_for(scope)?;
@@ -2228,10 +2440,11 @@ impl AutomationStorePort for SqliteAutomationStore {
         let has_receipt: Option<i32> = conn
             .query_row(
                 "SELECT 1 FROM receipts
-                 WHERE state IN ('accepted','waiting','resolved','submitting','queued','running','unknown','cancelling')
+                 WHERE state IN ('accepted','waiting','resolved','submitting','queued','running','blocked','unknown','cancelling')
+                   AND NOT (state = 'blocked' AND retry_at = ?2)
                    AND (?1 IS NULL OR owner_user_id = ?1)
                  LIMIT 1",
-                params![owner],
+                params![owner, i64::MAX],
                 |r| r.get(0),
             )
             .optional()

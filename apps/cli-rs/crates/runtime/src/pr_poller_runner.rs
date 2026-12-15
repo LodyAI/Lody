@@ -8,7 +8,7 @@ use lody_kernel::{
     select_due_targets_fairly, target_due_at_ms, try_consume_scope_token, workflow_checkpoint_id,
 };
 use lody_ports::{AutomationWorkspaceScope, PrPollerRepoCooldown, PrPollerScopeBucket};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS: i64 = 10_000;
@@ -275,18 +275,61 @@ pub async fn poll_github_targets(
         };
 
         let deps = std::sync::Arc::clone(&runtime.deps);
-        let spec_sid = spec.session_id.0.clone();
+        let spec_session_id = spec.session_id.clone();
         let lane_c = lane;
         let t_key = target_key;
+        let pr_rev = pr_cp
+            .get("revision")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let pr_head_sha = pr_snap.head_sha.clone();
         tokio::task::spawn_blocking(move || -> PortResult<()> {
+            let prior_pr = deps
+                .automation_store
+                .read_source_checkpoint(&auto_scope, &pr_cp_id)?;
+            let prior_pr_rev = prior_pr
+                .as_ref()
+                .and_then(|v| v.get("revision"))
+                .and_then(Value::as_str);
+            let prior_pr_head = prior_pr
+                .as_ref()
+                .and_then(|v| v.pointer("/data/headSha"))
+                .and_then(Value::as_str);
+            let pr_changed = prior_pr_rev != pr_rev.as_deref();
+            let pr_head_changed = prior_pr_head != Some(pr_head_sha.as_str());
             lody_telemetry::ResultObserveExt::log_warn_if_err(
                 deps.automation_store
                     .write_source_checkpoint(&auto_scope, &pr_cp_id, &pr_cp),
                 "pr_poller.write_pr_checkpoint",
             );
+            if pr_changed {
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    deps.automation_store.invalidate_reads(
+                        &auto_scope,
+                        "github.pullRequests",
+                        &spec_session_id,
+                        now_ms,
+                    ),
+                    "pr_poller.invalidate_pr_reads",
+                );
+            }
+            let mut wf_changed = pr_head_changed;
             if let Some(Ok(wf_snap)) = wf_res {
-                let wf_cp_id =
-                    workflow_checkpoint_id(&spec_sid, &wf_snap.repository, &wf_snap.head_sha);
+                let wf_cp_id = workflow_checkpoint_id(
+                    &spec_session_id.0,
+                    &wf_snap.repository,
+                    &wf_snap.head_sha,
+                );
+                let prior_wf = deps
+                    .automation_store
+                    .read_source_checkpoint(&auto_scope, &wf_cp_id)?;
+                let prior_wf_rev = prior_wf
+                    .as_ref()
+                    .and_then(|v| v.get("revision"))
+                    .and_then(Value::as_str);
+                if prior_wf_rev != Some(wf_snap.revision.as_str()) {
+                    wf_changed = true;
+                }
                 let wf_cp = json!({
                     "revision": wf_snap.revision,
                     "observedAt": wf_snap.observed_at_ms,
@@ -301,6 +344,17 @@ pub async fn poll_github_targets(
                     deps.automation_store
                         .write_source_checkpoint(&auto_scope, &wf_cp_id, &wf_cp),
                     "pr_poller.write_workflow_checkpoint",
+                );
+            }
+            if wf_changed {
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    deps.automation_store.invalidate_reads(
+                        &auto_scope,
+                        "github.workflowRuns",
+                        &spec_session_id,
+                        now_ms,
+                    ),
+                    "pr_poller.invalidate_wf_reads",
                 );
             }
             deps.pr_poller_store.clear_repo_cooldown(&lane_c)?;

@@ -915,6 +915,12 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
             .unwrap_or("");
         let matched = parse_and_validate_result(result_json)?;
         let guard = telemetry.lock();
+        if matched.is_some() && guard.tool_calls == 0 {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "AUTOMATION_RESULT_WITHOUT_OBSERVATION",
+            ));
+        }
         Ok(AutomationProgramEvaluation {
             matched,
             reads: guard.reads.iter().cloned().collect(),
