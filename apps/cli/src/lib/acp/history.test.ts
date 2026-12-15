@@ -13,20 +13,11 @@ import type { Logger } from '@/utils/logger';
 import { applyMessageContentsBatch, applyNotificationOnHistory } from './history-apply';
 import {
   clearThreadGoalFromHistory,
+  editEvidenceFromV2Diffs,
   handleACPUpdateMessage,
   upsertThreadGoalInHistory,
-  type AcpAgentEditEvidence,
 } from './history';
-import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import {
-  applyDomainEventToEntityStore,
-  asAgentWireSessionId,
-  createAcpEntityStore,
-  resolveEntitySessionScope,
-  setRootWireSession,
-} from '@lody/shared/agent-domain';
-import { mapV2SessionNotification } from '@/agent/drivers/v2/v2-event-mapper';
-import { projectEntityTransitionsToLegacyNotifications } from '@/agent/drivers/v2/v2-legacy-compat';
+import { V2_LEGACY_DIFFS_META_KEY } from '@/agent/drivers/v2/v2-legacy-compat';
 import { ClaudeAcpAgent } from '../../../../../packages/acp-extension-claude/src/v1/acp-agent.js';
 import {
   mockSessionState,
@@ -177,8 +168,7 @@ describe('handleACPUpdateMessage', () => {
               [
                 expect.objectContaining({
                   path: '/new',
-                  contentOldText: 'before',
-                  contentNewText: 'after',
+                  contentDiff: { oldText: 'before', newText: 'after' },
                 }),
               ],
             ]
@@ -244,8 +234,7 @@ describe('handleACPUpdateMessage', () => {
         {
           path: '/repo/src/single.ts',
           changeType: 'update',
-          oldString: 'const a = 1;',
-          newString: 'const a = 2;',
+          replacement: { oldText: 'const a = 1;', newText: 'const a = 2;' },
         },
       ],
       [
@@ -860,272 +849,162 @@ describe('handleACPUpdateMessage', () => {
       {
         path: '/tmp/work/notes.md',
         changeType: 'update',
-        contentOldText: '# Notes\n\nalpha line one\nbeta line two',
-        contentNewText: '# Notes\n\nomega line one\nbeta line two',
-        oldString: 'alpha line one',
-        newString: 'omega line one',
-      },
-    ]);
-  });
-
-  it('extracts per-file ACP v2 git_patch edit evidence for Codex multi-file, add, delete, and move without persisting patch text to history', async () => {
-    const { doc, readHistory } = createDoc();
-    const collectedEdits: Array<readonly AcpAgentEditEvidence[]> = [];
-    const callbacks = {
-      getCurrentSessionTurnId: () => 'turn-v2-codex',
-      editCallback: (edits: readonly AcpAgentEditEvidence[]) => {
-        collectedEdits.push(edits);
-      },
-    };
-
-    const store = createAcpEntityStore();
-    const rootId = 'acp-v2-codex';
-    setRootWireSession(store, asAgentWireSessionId(rootId));
-    const resolveScope = (wireSessionId: string) =>
-      resolveEntitySessionScope(store, asAgentWireSessionId(wireSessionId));
-
-    const feedV2 = async (notification: v2.UpdateSessionNotification) => {
-      const domainEvents = mapV2SessionNotification(notification, resolveScope);
-      const transitions = domainEvents.map((ev) => applyDomainEventToEntityStore(store, ev));
-      const legacy = projectEntityTransitionsToLegacyNotifications(transitions, rootId);
-      for (const item of legacy) {
-        await handleACPUpdateMessage(doc, item, callbacks);
-      }
-    };
-
-    const modifyPatch =
-      'diff --git /workspace/edit.ts /workspace/edit.ts\n--- /workspace/edit.ts\n+++ /workspace/edit.ts\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n';
-    const addPatch =
-      'diff --git /workspace/added.ts /workspace/added.ts\nnew file mode 100644\n--- /dev/null\n+++ /workspace/added.ts\n@@ -0,0 +1 @@\n+export const a = 1;\n';
-    const deletePatch =
-      'diff --git /workspace/deleted.ts /workspace/deleted.ts\ndeleted file mode 100644\n--- /workspace/deleted.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-export const gone = true;\n';
-    const movePatch =
-      'diff --git /workspace/old.ts /workspace/new.ts\nrename from /workspace/old.ts\nrename to /workspace/new.ts\n--- /workspace/old.ts\n+++ /workspace/new.ts\n@@ -1 +1 @@\n-old line\n+new line\n';
-
-    await feedV2({
-      sessionId: rootId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'item-multi',
-        title: 'Editing files',
-        kind: 'edit',
-        status: 'in_progress',
-        content: [
-          {
-            type: 'diff',
-            changes: [{ operation: 'modify', path: '/workspace/edit.ts' }],
-            patch: { format: 'git_patch', text: modifyPatch },
-          },
-          {
-            type: 'diff',
-            changes: [{ operation: 'add', path: '/workspace/added.ts' }],
-            patch: { format: 'git_patch', text: addPatch },
-          },
-          {
-            type: 'diff',
-            changes: [{ operation: 'delete', path: '/workspace/deleted.ts' }],
-            patch: { format: 'git_patch', text: deletePatch },
-          },
-          {
-            type: 'diff',
-            changes: [
-              { operation: 'move', oldPath: '/workspace/old.ts', path: '/workspace/new.ts' },
-            ],
-            patch: { format: 'git_patch', text: movePatch },
-          },
-        ],
-        locations: [
-          { path: '/workspace/edit.ts' },
-          { path: '/workspace/added.ts' },
-          { path: '/workspace/deleted.ts' },
-          { path: '/workspace/old.ts' },
-          { path: '/workspace/new.ts' },
-        ],
-      },
-    });
-    expect(collectedEdits).toEqual([]);
-
-    await feedV2({
-      sessionId: rootId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'item-multi',
-        status: 'completed',
-      },
-    });
-
-    expect(collectedEdits).toEqual([
-      [
-        { path: '/workspace/edit.ts', changeType: 'update', unifiedDiff: modifyPatch },
-        { path: '/workspace/added.ts', changeType: 'add', unifiedDiff: addPatch },
-        { path: '/workspace/deleted.ts', changeType: 'delete', unifiedDiff: deletePatch },
-        {
-          path: '/workspace/old.ts',
-          movePath: '/workspace/new.ts',
-          changeType: 'update',
-          unifiedDiff: movePatch,
+        contentDiff: {
+          oldText: '# Notes\n\nalpha line one\nbeta line two',
+          newText: '# Notes\n\nomega line one\nbeta line two',
         },
-      ],
+        replacement: {
+          oldText: 'alpha line one',
+          newText: 'omega line one',
+        },
+      },
     ]);
-
-    const serializedHistory = JSON.stringify(readHistory());
-    expect(serializedHistory).not.toContain('diff --git');
-    expect(serializedHistory).not.toContain('ai.lody/v2_diffs');
   });
 
-  it('extracts ACP v2 git_patch edit evidence for Claude Write and Edit with string rawOutput', async () => {
+  it('clears retained v2 diffs on an explicit empty content list', async () => {
     const { doc } = createDoc();
-    const collectedEdits: Array<readonly AcpAgentEditEvidence[]> = [];
+    const edits: unknown[] = [];
     const callbacks = {
-      getCurrentSessionTurnId: () => 'turn-v2-claude',
-      editCallback: (edits: readonly AcpAgentEditEvidence[]) => {
-        collectedEdits.push(edits);
+      getCurrentSessionTurnId: () => 'turn-1',
+      editCallback: (value: unknown) => {
+        edits.push(value);
       },
     };
+    const send = async (update: unknown) =>
+      handleACPUpdateMessage(
+        doc,
+        parseSessionNotification({ sessionId: 'acp-session', update }),
+        callbacks
+      );
 
-    const store = createAcpEntityStore();
-    const rootId = 'acp-v2-claude';
-    setRootWireSession(store, asAgentWireSessionId(rootId));
-    const resolveScope = (wireSessionId: string) =>
-      resolveEntitySessionScope(store, asAgentWireSessionId(wireSessionId));
-
-    const feedV2 = async (notification: v2.UpdateSessionNotification) => {
-      const domainEvents = mapV2SessionNotification(notification, resolveScope);
-      const transitions = domainEvents.map((ev) => applyDomainEventToEntityStore(store, ev));
-      const legacy = projectEntityTransitionsToLegacyNotifications(transitions, rootId);
-      for (const item of legacy) {
-        await handleACPUpdateMessage(doc, item, callbacks);
-      }
-    };
-
-    const writePatch =
-      'diff --git /workspace/old.ts /workspace/old.ts\n--- /workspace/old.ts\n+++ /workspace/old.ts\n@@ -1 +1 @@\n-export const x = 0;\n+export const x = 1;\n';
-
-    await feedV2({
-      sessionId: rootId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'toolu_write',
-        title: 'Write old.ts',
-        kind: 'edit',
-        status: 'pending',
-        locations: [{ path: '/workspace/old.ts' }],
-        rawInput: { file_path: '/workspace/old.ts', content: 'export const x = 1;\n' },
-        content: [
+    await send({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'v2-clear',
+      title: 'Editing files',
+      kind: 'edit',
+      status: 'in_progress',
+      _meta: {
+        [V2_LEGACY_DIFFS_META_KEY]: [
           {
-            type: 'diff',
-            changes: [{ operation: 'modify', path: '/workspace/old.ts' }],
-            patch: { format: 'git_patch', text: writePatch },
+            kind: 'git_patch',
+            patch:
+              'diff --git /ws/a.ts /ws/a.ts\n--- /ws/a.ts\n+++ /ws/a.ts\n@@ -1 +1 @@\n-a\n+b\n',
+            changes: [{ type: 'modify', path: '/ws/a.ts', oldText: '', newText: '' }],
           },
         ],
       },
     });
-    await feedV2({
-      sessionId: rootId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'toolu_write',
-        status: 'completed',
-        rawOutput: 'The file /workspace/old.ts has been updated successfully.',
-      },
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'v2-clear',
+      content: [],
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'v2-clear',
+      status: 'completed',
     });
 
-    expect(collectedEdits).toEqual([
-      [{ path: '/workspace/old.ts', changeType: 'update', unifiedDiff: writePatch }],
+    expect(edits).toEqual([]);
+  });
+});
+
+describe('editEvidenceFromV2Diffs', () => {
+  it('splits combined multi-file git_patch diffs with a/b prefixes, rootPath, and empty delete', () => {
+    const combinedPatch = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-oldA',
+      '+newA',
+      'diff --git a/src/empty.ts b/src/empty.ts',
+      'deleted file mode 100644',
+      'diff --git a/src/old.ts b/src/new.ts',
+      'rename from src/old.ts',
+      'rename to src/new.ts',
+      '--- a/src/old.ts',
+      '+++ b/src/new.ts',
+      '@@ -1 +1 @@',
+      '-before',
+      '+after',
+      '',
+    ].join('\n');
+
+    const result = editEvidenceFromV2Diffs([
+      {
+        kind: 'git_patch',
+        rootPath: '/workspace',
+        patch: combinedPatch,
+        changes: [
+          { type: 'modify', path: 'src/a.ts', oldText: '', newText: '' },
+          { type: 'delete', path: 'src/empty.ts', oldText: '' },
+          { type: 'rename', oldPath: 'src/old.ts', newPath: 'src/new.ts' },
+        ],
+      },
+    ]);
+
+    expect(result).toEqual([
+      expect.objectContaining({
+        changeType: 'update',
+        path: '/workspace/src/a.ts',
+        unifiedDiff: expect.stringContaining('-oldA\n+newA'),
+      }),
+      {
+        changeType: 'delete',
+        path: '/workspace/src/empty.ts',
+        unifiedDiff: 'diff --git a/src/empty.ts b/src/empty.ts\ndeleted file mode 100644\n',
+      },
+      expect.objectContaining({
+        changeType: 'move',
+        path: '/workspace/src/old.ts',
+        movePath: '/workspace/src/new.ts',
+        unifiedDiff: expect.stringContaining('-before\n+after'),
+      }),
     ]);
   });
 
-  it('extracts ACP v2 git_patch edit evidence from subagent child sessions', async () => {
-    const { doc, readHistory, applyAgentBatch } = createDoc();
-    const collectedEdits: Array<{
-      edits: readonly AcpAgentEditEvidence[];
-      entryId?: string;
-    }> = [];
-    const backend = {
-      readHistoryCount: async () => readHistory().length,
-      readHistoryDirectory: async (lo: number, hi: number) =>
-        readHistory()
-          .slice(lo, hi)
-          .map((entry) => ({
-            turnId: entry.id,
-            scalars: { role: entry.role },
-          })),
-      readTurn: async (turnId: string) => {
-        const turn = readHistory().find((item) => item.id === turnId);
-        return turn ? { state: 'ready' as const, turn } : { state: 'missing' as const };
-      },
-      applyAgentBatch,
-      setPlan: async () => {},
-    };
-    const callbacks = {
-      getCurrentSessionTurnId: () => 'turn-v2-sub',
-      targetAssistantEntryId: 'turn-v2-sub',
-      backend,
-      editCallback: (edits: readonly AcpAgentEditEvidence[], entryId?: string) => {
-        collectedEdits.push({ edits, entryId });
-      },
-    };
+  it('infers operations from header-only git_patch diffs and maps structured changes', () => {
+    const headerOnly = [
+      'diff --git a/src/created.ts b/src/created.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/src/created.ts',
+      '@@ -0,0 +1 @@',
+      '+export const created = 1;',
+      'diff --git a/src/removed.ts b/src/removed.ts',
+      'deleted file mode 100644',
+      '--- a/src/removed.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-export const removed = 1;',
+      '',
+    ].join('\n');
 
-    const store = createAcpEntityStore();
-    const rootId = 'acp-v2-root';
-    const childId = 'acp-v2-child';
-    setRootWireSession(store, asAgentWireSessionId(rootId));
-    const resolveScope = (wireSessionId: string) =>
-      resolveEntitySessionScope(store, asAgentWireSessionId(wireSessionId));
-
-    const feedV2 = async (notification: v2.UpdateSessionNotification) => {
-      const domainEvents = mapV2SessionNotification(notification, resolveScope);
-      const transitions = domainEvents.map((ev) => applyDomainEventToEntityStore(store, ev));
-      const legacy = projectEntityTransitionsToLegacyNotifications(transitions, rootId);
-      for (const item of legacy) {
-        await handleACPUpdateMessage(doc, item, callbacks);
-      }
-    };
-
-    const childPatch =
-      'diff --git /workspace/sub.ts /workspace/sub.ts\n--- /workspace/sub.ts\n+++ /workspace/sub.ts\n@@ -1 +1 @@\n-a\n+b\n';
-
-    await feedV2({
-      sessionId: rootId,
-      update: {
-        sessionUpdate: 'subagent_update',
-        sessionId: childId,
-        title: 'Worker',
-        state: { state: 'running' },
-      },
-    });
-    await feedV2({
-      sessionId: childId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'child-edit-1',
-        title: 'Editing files',
-        kind: 'edit',
-        status: 'in_progress',
-        content: [
-          {
-            type: 'diff',
-            changes: [{ operation: 'modify', path: '/workspace/sub.ts' }],
-            patch: { format: 'git_patch', text: childPatch },
-          },
-        ],
-        locations: [{ path: '/workspace/sub.ts' }],
-      },
-    });
-    await feedV2({
-      sessionId: childId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'child-edit-1',
-        status: 'completed',
-      },
-    });
-
-    expect(collectedEdits).toEqual([
+    const result = editEvidenceFromV2Diffs([
+      { kind: 'git_patch', rootPath: '/workspace', patch: headerOnly },
       {
-        entryId: 'turn-v2-sub',
-        edits: [{ path: '/workspace/sub.ts', changeType: 'update', unifiedDiff: childPatch }],
+        kind: 'changes',
+        changes: [
+          { type: 'modify', path: '/workspace/real.ts', oldText: 'old\n', newText: 'new\n' },
+          { type: 'modify', path: '/workspace/placeholder.ts', oldText: '', newText: '' },
+          { type: 'delete', path: '/workspace/del.ts', oldText: 'gone\n' },
+          { type: 'rename', oldPath: '/workspace/from.ts', newPath: '/workspace/to.ts' },
+        ],
       },
+    ]);
+
+    expect(result).toEqual([
+      expect.objectContaining({ changeType: 'add', path: '/workspace/src/created.ts' }),
+      expect.objectContaining({ changeType: 'delete', path: '/workspace/src/removed.ts' }),
+      {
+        changeType: 'update',
+        path: '/workspace/real.ts',
+        contentDiff: { oldText: 'old\n', newText: 'new\n' },
+      },
+      { changeType: 'update', path: '/workspace/placeholder.ts' },
+      { changeType: 'delete', path: '/workspace/del.ts', deletedText: 'gone\n' },
+      { changeType: 'move', path: '/workspace/from.ts', movePath: '/workspace/to.ts' },
     ]);
   });
 });

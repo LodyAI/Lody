@@ -7460,12 +7460,6 @@ export class MessageHandler {
     return [...result.events];
   }
 
-  private mergeCodeCollabTurnDiffEvents(
-    events: readonly CodeCollabV2PendingDiffStoreEvent[]
-  ): CodeCollabV2DiffStoreEvent[] {
-    return mergePendingDiffStoreEvents(events);
-  }
-
   private async persistCodeCollabTurnDiffsOnce(
     sessionId: SessionId,
     turnId: string,
@@ -7503,7 +7497,7 @@ export class MessageHandler {
         signal
       );
       signal?.throwIfAborted();
-      const mergedEvents = this.mergeCodeCollabTurnDiffEvents([...acpEvents, ...gapEvents]);
+      const mergedEvents = mergePendingDiffStoreEvents([...acpEvents, ...gapEvents]);
       if (mergedEvents.length === 0) {
         return false;
       }

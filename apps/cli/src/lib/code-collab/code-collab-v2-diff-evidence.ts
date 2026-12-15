@@ -8,7 +8,11 @@ import { resolveProjectFileTarget } from '@/session/worktree/project-member-acce
 import { applyPatch, parsePatch, reversePatch } from 'diff';
 import fs from 'fs';
 
-import type { AcpStandardDiffBlockEvidence } from '@/lib/acp/history';
+import type {
+  AcpAgentEditEvidence,
+  AcpStandardDiffBlockEvidence,
+  TextReplacementPair,
+} from '@/lib/acp/history';
 import type { CodeCollabV2DiffStoreEvent } from './code-collab-v2-diff-store';
 
 export type CodeCollabV2PendingDiffStoreEvent = CodeCollabV2DiffStoreEvent & {
@@ -36,6 +40,21 @@ export type NormalizeStandardDiffEvidenceInput = {
   readonly diff: AcpStandardDiffBlockEvidence;
   readonly readCurrentText?: (absolutePath: string) => Promise<string | null>;
 };
+
+export type AgentEditLatestText =
+  | { readonly status: 'tracked'; readonly text: string | null }
+  | { readonly status: 'too_large'; readonly rawBytes: number }
+  | { readonly status: 'untracked' };
+
+export type PendingAgentEditBatchFailure = {
+  readonly path: string;
+  readonly changeType: 'update' | 'add' | 'delete';
+  readonly latestTextStatus: AgentEditLatestText['status'];
+};
+
+export type PendingAgentEditBatchResult =
+  | { readonly ok: true; readonly events: readonly CodeCollabV2PendingDiffStoreEvent[] }
+  | { readonly ok: false; readonly failure: PendingAgentEditBatchFailure };
 
 export function pendingEventFromWriteTextFileEvidence(
   evidence: CodeCollabV2WriteTextFileEvidence
@@ -79,19 +98,9 @@ export async function pendingEventFromStandardDiffEvidence(
     return null;
   }
 
-  if (input.diff.newText === currentText) {
-    return {
-      path: resolved.absolutePath,
-      oldText: input.diff.oldText,
-      newText: currentText,
-      oldTextEvidence: 'strong',
-    };
-  }
-
-  const reconstructedOldText = reconstructOldTextFromSingleReplacement({
-    currentText,
-    oldFragment: input.diff.oldText,
-    newFragment: input.diff.newText,
+  const reconstructedOldText = reconstructOldTextFromVerifiedPair(currentText, {
+    oldText: input.diff.oldText,
+    newText: input.diff.newText,
   });
   if (reconstructedOldText === null) {
     return null;
@@ -105,105 +114,59 @@ export async function pendingEventFromStandardDiffEvidence(
   };
 }
 
-export type AgentEditEvidenceForDiffStore = {
-  readonly path: string;
-  readonly changeType: 'update' | 'add' | 'delete';
-  readonly unifiedDiff?: string | undefined;
-  readonly movePath?: string | undefined;
-  readonly fullNewText?: string | undefined;
-  readonly contentOldText?: string | undefined;
-  readonly contentNewText?: string | undefined;
-  readonly oldString?: string | undefined;
-  readonly newString?: string | undefined;
-};
-
-export type AgentEditLatestText =
-  | { readonly status: 'tracked'; readonly text: string | null }
-  | { readonly status: 'too_large'; readonly rawBytes: number }
-  | { readonly status: 'untracked' };
-
-export type PendingAgentEditBatchFailure = {
-  readonly path: string;
-  readonly changeType: 'update' | 'add' | 'delete';
-  readonly latestTextStatus: AgentEditLatestText['status'];
-};
-
-export type PendingAgentEditBatchResult =
-  | { readonly ok: true; readonly events: readonly CodeCollabV2PendingDiffStoreEvent[] }
-  | { readonly ok: false; readonly failure: PendingAgentEditBatchFailure };
-
-/**
- * Build a diff-store event for an edit-tool change (Codex `apply_patch` et al) that bypasses
- * `fs/write_text_file` and standard ACP diff blocks. `newText` is the file's CURRENT content;
- * `oldText` is resolved in priority order — verified agent-reported pre-image, unified git patch
- * reverse-apply, single-fragment reverse, then CHAINING from the previous recorded state for this
- * path (`latestText`). Missing pre-image for a first-seen update is not recoverable at this layer;
- * returning a synthetic `old === new` event would persist a fake +0/-0 turn diff and hide capture loss.
- */
-export async function pendingEventFromAgentEditEvidence(input: {
-  readonly workspaceRoot: string;
-  readonly fileRoots?: readonly SessionFileRoot[];
-  readonly edit: AgentEditEvidenceForDiffStore;
-  readonly latestText: AgentEditLatestText;
-  readonly readCurrentText?: (absolutePath: string) => Promise<string | null>;
-}): Promise<CodeCollabV2PendingDiffStoreEvent | null> {
-  const resolved = resolveCodeCollabV2EvidencePath(
-    input.workspaceRoot,
-    input.edit.path,
-    input.fileRoots
-  );
-  if (!resolved) {
-    return null;
-  }
-  const readCurrentText = input.readCurrentText ?? readUtf8TextIfExists;
-  const newText =
-    input.edit.changeType === 'delete' ? null : await readCurrentText(resolved.absolutePath);
-  // An update/add whose file we cannot read (deleted out from under us, binary, etc.) carries
-  // no usable new side — skip rather than record a bogus event.
-  if (newText === null && input.edit.changeType !== 'delete') {
-    return null;
-  }
-
-  const old = resolveAgentEditOldText({
-    edit: input.edit,
-    currentText: newText,
-    latestText: input.latestText,
-  });
-  if (!old) {
-    return null;
-  }
-
-  return {
-    path: resolved.absolutePath,
-    oldText: old.text,
-    newText,
-    oldTextEvidence: old.evidence,
-  };
-}
+type UpdateEditEvidence = Extract<AcpAgentEditEvidence, { changeType: 'update' }>;
+type DeleteEditEvidence = Extract<AcpAgentEditEvidence, { changeType: 'delete' }>;
 
 type ResolvedBatchEditStep =
+  | { readonly kind: 'add'; readonly resolved: CodeCollabV2ResolvedEvidencePath }
   | {
-      readonly kind: 'in_place';
-      readonly edit: AgentEditEvidenceForDiffStore;
+      readonly kind: 'update';
       readonly resolved: CodeCollabV2ResolvedEvidencePath;
-      readonly changeType: 'update' | 'add' | 'delete';
+      readonly edit: UpdateEditEvidence;
+    }
+  | {
+      readonly kind: 'delete';
+      readonly resolved: CodeCollabV2ResolvedEvidencePath;
+      readonly edit: DeleteEditEvidence;
     }
   | {
       readonly kind: 'move';
-      readonly edit: AgentEditEvidenceForDiffStore;
       readonly oldResolved: CodeCollabV2ResolvedEvidencePath;
       readonly newResolved: CodeCollabV2ResolvedEvidencePath;
+      readonly unifiedDiff?: string;
+    };
+
+type PathResolutionMeta = {
+  readonly resolved: CodeCollabV2ResolvedEvidencePath;
+  readonly reportPath: string;
+  readonly finalChangeType: 'update' | 'add' | 'delete';
+};
+
+type ReverseUnifiedDiffInput =
+  | { readonly mode: 'delete'; readonly unifiedDiff: string }
+  | {
+      readonly mode: 'update';
+      readonly unifiedDiff: string;
+      readonly currentText: string;
+      readonly allowPureRename?: boolean;
     };
 
 /**
- * Convert an ordered turn batch of edit-tool evidences into start-of-turn -> end-of-turn
- * diff-store events by walking edits in reverse against the final on-disk file texts.
+ * Convert a turn's chronological edit-tool evidences into start-of-turn -> end-of-turn
+ * diff-store events by walking edits in reverse against post-turn on-disk file texts.
+ *
+ * Invariants:
+ * - `edits` must be in chronological execution order and `readCurrentText` must observe
+ *   the post-turn disk state before any successor turn writes to the workspace.
+ * - `getLatestText` is queried lazily only for paths whose direct evidence could not
+ *   reconstruct a verified pre-image; an unresolvable path fails loudly rather than
+ *   fabricating a synthetic diff.
  */
 export async function pendingEventsFromAgentEditEvidenceBatch(input: {
   readonly workspaceRoot: string;
   readonly fileRoots?: readonly SessionFileRoot[];
   readonly coveredRelativePaths?: ReadonlySet<string>;
-  readonly edits: readonly AgentEditEvidenceForDiffStore[];
+  readonly edits: readonly AcpAgentEditEvidence[];
   readonly getLatestText: (relativePath: string) => Promise<AgentEditLatestText>;
   readonly readCurrentText?: (absolutePath: string) => Promise<string | null>;
   readonly signal?: AbortSignal;
@@ -212,111 +175,91 @@ export async function pendingEventsFromAgentEditEvidenceBatch(input: {
   const readCurrentText = input.readCurrentText ?? readUtf8TextIfExists;
 
   const steps: ResolvedBatchEditStep[] = [];
-  const pathMeta = new Map<
-    string,
-    {
-      readonly resolved: CodeCollabV2ResolvedEvidencePath;
-      readonly lastEdit: AgentEditEvidenceForDiffStore;
-      readonly endsDeleted: boolean;
-    }
-  >();
+  const pathMeta = new Map<string, PathResolutionMeta>();
+
+  const recordPathMeta = (
+    resolved: CodeCollabV2ResolvedEvidencePath,
+    reportPath: string,
+    finalChangeType: 'update' | 'add' | 'delete'
+  ): void => {
+    pathMeta.set(resolved.relativePath, { resolved, reportPath, finalChangeType });
+  };
 
   for (const edit of edits) {
     const resolvedPath = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.path, fileRoots);
-    const resolvedMove = edit.movePath
-      ? resolveCodeCollabV2EvidencePath(workspaceRoot, edit.movePath, fileRoots)
-      : null;
 
-    if (edit.movePath) {
+    if (edit.changeType === 'move') {
+      const resolvedMove = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.movePath, fileRoots);
       if (resolvedPath && resolvedMove && resolvedPath.relativePath !== resolvedMove.relativePath) {
         steps.push({
           kind: 'move',
-          edit,
           oldResolved: resolvedPath,
           newResolved: resolvedMove,
+          ...(edit.unifiedDiff !== undefined ? { unifiedDiff: edit.unifiedDiff } : {}),
         });
-        pathMeta.set(resolvedPath.relativePath, {
-          resolved: resolvedPath,
-          lastEdit: { ...edit, changeType: 'delete' },
-          endsDeleted: true,
-        });
-        pathMeta.set(resolvedMove.relativePath, {
-          resolved: resolvedMove,
-          lastEdit: { ...edit, path: edit.movePath, changeType: 'add' },
-          endsDeleted: false,
-        });
+        recordPathMeta(resolvedPath, edit.path, 'delete');
+        recordPathMeta(resolvedMove, edit.movePath, 'add');
         continue;
       }
       if (!resolvedPath && resolvedMove) {
-        const addedEdit: AgentEditEvidenceForDiffStore = {
-          ...edit,
-          path: edit.movePath,
-          movePath: undefined,
-          changeType: 'add',
-        };
-        steps.push({
-          kind: 'in_place',
-          edit: addedEdit,
-          resolved: resolvedMove,
-          changeType: 'add',
-        });
-        pathMeta.set(resolvedMove.relativePath, {
-          resolved: resolvedMove,
-          lastEdit: addedEdit,
-          endsDeleted: false,
-        });
+        steps.push({ kind: 'add', resolved: resolvedMove });
+        recordPathMeta(resolvedMove, edit.movePath, 'add');
         continue;
       }
       if (resolvedPath && !resolvedMove) {
-        const deletedEdit: AgentEditEvidenceForDiffStore = {
-          ...edit,
-          movePath: undefined,
-          changeType: 'delete',
-        };
         steps.push({
-          kind: 'in_place',
-          edit: deletedEdit,
+          kind: 'delete',
           resolved: resolvedPath,
-          changeType: 'delete',
+          edit: {
+            changeType: 'delete',
+            path: edit.path,
+            ...(edit.unifiedDiff !== undefined ? { unifiedDiff: edit.unifiedDiff } : {}),
+          },
         });
-        pathMeta.set(resolvedPath.relativePath, {
-          resolved: resolvedPath,
-          lastEdit: deletedEdit,
-          endsDeleted: true,
-        });
+        recordPathMeta(resolvedPath, edit.path, 'delete');
         continue;
       }
+      if (!resolvedPath) {
+        continue;
+      }
+      steps.push({
+        kind: 'update',
+        resolved: resolvedPath,
+        edit: {
+          changeType: 'update',
+          path: edit.path,
+          ...(edit.unifiedDiff !== undefined ? { unifiedDiff: edit.unifiedDiff } : {}),
+        },
+      });
+      recordPathMeta(resolvedPath, edit.path, 'update');
+      continue;
     }
 
     if (!resolvedPath) {
       continue;
     }
-    steps.push({
-      kind: 'in_place',
-      edit,
-      resolved: resolvedPath,
-      changeType: edit.changeType,
-    });
-    pathMeta.set(resolvedPath.relativePath, {
-      resolved: resolvedPath,
-      lastEdit: edit,
-      endsDeleted: edit.changeType === 'delete',
-    });
+
+    if (edit.changeType === 'add') {
+      steps.push({ kind: 'add', resolved: resolvedPath });
+    } else if (edit.changeType === 'delete') {
+      steps.push({ kind: 'delete', resolved: resolvedPath, edit });
+    } else {
+      steps.push({ kind: 'update', resolved: resolvedPath, edit });
+    }
+    recordPathMeta(resolvedPath, edit.path, edit.changeType);
   }
 
-  let hasUncoveredPath = false;
-  for (const relPath of pathMeta.keys()) {
-    if (!coveredRelativePaths?.has(relPath)) {
-      hasUncoveredPath = true;
-      break;
-    }
-  }
+  const hasUncoveredPath = [...pathMeta.keys()].some(
+    (relPath) => !coveredRelativePaths?.has(relPath)
+  );
   if (!hasUncoveredPath) {
     return { ok: true, events: [] };
   }
 
-  const finalTextByPath = new Map<string, string | null>();
-  const unreadablePaths = new Set<string>();
+  const finalStateByPath = new Map<
+    string,
+    { readonly ok: true; readonly text: string | null } | { readonly ok: false }
+  >();
   const diskReadCache = new Map<string, Promise<string | null>>();
   const readOnce = (absolutePath: string): Promise<string | null> => {
     let pending = diskReadCache.get(absolutePath);
@@ -328,30 +271,16 @@ export async function pendingEventsFromAgentEditEvidenceBatch(input: {
   };
 
   for (const [relPath, meta] of pathMeta) {
-    if (meta.endsDeleted) {
-      finalTextByPath.set(relPath, null);
+    if (meta.finalChangeType === 'delete') {
+      finalStateByPath.set(relPath, { ok: true, text: null });
       continue;
     }
     signal?.throwIfAborted();
     const text = await readOnce(meta.resolved.absolutePath);
-    if (text === null) {
-      unreadablePaths.add(relPath);
-    } else {
-      finalTextByPath.set(relPath, text);
-    }
+    finalStateByPath.set(relPath, text === null ? { ok: false } : { ok: true, text });
   }
 
-  const cursor = new Map<
-    string,
-    { readonly resolved: true; readonly text: string | null } | { readonly resolved: false }
-  >();
-  for (const [relPath] of pathMeta) {
-    if (unreadablePaths.has(relPath)) {
-      cursor.set(relPath, { resolved: false });
-    } else {
-      cursor.set(relPath, { resolved: true, text: finalTextByPath.get(relPath) ?? null });
-    }
-  }
+  const cursor = new Map(finalStateByPath);
 
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const step = steps[i]!;
@@ -359,37 +288,42 @@ export async function pendingEventsFromAgentEditEvidenceBatch(input: {
       const oldRel = step.oldResolved.relativePath;
       const newRel = step.newResolved.relativePath;
       const afterNew = cursor.get(newRel);
-      if (afterNew?.resolved && typeof afterNew.text === 'string') {
-        const beforeOld = reconstructMovePreImage(step.edit, afterNew.text);
-        cursor.set(
-          oldRel,
-          beforeOld !== null ? { resolved: true, text: beforeOld } : { resolved: false }
-        );
+      if (afterNew?.ok && typeof afterNew.text === 'string') {
+        const beforeOld =
+          step.unifiedDiff !== undefined
+            ? reconstructOldTextFromUnifiedDiff({
+                mode: 'update',
+                unifiedDiff: step.unifiedDiff,
+                currentText: afterNew.text,
+                allowPureRename: true,
+              })
+            : afterNew.text;
+        cursor.set(oldRel, beforeOld !== null ? { ok: true, text: beforeOld } : { ok: false });
       } else {
-        cursor.set(oldRel, { resolved: false });
+        cursor.set(oldRel, { ok: false });
       }
-      cursor.set(newRel, { resolved: true, text: null });
+      cursor.set(newRel, { ok: true, text: null });
       continue;
     }
 
     const relPath = step.resolved.relativePath;
-    if (step.changeType === 'add') {
-      cursor.set(relPath, { resolved: true, text: null });
+    if (step.kind === 'add') {
+      cursor.set(relPath, { ok: true, text: null });
       continue;
     }
 
-    if (step.changeType === 'delete') {
+    if (step.kind === 'delete') {
       const before = reconstructDeletePreImage(step.edit);
-      cursor.set(relPath, before !== null ? { resolved: true, text: before } : { resolved: false });
+      cursor.set(relPath, before !== null ? { ok: true, text: before } : { ok: false });
       continue;
     }
 
     const after = cursor.get(relPath);
-    if (after?.resolved && typeof after.text === 'string') {
+    if (after?.ok && typeof after.text === 'string') {
       const before = reconstructUpdatePreImage(step.edit, after.text);
-      cursor.set(relPath, before !== null ? { resolved: true, text: before } : { resolved: false });
+      cursor.set(relPath, before !== null ? { ok: true, text: before } : { ok: false });
     } else {
-      cursor.set(relPath, { resolved: false });
+      cursor.set(relPath, { ok: false });
     }
   }
 
@@ -399,20 +333,21 @@ export async function pendingEventsFromAgentEditEvidenceBatch(input: {
       continue;
     }
     signal?.throwIfAborted();
-    if (!meta.endsDeleted && unreadablePaths.has(relPath)) {
+    const finalState = finalStateByPath.get(relPath);
+    if (!finalState?.ok) {
       return {
         ok: false,
         failure: {
-          path: meta.lastEdit.path,
-          changeType: meta.lastEdit.changeType,
+          path: meta.reportPath,
+          changeType: meta.finalChangeType,
           latestTextStatus: 'untracked',
         },
       };
     }
-    const newText = meta.endsDeleted ? null : (finalTextByPath.get(relPath) ?? null);
+
     const preImage = cursor.get(relPath);
     let oldText: string | null;
-    if (preImage?.resolved) {
+    if (preImage?.ok) {
       oldText = preImage.text;
     } else {
       const latestText = await getLatestText(relPath);
@@ -421,18 +356,19 @@ export async function pendingEventsFromAgentEditEvidenceBatch(input: {
         return {
           ok: false,
           failure: {
-            path: meta.lastEdit.path,
-            changeType: meta.lastEdit.changeType,
+            path: meta.reportPath,
+            changeType: meta.finalChangeType,
             latestTextStatus: latestText.status,
           },
         };
       }
       oldText = latestText.text;
     }
+
     events.push({
       path: meta.resolved.absolutePath,
       oldText,
-      newText,
+      newText: finalState.text,
       oldTextEvidence: 'strong',
     });
   }
@@ -440,21 +376,14 @@ export async function pendingEventsFromAgentEditEvidenceBatch(input: {
   return { ok: true, events };
 }
 
-function reconstructVerifiedContentOldText(
-  edit: AgentEditEvidenceForDiffStore,
-  currentText: string
+function reconstructOldTextFromVerifiedPair(
+  currentText: string,
+  pair: TextReplacementPair
 ): string | null {
-  if (typeof edit.contentOldText !== 'string' || typeof edit.contentNewText !== 'string') {
-    return null;
+  if (pair.newText === currentText) {
+    return pair.oldText;
   }
-  if (edit.contentNewText === currentText) {
-    return edit.contentOldText;
-  }
-  return reconstructOldTextFromSingleReplacement({
-    currentText,
-    oldFragment: edit.contentOldText,
-    newFragment: edit.contentNewText,
-  });
+  return reconstructOldTextFromSingleReplacement(currentText, pair);
 }
 
 function isDeletedEmptyFilePatch(patchText: string): boolean {
@@ -469,25 +398,16 @@ function isPureRenamePatch(patchText: string): boolean {
   );
 }
 
-function reconstructOldTextFromUnifiedDiff(options: {
-  readonly changeType: 'update' | 'delete';
-  readonly unifiedDiff: string;
-  readonly currentText: string | null;
-  readonly allowPureRename?: boolean;
-}): string | null {
-  const { changeType, unifiedDiff, currentText, allowPureRename } = options;
+function reconstructOldTextFromUnifiedDiff(input: ReverseUnifiedDiffInput): string | null {
   let parsed;
   try {
-    parsed = parsePatch(unifiedDiff);
+    parsed = parsePatch(input.unifiedDiff);
   } catch {
     return null;
   }
 
   if (parsed.length === 1 && parsed[0]!.hunks.length > 0) {
-    const baseText = changeType === 'delete' ? '' : currentText;
-    if (baseText === null) {
-      return null;
-    }
+    const baseText = input.mode === 'delete' ? '' : input.currentText;
     try {
       const reversed = reversePatch(parsed[0]!);
       const restored = applyPatch(baseText, reversed);
@@ -497,33 +417,36 @@ function reconstructOldTextFromUnifiedDiff(options: {
     }
   }
 
-  if (changeType === 'delete' && isDeletedEmptyFilePatch(unifiedDiff)) {
+  const hasNoHunks = parsed.length <= 1 && (parsed[0]?.hunks.length ?? 0) === 0;
+  if (!hasNoHunks) {
+    return null;
+  }
+
+  if (input.mode === 'delete' && isDeletedEmptyFilePatch(input.unifiedDiff)) {
     return '';
   }
 
   if (
-    changeType === 'update' &&
-    allowPureRename === true &&
-    currentText !== null &&
-    isPureRenamePatch(unifiedDiff)
+    input.mode === 'update' &&
+    input.allowPureRename === true &&
+    isPureRenamePatch(input.unifiedDiff)
   ) {
-    return currentText;
+    return input.currentText;
   }
 
   return null;
 }
 
-function reconstructUpdatePreImage(
-  edit: AgentEditEvidenceForDiffStore,
-  currentText: string
-): string | null {
-  const verifiedContent = reconstructVerifiedContentOldText(edit, currentText);
-  if (verifiedContent !== null) {
-    return verifiedContent;
+function reconstructUpdatePreImage(edit: UpdateEditEvidence, currentText: string): string | null {
+  if (edit.contentDiff !== undefined) {
+    const verified = reconstructOldTextFromVerifiedPair(currentText, edit.contentDiff);
+    if (verified !== null) {
+      return verified;
+    }
   }
   if (edit.unifiedDiff !== undefined) {
     const fromPatch = reconstructOldTextFromUnifiedDiff({
-      changeType: 'update',
+      mode: 'update',
       unifiedDiff: edit.unifiedDiff,
       currentText,
     });
@@ -531,86 +454,23 @@ function reconstructUpdatePreImage(
       return fromPatch;
     }
   }
-  if (edit.oldString !== undefined && edit.newString !== undefined) {
-    return reconstructOldTextFromSingleReplacement({
-      currentText,
-      oldFragment: edit.oldString,
-      newFragment: edit.newString,
-    });
+  if (edit.replacement !== undefined) {
+    return reconstructOldTextFromSingleReplacement(currentText, edit.replacement);
   }
   return null;
 }
 
-function reconstructMovePreImage(
-  edit: AgentEditEvidenceForDiffStore,
-  currentNewText: string
-): string | null {
-  if (edit.unifiedDiff !== undefined) {
-    return reconstructOldTextFromUnifiedDiff({
-      changeType: 'update',
-      unifiedDiff: edit.unifiedDiff,
-      currentText: currentNewText,
-      allowPureRename: true,
-    });
-  }
-  return currentNewText;
-}
-
-function reconstructDeletePreImage(edit: AgentEditEvidenceForDiffStore): string | null {
+function reconstructDeletePreImage(edit: DeleteEditEvidence): string | null {
   if (edit.unifiedDiff !== undefined) {
     const fromPatch = reconstructOldTextFromUnifiedDiff({
-      changeType: 'delete',
+      mode: 'delete',
       unifiedDiff: edit.unifiedDiff,
-      currentText: null,
     });
     if (fromPatch !== null) {
       return fromPatch;
     }
   }
-  if (
-    typeof edit.contentOldText === 'string' &&
-    (edit.contentNewText === undefined || edit.contentNewText === '')
-  ) {
-    return edit.contentOldText;
-  }
-  return null;
-}
-
-function resolveAgentEditOldText(input: {
-  readonly edit: AgentEditEvidenceForDiffStore;
-  readonly currentText: string | null;
-  readonly latestText: AgentEditLatestText;
-}): { readonly text: string | null; readonly evidence: 'strong' | 'standard-null' } | null {
-  const { edit, currentText, latestText } = input;
-  if (edit.changeType === 'delete') {
-    const deletedPreImage = reconstructDeletePreImage(edit);
-    if (deletedPreImage !== null) {
-      return { text: deletedPreImage, evidence: 'strong' };
-    }
-    if (latestText.status === 'tracked') {
-      return { text: latestText.text, evidence: 'strong' };
-    }
-    return null;
-  }
-
-  if (edit.changeType === 'add') {
-    if (latestText.status === 'tracked') {
-      return { text: latestText.text, evidence: 'strong' };
-    }
-    return { text: null, evidence: 'strong' };
-  }
-
-  if (currentText !== null) {
-    const directPreImage = reconstructUpdatePreImage(edit, currentText);
-    if (directPreImage !== null) {
-      return { text: directPreImage, evidence: 'strong' };
-    }
-  }
-  // Chain from the previous recorded "new" for this path.
-  if (latestText.status === 'tracked') {
-    return { text: latestText.text, evidence: 'strong' };
-  }
-  return null;
+  return edit.deletedText ?? null;
 }
 
 export function mergePendingDiffStoreEvents(
@@ -654,25 +514,25 @@ export function resolveCodeCollabV2EvidencePath(
     : null;
 }
 
-function reconstructOldTextFromSingleReplacement(options: {
-  readonly currentText: string;
-  readonly oldFragment: string;
-  readonly newFragment: string;
-}): string | null {
-  const { currentText, oldFragment, newFragment } = options;
-  if (newFragment.length === 0) {
+function reconstructOldTextFromSingleReplacement(
+  currentText: string,
+  pair: TextReplacementPair
+): string | null {
+  if (pair.newText.length === 0) {
     return null;
   }
 
-  let index = currentText.indexOf(newFragment);
+  const index = currentText.indexOf(pair.newText);
   if (index < 0) {
     return null;
   }
-  if (currentText.indexOf(newFragment, index + newFragment.length) >= 0) {
+  if (currentText.indexOf(pair.newText, index + pair.newText.length) >= 0) {
     return null;
   }
 
-  return currentText.slice(0, index) + oldFragment + currentText.slice(index + newFragment.length);
+  return (
+    currentText.slice(0, index) + pair.oldText + currentText.slice(index + pair.newText.length)
+  );
 }
 
 export async function readUtf8TextIfExists(absolutePath: string): Promise<string | null> {

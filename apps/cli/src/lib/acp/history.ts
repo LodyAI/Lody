@@ -2,7 +2,7 @@ import path from 'node:path';
 import { formatPatch, parsePatch } from 'diff';
 import { v4 as uuidV4 } from 'uuid';
 import { isLodySubagentEvent, isLodySubagentOutput } from 'acp-extension-core';
-import type { CanonicalDiff } from '@lody/shared/agent-domain';
+import type { CanonicalDiff, CanonicalFileChange } from '@lody/shared/agent-domain';
 
 import type {
   AcpSessionNotification,
@@ -105,7 +105,7 @@ type ToolCallAccumulator = {
   /** Unprojected ACP v2 canonical diffs retained from non-terminal updates. */
   editV2Diffs?: readonly CanonicalDiff[];
   /** Edit-tool `old_string`/`new_string` from an in-progress update's rawInput. */
-  editReplacement?: { oldString: string; newString: string };
+  editReplacement?: TextReplacementPair;
   /** Retained `rawInput` record from non-terminal edit tool notifications. */
   editRawInput?: Record<string, unknown>;
   /** Retained file locations from non-terminal edit tool notifications. */
@@ -905,16 +905,7 @@ const enrichNotificationBatch = (
         rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
           ? (rawInput as Record<string, unknown>)
           : undefined;
-      const replacement =
-        rawInputRecord !== undefined &&
-        typeof rawInputRecord.old_string === 'string' &&
-        typeof rawInputRecord.new_string === 'string'
-          ? { oldString: rawInputRecord.old_string, newString: rawInputRecord.new_string }
-          : rawInputRecord !== undefined &&
-              typeof rawInputRecord.oldText === 'string' &&
-              typeof rawInputRecord.newText === 'string'
-            ? { oldString: rawInputRecord.oldText, newString: rawInputRecord.newText }
-            : undefined;
+      const replacement = extractEditReplacement(rawInputRecord);
       const updateLocations = Array.isArray(update.locations)
         ? update.locations.filter((loc): loc is { path: string } =>
             Boolean(loc && typeof loc.path === 'string' && loc.path.trim().length > 0)
@@ -1365,30 +1356,45 @@ const filterNotificationsForHistory = (
   };
 };
 
-/**
- * Evidence of one agent file edit extracted from a completed edit tool call. Per-turn diff
- * capture reconstructs full old/new text from it (specs/code-collab.md "ACP 可见编辑").
- *
- * `unifiedDiff` comes from Codex apply_patch payloads (`rawOutput.changes`) and supports exact
- * reconstruction. `fullNewText` is only set when the payload proves the complete new text
- * (an ACP diff content block with `oldText: null` — a created file). `contentOldText`/
- * `contentNewText` carry the raw diff content block texts and `oldString`/`newString` the
- * Edit-tool replacement pair from `rawInput`; both MAY be fragments, so the capture side must
- * verify them against the on-disk post-edit text before trusting them as file content —
- * treating fragments as full text is how truncated bases corrupted per-turn diffs before
- * this evidence shape.
- */
-export type AcpAgentEditEvidence = {
-  readonly path: string;
-  readonly changeType: 'update' | 'add' | 'delete';
-  readonly unifiedDiff?: string;
-  readonly movePath?: string;
-  readonly fullNewText?: string;
-  readonly contentOldText?: string;
-  readonly contentNewText?: string;
-  readonly oldString?: string;
-  readonly newString?: string;
+/** Paired pre/post text (full file or fragment) that must be verified against post-edit disk text. */
+export type TextReplacementPair = {
+  readonly oldText: string;
+  readonly newText: string;
 };
+
+/**
+ * Evidence of one agent file edit extracted from a completed edit tool call.
+ *
+ * `unifiedDiff` comes from ACP v2 `git_patch` or Codex v1 `rawOutput.changes` and supports exact
+ * reverse-apply reconstruction. `contentDiff` and `replacement` MAY be fragments, so consumers
+ * must verify them against post-edit disk text before trusting them as full file content.
+ */
+export type AcpAgentEditEvidence =
+  | {
+      readonly changeType: 'add';
+      readonly path: string;
+      readonly unifiedDiff?: string;
+    }
+  | {
+      readonly changeType: 'update';
+      readonly path: string;
+      readonly unifiedDiff?: string;
+      readonly contentDiff?: TextReplacementPair;
+      readonly replacement?: TextReplacementPair;
+    }
+  | {
+      readonly changeType: 'delete';
+      readonly path: string;
+      readonly unifiedDiff?: string;
+      /** Exact pre-delete file text (never a fragment). */
+      readonly deletedText?: string;
+    }
+  | {
+      readonly changeType: 'move';
+      readonly path: string;
+      readonly movePath: string;
+      readonly unifiedDiff?: string;
+    };
 
 export type AcpStandardDiffBlockEvidence = {
   readonly path: string;
@@ -1396,32 +1402,59 @@ export type AcpStandardDiffBlockEvidence = {
   readonly newText: string;
 };
 
-const RAW_CHANGE_TYPES = new Set(['update', 'add', 'delete']);
+function extractEditReplacement(
+  rawInput: Record<string, unknown> | undefined
+): TextReplacementPair | undefined {
+  if (rawInput === undefined) return undefined;
+  if (typeof rawInput.old_string === 'string' && typeof rawInput.new_string === 'string') {
+    return { oldText: rawInput.old_string, newText: rawInput.new_string };
+  }
+  if (typeof rawInput.oldText === 'string' && typeof rawInput.newText === 'string') {
+    return { oldText: rawInput.oldText, newText: rawInput.newText };
+  }
+  return undefined;
+}
 
 function editEvidenceFromRawChanges(rawValue: unknown): Map<string, AcpAgentEditEvidence> {
   const evidence = new Map<string, AcpAgentEditEvidence>();
   if (typeof rawValue !== 'object' || rawValue === null) return evidence;
   const changes = (rawValue as { readonly changes?: unknown }).changes;
   if (typeof changes !== 'object' || changes === null) return evidence;
-  for (const [path, change] of Object.entries(changes)) {
-    if (!path || typeof change !== 'object' || change === null) continue;
+  for (const [entryPath, change] of Object.entries(changes)) {
+    if (!entryPath || typeof change !== 'object' || change === null) continue;
     const record = change as Record<string, unknown>;
     const rawType = typeof record.type === 'string' ? record.type : 'update';
-    const changeType = (RAW_CHANGE_TYPES.has(rawType) ? rawType : 'update') as
-      | 'update'
-      | 'add'
-      | 'delete';
     const unifiedDiff = typeof record.unified_diff === 'string' ? record.unified_diff : undefined;
     const movePath =
       typeof record.move_path === 'string' && record.move_path.length > 0
         ? record.move_path
         : undefined;
-    evidence.set(path, {
-      path,
-      changeType,
-      ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
-      ...(movePath === undefined ? {} : { movePath }),
-    });
+    if (movePath !== undefined) {
+      evidence.set(entryPath, {
+        changeType: 'move',
+        path: entryPath,
+        movePath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    } else if (rawType === 'add') {
+      evidence.set(entryPath, {
+        changeType: 'add',
+        path: entryPath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    } else if (rawType === 'delete') {
+      evidence.set(entryPath, {
+        changeType: 'delete',
+        path: entryPath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    } else {
+      evidence.set(entryPath, {
+        changeType: 'update',
+        path: entryPath,
+        ...(unifiedDiff === undefined ? {} : { unifiedDiff }),
+      });
+    }
   }
   return evidence;
 }
@@ -1474,8 +1507,8 @@ function patchMatchesPath(
   if (rootPath) {
     const resolvedCandidate = resolveV2DiffPath(candidatePath, rootPath).replace(/\\/g, '/');
     if (normalizedHeader === resolvedCandidate) return true;
-    const resolvedHeader = resolveV2DiffPath(stripped, rootPath).replace(/\\/g, '/');
-    if (resolvedHeader === resolvedCandidate) return true;
+    if (resolveV2DiffPath(stripped, rootPath).replace(/\\/g, '/') === resolvedCandidate)
+      return true;
   }
   return false;
 }
@@ -1490,169 +1523,194 @@ function safeParsePatchList(patchText: string): ParsedUnifiedPatch[] {
   }
 }
 
-function editEvidenceFromV2Diffs(diffs: readonly CanonicalDiff[]): AcpAgentEditEvidence[] {
+function evidenceFromCanonicalFileChange(
+  ch: CanonicalFileChange,
+  options: {
+    readonly rootPath?: string;
+    readonly unifiedDiff?: string;
+    readonly includeInlineText?: boolean;
+  }
+): AcpAgentEditEvidence | null {
+  const { rootPath, unifiedDiff, includeInlineText } = options;
+  switch (ch.type) {
+    case 'create':
+      return {
+        changeType: 'add',
+        path: resolveV2DiffPath(ch.path, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+      };
+    case 'delete': {
+      const deletedText =
+        includeInlineText && typeof ch.oldText === 'string' && ch.oldText.length > 0
+          ? ch.oldText
+          : undefined;
+      return {
+        changeType: 'delete',
+        path: resolveV2DiffPath(ch.path, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+        ...(deletedText !== undefined ? { deletedText } : {}),
+      };
+    }
+    case 'modify': {
+      const contentDiff =
+        includeInlineText &&
+        typeof ch.oldText === 'string' &&
+        typeof ch.newText === 'string' &&
+        ch.oldText !== ch.newText
+          ? { oldText: ch.oldText, newText: ch.newText }
+          : undefined;
+      return {
+        changeType: 'update',
+        path: resolveV2DiffPath(ch.path, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+        ...(contentDiff ? { contentDiff } : {}),
+      };
+    }
+    case 'rename':
+      return {
+        changeType: 'move',
+        path: resolveV2DiffPath(ch.oldPath, rootPath),
+        movePath: resolveV2DiffPath(ch.newPath, rootPath),
+        ...(unifiedDiff ? { unifiedDiff } : {}),
+      };
+    case 'binary':
+      return null;
+  }
+}
+
+function inferChangeFromParsedPatch(candidate: ParsedUnifiedPatch): CanonicalFileChange | null {
+  const rawOld = normalizeGitHeaderPath(candidate.oldFileName);
+  const rawNew = normalizeGitHeaderPath(candidate.newFileName);
+  const oldName = rawOld ? stripGitDiffPrefix(rawOld, 'a/') : undefined;
+  const newName = rawNew ? stripGitDiffPrefix(rawNew, 'b/') : undefined;
+  if (!oldName && newName) return { type: 'create', path: newName, newText: '' };
+  if (oldName && !newName) return { type: 'delete', path: oldName, oldText: '' };
+  if (oldName && newName && oldName !== newName) {
+    return { type: 'rename', oldPath: oldName, newPath: newName };
+  }
+  const single = newName ?? oldName;
+  return single ? { type: 'modify', path: single, oldText: '', newText: '' } : null;
+}
+
+function splitRawGitPatchSections(patchText: string): string[] {
+  const sections = patchText.split(/^(?=diff --git )/m).filter((s) => s.startsWith('diff --git '));
+  return sections;
+}
+
+function sectionMatchesChange(
+  section: string,
+  oldPath: string,
+  newPath: string,
+  rootPath?: string
+): boolean {
+  const firstLine = section.split('\n', 1)[0] ?? '';
+  const parsed = safeParsePatchList(section)[0];
+  if (
+    parsed &&
+    (patchMatchesPath(parsed.newFileName, newPath, 'b/', rootPath) ||
+      patchMatchesPath(parsed.oldFileName, oldPath, 'a/', rootPath))
+  ) {
+    return true;
+  }
+  const headerMatch = /^diff --git (?:"([^"]+)"|(\S+)) (?:"([^"]+)"|(\S+))/.exec(firstLine);
+  if (!headerMatch) return false;
+  const headerOld = headerMatch[1] ?? headerMatch[2];
+  const headerNew = headerMatch[3] ?? headerMatch[4];
+  return (
+    patchMatchesPath(headerNew, newPath, 'b/', rootPath) ||
+    patchMatchesPath(headerOld, oldPath, 'a/', rootPath)
+  );
+}
+
+export function editEvidenceFromV2Diffs(diffs: readonly CanonicalDiff[]): AcpAgentEditEvidence[] {
   const out: AcpAgentEditEvidence[] = [];
   for (const diff of diffs) {
-    if (diff.kind === 'git_patch') {
-      const changes = diff.changes ?? [];
-      if (changes.length === 1) {
-        const ch = changes[0]!;
-        if (ch.type === 'create') {
-          out.push({
-            path: resolveV2DiffPath(ch.path, diff.rootPath),
-            changeType: 'add',
-            unifiedDiff: diff.patch,
+    if (diff.kind === 'changes') {
+      for (const ch of diff.changes) {
+        const entry = evidenceFromCanonicalFileChange(ch, { includeInlineText: true });
+        if (entry) out.push(entry);
+      }
+      continue;
+    }
+
+    const changes = diff.changes ?? [];
+    // Single-file patches keep raw text verbatim: `formatPatch` drops hunkless Git headers
+    // (`deleted file mode`, `similarity index 100%`, `rename from/to`).
+    if (changes.length === 1) {
+      const entry = evidenceFromCanonicalFileChange(changes[0]!, {
+        rootPath: diff.rootPath,
+        unifiedDiff: diff.patch,
+      });
+      if (entry) out.push(entry);
+      continue;
+    }
+
+    if (changes.length > 1) {
+      const rawSections = splitRawGitPatchSections(diff.patch);
+      if (rawSections.length > 0) {
+        const usedSections = new Set<number>();
+        for (const ch of changes) {
+          if (ch.type === 'binary') continue;
+          const oldPath = ch.type === 'rename' ? ch.oldPath : ch.path;
+          const newPath = ch.type === 'rename' ? ch.newPath : ch.path;
+          const matchIndex = rawSections.findIndex(
+            (section, index) =>
+              !usedSections.has(index) &&
+              sectionMatchesChange(section, oldPath, newPath, diff.rootPath)
+          );
+          const filePatch = matchIndex >= 0 ? rawSections[matchIndex] : undefined;
+          if (matchIndex >= 0) usedSections.add(matchIndex);
+          const entry = evidenceFromCanonicalFileChange(ch, {
+            rootPath: diff.rootPath,
+            unifiedDiff: filePatch,
           });
-        } else if (ch.type === 'delete') {
-          out.push({
-            path: resolveV2DiffPath(ch.path, diff.rootPath),
-            changeType: 'delete',
-            unifiedDiff: diff.patch,
-          });
-        } else if (ch.type === 'modify') {
-          out.push({
-            path: resolveV2DiffPath(ch.path, diff.rootPath),
-            changeType: 'update',
-            unifiedDiff: diff.patch,
-          });
-        } else if (ch.type === 'rename') {
-          out.push({
-            path: resolveV2DiffPath(ch.oldPath, diff.rootPath),
-            movePath: resolveV2DiffPath(ch.newPath, diff.rootPath),
-            changeType: 'update',
-            unifiedDiff: diff.patch,
-          });
+          if (entry) out.push(entry);
         }
         continue;
       }
 
       const parsed = safeParsePatchList(diff.patch);
-      if (changes.length > 1) {
-        const usedPatchIndices = new Set<number>();
-        for (const ch of changes) {
-          if (ch.type === 'binary') continue;
-          const oldPath = ch.type === 'rename' ? ch.oldPath : ch.path;
-          const newPath = ch.type === 'rename' ? ch.newPath : ch.path;
-          const matchIndex = parsed.findIndex(
-            (candidate, index) =>
-              !usedPatchIndices.has(index) &&
-              (patchMatchesPath(candidate.newFileName, newPath, 'b/', diff.rootPath) ||
-                patchMatchesPath(candidate.oldFileName, oldPath, 'a/', diff.rootPath))
-          );
-          let filePatch: string | undefined;
-          if (matchIndex >= 0) {
-            usedPatchIndices.add(matchIndex);
-            const matched = parsed[matchIndex]!;
-            if (matched.hunks.length > 0) {
-              filePatch = formatPatch(matched);
-            }
-          }
-          if (ch.type === 'create') {
-            out.push({
-              path: resolveV2DiffPath(ch.path, diff.rootPath),
-              changeType: 'add',
-              ...(filePatch ? { unifiedDiff: filePatch } : {}),
-            });
-          } else if (ch.type === 'delete') {
-            out.push({
-              path: resolveV2DiffPath(ch.path, diff.rootPath),
-              changeType: 'delete',
-              ...(filePatch ? { unifiedDiff: filePatch } : {}),
-            });
-          } else if (ch.type === 'modify') {
-            out.push({
-              path: resolveV2DiffPath(ch.path, diff.rootPath),
-              changeType: 'update',
-              ...(filePatch ? { unifiedDiff: filePatch } : {}),
-            });
-          } else if (ch.type === 'rename') {
-            out.push({
-              path: resolveV2DiffPath(ch.oldPath, diff.rootPath),
-              movePath: resolveV2DiffPath(ch.newPath, diff.rootPath),
-              changeType: 'update',
-              ...(filePatch ? { unifiedDiff: filePatch } : {}),
-            });
-          }
+      const usedPatchIndices = new Set<number>();
+      for (const ch of changes) {
+        if (ch.type === 'binary') continue;
+        const oldPath = ch.type === 'rename' ? ch.oldPath : ch.path;
+        const newPath = ch.type === 'rename' ? ch.newPath : ch.path;
+        const matchIndex = parsed.findIndex(
+          (candidate, index) =>
+            !usedPatchIndices.has(index) &&
+            (patchMatchesPath(candidate.newFileName, newPath, 'b/', diff.rootPath) ||
+              patchMatchesPath(candidate.oldFileName, oldPath, 'a/', diff.rootPath))
+        );
+        let filePatch: string | undefined;
+        if (matchIndex >= 0) {
+          usedPatchIndices.add(matchIndex);
+          const matched = parsed[matchIndex]!;
+          if (matched.hunks.length > 0) filePatch = formatPatch(matched);
         }
-        continue;
-      }
-
-      for (const candidate of parsed) {
-        const rawOld = normalizeGitHeaderPath(candidate.oldFileName);
-        const rawNew = normalizeGitHeaderPath(candidate.newFileName);
-        const oldName = rawOld ? stripGitDiffPrefix(rawOld, 'a/') : undefined;
-        const newName = rawNew ? stripGitDiffPrefix(rawNew, 'b/') : undefined;
-        const filePatch =
-          parsed.length === 1
-            ? diff.patch
-            : candidate.hunks.length > 0
-              ? formatPatch(candidate)
-              : undefined;
-        if (!oldName && newName) {
-          out.push({
-            path: resolveV2DiffPath(newName, diff.rootPath),
-            changeType: 'add',
-            ...(filePatch ? { unifiedDiff: filePatch } : {}),
-          });
-        } else if (oldName && !newName) {
-          out.push({
-            path: resolveV2DiffPath(oldName, diff.rootPath),
-            changeType: 'delete',
-            ...(filePatch ? { unifiedDiff: filePatch } : {}),
-          });
-        } else if (oldName && newName && oldName !== newName) {
-          out.push({
-            path: resolveV2DiffPath(oldName, diff.rootPath),
-            movePath: resolveV2DiffPath(newName, diff.rootPath),
-            changeType: 'update',
-            ...(filePatch ? { unifiedDiff: filePatch } : {}),
-          });
-        } else if (newName || oldName) {
-          out.push({
-            path: resolveV2DiffPath((newName ?? oldName)!, diff.rootPath),
-            changeType: 'update',
-            ...(filePatch ? { unifiedDiff: filePatch } : {}),
-          });
-        }
+        const entry = evidenceFromCanonicalFileChange(ch, {
+          rootPath: diff.rootPath,
+          unifiedDiff: filePatch,
+        });
+        if (entry) out.push(entry);
       }
       continue;
     }
 
-    for (const ch of diff.changes) {
-      if (ch.type === 'create') {
-        out.push({
-          path: ch.path,
-          changeType: 'add',
-          ...(typeof ch.newText === 'string' && ch.newText.length > 0
-            ? { fullNewText: ch.newText }
-            : {}),
-        });
-      } else if (ch.type === 'delete') {
-        out.push({
-          path: ch.path,
-          changeType: 'delete',
-          ...(typeof ch.oldText === 'string' && ch.oldText.length > 0
-            ? { contentOldText: ch.oldText }
-            : {}),
-        });
-      } else if (ch.type === 'modify') {
-        out.push({
-          path: ch.path,
-          changeType: 'update',
-          ...(typeof ch.oldText === 'string' && ch.oldText.length > 0
-            ? { contentOldText: ch.oldText }
-            : {}),
-          ...(typeof ch.newText === 'string' && ch.newText.length > 0
-            ? { contentNewText: ch.newText }
-            : {}),
-        });
-      } else if (ch.type === 'rename') {
-        out.push({
-          path: ch.oldPath,
-          movePath: ch.newPath,
-          changeType: 'update',
-        });
-      }
+    const parsed = safeParsePatchList(diff.patch);
+    for (const candidate of parsed) {
+      const inferred = inferChangeFromParsedPatch(candidate);
+      if (!inferred) continue;
+      const filePatch =
+        parsed.length === 1
+          ? diff.patch
+          : candidate.hunks.length > 0
+            ? formatPatch(candidate)
+            : undefined;
+      const entry = evidenceFromCanonicalFileChange(inferred, {
+        rootPath: diff.rootPath,
+        unifiedDiff: filePatch,
+      });
+      if (entry) out.push(entry);
     }
   }
   return out;
@@ -1703,28 +1761,15 @@ const triggerEditCallbacksFromNotifications = async (
       rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
         ? (rawInput as Record<string, unknown>)
         : undefined;
-    const replacement =
-      rawInputRecord !== undefined &&
-      typeof rawInputRecord.old_string === 'string' &&
-      typeof rawInputRecord.new_string === 'string'
-        ? { oldString: rawInputRecord.old_string, newString: rawInputRecord.new_string }
-        : rawInputRecord !== undefined &&
-            typeof rawInputRecord.oldText === 'string' &&
-            typeof rawInputRecord.newText === 'string'
-          ? { oldString: rawInputRecord.oldText, newString: rawInputRecord.newText }
-          : acc?.editReplacement;
+    const replacement = extractEditReplacement(rawInputRecord) ?? acc?.editReplacement;
 
     for (const item of v2Evidence) {
       if (evidenceByPath.has(item.path)) continue;
-      const attachReplacement =
-        replacement !== undefined &&
-        v2Evidence.length === 1 &&
-        item.changeType === 'update' &&
-        item.movePath === undefined;
-      evidenceByPath.set(item.path, {
-        ...item,
-        ...(attachReplacement ? replacement : {}),
-      });
+      if (replacement !== undefined && v2Evidence.length === 1 && item.changeType === 'update') {
+        evidenceByPath.set(item.path, { ...item, replacement });
+      } else {
+        evidenceByPath.set(item.path, item);
+      }
     }
 
     // Only omission reuses the earlier list; an explicit list replaces it wholly.
@@ -1743,24 +1788,18 @@ const triggerEditCallbacksFromNotifications = async (
       });
     }
 
-    for (const [path, { oldText, newText, isCreate }] of diffBlocks) {
-      const existing = evidenceByPath.get(path);
-      if (existing) {
-        // unified_diff evidence wins; a created-file content block can still contribute the
-        // proven full new text.
-        if (isCreate && existing.fullNewText === undefined) {
-          evidenceByPath.set(path, { ...existing, fullNewText: newText });
-        }
-        continue;
+    for (const [diffPath, { oldText, newText, isCreate }] of diffBlocks) {
+      if (evidenceByPath.has(diffPath)) continue;
+      if (isCreate) {
+        evidenceByPath.set(diffPath, { changeType: 'add', path: diffPath });
+      } else {
+        evidenceByPath.set(diffPath, {
+          changeType: 'update',
+          path: diffPath,
+          ...(oldText !== undefined ? { contentDiff: { oldText, newText } } : {}),
+          ...(replacement !== undefined ? { replacement } : {}),
+        });
       }
-      evidenceByPath.set(path, {
-        path,
-        changeType: isCreate ? 'add' : 'update',
-        ...(isCreate ? { fullNewText: newText } : {}),
-        ...(oldText === undefined ? {} : { contentOldText: oldText }),
-        ...(isCreate ? {} : { contentNewText: newText }),
-        ...(replacement === undefined ? {} : replacement),
-      });
     }
 
     if (evidenceByPath.size === 0 && effectiveKind === 'edit') {
@@ -1780,7 +1819,7 @@ const triggerEditCallbacksFromNotifications = async (
               )?.path;
       if (inputPath) {
         const editsList = Array.isArray(effectiveRawInput?.edits)
-          ? effectiveRawInput.edits.filter((entry): entry is { oldText: string; newText: string } =>
+          ? effectiveRawInput.edits.filter((entry): entry is TextReplacementPair =>
               Boolean(
                 entry &&
                 typeof entry === 'object' &&
@@ -1791,15 +1830,12 @@ const triggerEditCallbacksFromNotifications = async (
           : undefined;
         const singleEdit =
           editsList && editsList.length === 1
-            ? { oldString: editsList[0]!.oldText, newString: editsList[0]!.newText }
+            ? { oldText: editsList[0]!.oldText, newText: editsList[0]!.newText }
             : replacement;
-        const writtenContent =
-          typeof effectiveRawInput?.content === 'string' ? effectiveRawInput.content : undefined;
         evidenceByPath.set(inputPath, {
-          path: inputPath,
           changeType: 'update',
-          ...(writtenContent !== undefined ? { contentNewText: writtenContent } : {}),
-          ...(singleEdit !== undefined ? singleEdit : {}),
+          path: inputPath,
+          ...(singleEdit !== undefined ? { replacement: singleEdit } : {}),
         });
       }
     }
