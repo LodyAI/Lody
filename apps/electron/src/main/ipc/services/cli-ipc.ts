@@ -51,4 +51,48 @@ export class CliIpc extends ProductWindowIpcService {
     loroDataPlaneRelay.setEnabled(enabledRaw)
     return { ok: true, enabled: enabledRaw }
   }
+
+  @IpcMethod()
+  async getIncompatibleE2eeWorkspaces() {
+    const { event } = getIpcContext()
+    const { cliService } = getIpcServiceDeps()
+    cliService.attachCliStateSender(event.sender)
+    return cliService.getIncompatibleE2eeWorkspaces()
+  }
+
+  @IpcMethod()
+  async resetIncompatibleLocalE2ee(input: { workspaceId: string; resetId: string }) {
+    const { event } = getIpcContext()
+    const { authService, cliService } = getIpcServiceDeps()
+    cliService.attachCliStateSender(event.sender)
+    if (
+      !input ||
+      typeof input.workspaceId !== 'string' ||
+      typeof input.resetId !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId) ||
+      !/^[a-f0-9-]{36}$/.test(input.resetId)
+    ) {
+      throw new Error('e2ee_invalid-input')
+    }
+    const accountId = authService.getCachedSessionIdentity().userId
+    if (!accountId) {
+      throw new Error('e2ee_account_unavailable')
+    }
+    const machineId = await cliService.getLocalMachineId({ forceRefresh: true })
+    if (!machineId) {
+      throw new Error('e2ee_local_agent_unavailable')
+    }
+    await cliService.resetLocalE2eeIdentity({
+      accountId,
+      machineId,
+      workspaceId: input.workspaceId,
+      resetId: input.resetId
+    })
+    return {
+      ok: true as const,
+      workspaceId: input.workspaceId,
+      resetId: input.resetId,
+      incompatibleWorkspaces: cliService.getIncompatibleE2eeWorkspaces()
+    }
+  }
 }

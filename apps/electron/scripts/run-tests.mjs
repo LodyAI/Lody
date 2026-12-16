@@ -54,6 +54,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/workspace-bundle-service.test.mjs',
       'src/renderer/renderer-csp.test.mjs',
       'src/renderer/src/auth-callback-transaction.test.mjs',
+      'src/renderer/src/local-e2ee-repair-wizard.test.mjs',
       'src/renderer/src/renderer-error-reporting.test.mjs'
     ]
   },
@@ -65,7 +66,7 @@ export const ELECTRON_TEST_GROUPS = [
       '--import',
       './scripts/node-test-ts-resolve.mjs'
     ],
-    files: ['scripts/cli-native-deps.test.mjs']
+    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
   },
   ...['e2ee-runtime', 'e2ee-account-runtime'].flatMap((name) =>
     ['', '-part-2', '-part-3'].map((suffix) => ({

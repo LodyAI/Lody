@@ -1,7 +1,12 @@
 import {
+  LocalE2eePairingFailureSchema,
   LocalE2eeRecoveryFailureSchema,
   type LocalE2eeResetRequest
 } from '@lody/shared/e2ee-local-pairing'
+import {
+  extractIncompatibleE2eeWorkspaces,
+  type IncompatibleE2eeWorkspace
+} from '../../shared/rust-e2ee-incompatibility'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -164,9 +169,14 @@ export type BundledCliResolutionOptions = {
   env?: NodeJS.ProcessEnv
   resourcesPath?: string
   appPath?: string
+  platform?: NodeJS.Platform
   existsSync?: (path: string) => boolean
   dataDir?: string
   now?: () => number
+}
+
+function isAsarPath(targetPath: string): boolean {
+  return /(?:^|[\\/])[^\\/]+\.asar(?:$|[\\/])/iu.test(targetPath)
 }
 
 type CliGuardLog = {
@@ -420,6 +430,7 @@ export function resolveBundledRustCliBinary(
   const existsSync = options.existsSync ?? fs.existsSync
   const resourcesPath = options.resourcesPath ?? process.resourcesPath
   const appPath = options.appPath ?? app.getAppPath()
+  const binaryName = (options.platform ?? process.platform) === 'win32' ? 'lody.exe' : 'lody'
 
   const envOverride = env.LODY_RUST_CLI_BIN?.trim()
   if (envOverride) {
@@ -427,13 +438,7 @@ export function resolveBundledRustCliBinary(
   }
 
   if (resourcesPath) {
-    const packagedBin = join(
-      resourcesPath,
-      'app.asar.unpacked',
-      'resources',
-      'cli',
-      BUNDLED_RUST_CLI_BINARY
-    )
+    const packagedBin = join(resourcesPath, 'app.asar.unpacked', 'resources', 'cli', binaryName)
     if (existsSync(packagedBin)) {
       return packagedBin
     }
@@ -441,45 +446,24 @@ export function resolveBundledRustCliBinary(
 
   const repoRoot = resolveRepoRoot(appPath, existsSync)
   if (repoRoot) {
-    const repoStagedBin = join(
-      repoRoot,
-      'apps',
-      'electron',
-      'resources',
-      'cli',
-      BUNDLED_RUST_CLI_BINARY
-    )
+    const repoStagedBin = join(repoRoot, 'apps', 'electron', 'resources', 'cli', binaryName)
     if (existsSync(repoStagedBin)) {
       return repoStagedBin
     }
 
-    const repoReleaseBin = join(
-      repoRoot,
-      'apps',
-      'cli-rs',
-      'target',
-      'release',
-      BUNDLED_RUST_CLI_BINARY
-    )
+    const repoReleaseBin = join(repoRoot, 'apps', 'cli-rs', 'target', 'release', binaryName)
     if (existsSync(repoReleaseBin)) {
       return repoReleaseBin
     }
 
-    const repoDebugBin = join(
-      repoRoot,
-      'apps',
-      'cli-rs',
-      'target',
-      'debug',
-      BUNDLED_RUST_CLI_BINARY
-    )
+    const repoDebugBin = join(repoRoot, 'apps', 'cli-rs', 'target', 'debug', binaryName)
     if (existsSync(repoDebugBin)) {
       return repoDebugBin
     }
   }
 
-  if (appPath) {
-    const devBin = join(appPath, 'resources', 'cli', BUNDLED_RUST_CLI_BINARY)
+  if (appPath && !isAsarPath(appPath)) {
+    const devBin = join(appPath, 'resources', 'cli', binaryName)
     if (existsSync(devBin)) {
       return devBin
     }
@@ -1096,7 +1080,7 @@ function resolveBundledCliEntry(options: BundledCliResolutionOptions = {}): stri
     }
   }
 
-  if (appPath) {
+  if (appPath && !isAsarPath(appPath)) {
     const devEntry = join(appPath, 'resources', 'cli', BUNDLED_CLI_ENTRY_FILE)
     if (existsSync(devEntry)) {
       return devEntry
@@ -1376,6 +1360,8 @@ export class CliService {
   private activeRustRun: ActiveRustRun | null = null
   private lastLaunchTarget: BundledCliLaunchTarget | null = null
   private lastLoggedGuardFallbackReason: string | null = null
+  private latestProbedRuntime: CliRuntimeState | null = null
+  private bindingConflictWorkspaces?: Map<string, IncompatibleE2eeWorkspace>
   private readonly cliProbeTrace = createCliProbeTrace({
     getLog: getDesktopLog,
     getChildPid: () => this.supervisor?.getActiveChild()?.pid
@@ -1419,6 +1405,8 @@ export class CliService {
                 )
               )
           )
+          this.latestProbedRuntime = runtime
+          this.reconcileBindingConflictsWithRuntime(runtime)
           this.cliProbeTrace.success(runtime, performance.now() - startedAt)
           this.observeRuntimeHealthForRustGuard(runtime)
           return runtime
@@ -1486,6 +1474,7 @@ export class CliService {
           this.cachedMachineId = runtime.machineId
         }
         if (runtime) {
+          this.reconcileBindingConflictsWithRuntime(runtime)
           this.observeRuntimeHealthForRustGuard(runtime)
           this.onRuntimeState?.(runtime)
         }
@@ -1640,6 +1629,8 @@ export class CliService {
       return { ok: false }
     }
     this.clearActiveRustRun()
+    this.latestProbedRuntime = null
+    this.bindingConflictWorkspaces?.clear()
     const supervisor = this.ensureSupervisor()
     try {
       await supervisor.restart()
@@ -1655,6 +1646,8 @@ export class CliService {
   async terminateAutoStart(): Promise<TerminateCliResult> {
     const supervisor = this.supervisor
     this.clearActiveRustRun()
+    this.latestProbedRuntime = null
+    this.bindingConflictWorkspaces?.clear()
     this.clearMachineIdCache()
 
     if (!supervisor) {
@@ -1715,28 +1708,35 @@ export class CliService {
 
   async resetLocalE2eeIdentity(message: LocalE2eeResetRequest) {
     if (!this.cliAutoStartEnabled) throw new Error('e2ee_local_agent_disabled')
-    return Effect.runPromise(this.localControlClient.e2eeReset(message, { timeoutMs: 30_000 }))
+    const response = await Effect.runPromise(
+      this.localControlClient.e2eeReset(message, { timeoutMs: 30_000 })
+    )
+    this.bindingConflictWorkspaces?.delete(message.workspaceId)
+    await this.refreshRuntimeState?.()
+    return response
   }
 
   async prepareLocalE2eeDevice(message: LocalE2eePrepareRequest) {
     if (!this.cliAutoStartEnabled) throw new Error('e2ee_local_agent_disabled')
     return Effect.runPromise(
-      this.localControlClient
-        .e2eePrepare(message, { timeoutMs: 30_000 })
-        .pipe(
-          Effect.mapError(
-            (error) =>
-              new Error(
-                LocalE2eeRecoveryFailureSchema.safeParse({ ok: false, error: error.message })
-                  .success
-                  ? error.message
-                  : error._tag === 'IpcTimeoutError'
-                    ? 'e2ee_local_agent_pending'
-                    : 'e2ee_local_agent_unavailable',
-                { cause: error }
-              )
+      this.localControlClient.e2eePrepare(message, { timeoutMs: 30_000 }).pipe(
+        Effect.mapError((error) => {
+          if (error.message === 'e2ee_binding_conflict') {
+            this.recordBindingConflictWorkspace(message.workspaceId, error.message)
+          }
+          const recognized =
+            LocalE2eeRecoveryFailureSchema.safeParse({ ok: false, error: error.message }).success ||
+            LocalE2eePairingFailureSchema.safeParse({ ok: false, error: error.message }).success
+          return new Error(
+            recognized
+              ? error.message
+              : error._tag === 'IpcTimeoutError'
+                ? 'e2ee_local_agent_pending'
+                : 'e2ee_local_agent_unavailable',
+            { cause: error }
           )
-        )
+        })
+      )
     )
   }
 
@@ -1746,21 +1746,77 @@ export class CliService {
 
   async activateLocalE2eeDevice(message: LocalE2eeActivateRequest) {
     if (!this.cliAutoStartEnabled) throw new Error('e2ee_local_agent_disabled')
-    return Effect.runPromise(
-      this.localControlClient
-        .e2eeActivate(message, { timeoutMs: 45_000 })
-        .pipe(
-          Effect.mapError(
-            (error) =>
-              new Error(
-                error._tag === 'IpcTimeoutError'
-                  ? 'e2ee_local_agent_pending'
-                  : 'e2ee_local_agent_unavailable',
-                { cause: error }
-              )
+    const response = await Effect.runPromise(
+      this.localControlClient.e2eeActivate(message, { timeoutMs: 45_000 }).pipe(
+        Effect.mapError((error) => {
+          if (error.message === 'e2ee_binding_conflict') {
+            this.recordBindingConflictWorkspace(message.workspaceId, error.message)
+          }
+          const recognized = LocalE2eePairingFailureSchema.safeParse({
+            ok: false,
+            error: error.message
+          }).success
+          return new Error(
+            recognized
+              ? error.message
+              : error._tag === 'IpcTimeoutError'
+                ? 'e2ee_local_agent_pending'
+                : 'e2ee_local_agent_unavailable',
+            { cause: error }
           )
-        )
+        })
+      )
     )
+    this.bindingConflictWorkspaces?.delete(message.workspaceId)
+    void this.refreshRuntimeState?.()
+    return response
+  }
+
+  getIncompatibleE2eeWorkspaces(): IncompatibleE2eeWorkspace[] {
+    return extractIncompatibleE2eeWorkspaces(this.cliState)
+  }
+
+  async refreshRuntimeState(): Promise<CliRuntimeState | null> {
+    if (!this.cliAutoStartEnabled || !this.localProbeClient) return null
+    try {
+      const runtime = await Effect.runPromise(
+        this.localProbeClient.state({ timeoutMs: LOCAL_PROBE_TIMEOUT_MS })
+      )
+      this.latestProbedRuntime = runtime
+      this.reconcileBindingConflictsWithRuntime(runtime)
+      this.observeRuntimeHealthForRustGuard(runtime)
+      this.onRuntimeState?.(runtime)
+      this.publishCliState()
+      return runtime
+    } catch {
+      return null
+    }
+  }
+
+  private recordBindingConflictWorkspace(workspaceId: string, detail: string): void {
+    const conflicts = (this.bindingConflictWorkspaces ??= new Map())
+    conflicts.set(workspaceId, {
+      workspaceId,
+      detail,
+      source: 'pairing_conflict'
+    })
+    this.publishCliState()
+    void this.refreshRuntimeState?.()
+  }
+
+  private reconcileBindingConflictsWithRuntime(runtime: CliRuntimeState): void {
+    const conflicts = this.bindingConflictWorkspaces
+    if (!conflicts || conflicts.size === 0) return
+    const e2ee = (runtime as { e2ee?: { workspaces?: unknown } }).e2ee
+    if (!e2ee || !Array.isArray(e2ee.workspaces)) return
+    for (const item of e2ee.workspaces) {
+      if (!item || typeof item !== 'object') continue
+      const ws = item as { workspaceId?: unknown; state?: unknown }
+      if (typeof ws.workspaceId !== 'string') continue
+      if (ws.state && ws.state !== 'local_data_incompatible') {
+        conflicts.delete(ws.workspaceId)
+      }
+    }
   }
 
   async sendLocalSessionControl(
@@ -1902,6 +1958,8 @@ export class CliService {
 
   killAllProcesses(): void {
     this.clearActiveRustRun()
+    this.latestProbedRuntime = null
+    this.bindingConflictWorkspaces?.clear()
     if (this.supervisor) {
       void this.supervisor.stop()
       this.supervisor = null
@@ -1930,6 +1988,8 @@ export class CliService {
    */
   async shutdownForQuit(graceMs = CLI_QUIT_GRACE_MS): Promise<void> {
     this.clearActiveRustRun()
+    this.latestProbedRuntime = null
+    this.bindingConflictWorkspaces?.clear()
     let supervisorFailure: unknown
     if (this.supervisor) {
       // Stop polling/retry first so the supervisor does not relaunch the child
@@ -2461,27 +2521,48 @@ export class CliService {
     }
   }
 
+  private attachBindingConflicts(
+    baseRuntime: CliRuntimeState | undefined
+  ): CliRuntimeState | undefined {
+    if (!baseRuntime || (this.bindingConflictWorkspaces?.size ?? 0) === 0) {
+      return baseRuntime
+    }
+    return {
+      ...baseRuntime,
+      e2eeBindingConflicts: Array.from(this.bindingConflictWorkspaces!.values())
+    }
+  }
+
   private buildCliState(): ElectronCliState {
     if (!this.supervisor) {
+      const runtime = this.attachBindingConflicts(this.latestProbedRuntime ?? undefined)
       return {
         phase: 'stopped',
         desiredState: 'stopped',
         localAgentEnabled: this.cliAutoStartEnabled,
         updatedAtMs: this.cliState.updatedAtMs,
-        preventSleepEnabled: this.preventSleepEnabled
+        preventSleepEnabled: this.preventSleepEnabled,
+        ...(runtime ? { runtime } : {})
       }
     }
 
     const supervisorState = this.supervisor.getState()
+    const baseRuntime =
+      this.latestProbedRuntime &&
+      (!supervisorState.runtime ||
+        this.latestProbedRuntime.updatedAtMs >= supervisorState.runtime.updatedAtMs)
+        ? this.latestProbedRuntime
+        : supervisorState.runtime
+    const runtime = this.attachBindingConflicts(baseRuntime)
     return {
       phase: supervisorState.phase,
       desiredState: supervisorState.desiredState,
       localAgentEnabled: this.cliAutoStartEnabled,
       updatedAtMs: this.cliState.updatedAtMs,
       preventSleepEnabled: this.preventSleepEnabled,
-      startupStage: supervisorState.runtime?.startupStage,
-      connectivity: supervisorState.runtime?.connectivity,
-      runtime: supervisorState.runtime,
+      startupStage: runtime?.startupStage,
+      connectivity: runtime?.connectivity,
+      runtime,
       runtimeOwnership: supervisorState.runtimeOwnership,
       message: supervisorState.message,
       ...(supervisorState.phase === 'fatal' && this.hostAccessDenied

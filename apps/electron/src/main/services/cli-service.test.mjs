@@ -82,6 +82,7 @@ async function loadCliServiceModule({
   dataDir = '',
   startProcessLegacy: customStartProcessLegacy,
   probeRuntimeState,
+  localControlClient,
   logs
 } = {}) {
   const source = await readFile(new URL('./cli-service.ts', import.meta.url), 'utf8')
@@ -146,7 +147,12 @@ async function loadCliServiceModule({
               health: ({ timeoutMs }) =>
                 effectMod.Effect.tryPromise(() => probeRuntimeState({ timeoutMs }))
             }
-          : localIpc.makeLocalProbeClientAuto(opts)
+          : localIpc.makeLocalProbeClientAuto(opts),
+      ...(localControlClient
+        ? {
+            makeLocalControlClientAuto: () => localControlClient
+          }
+        : {})
     },
     '@lody/shared/node/local-project-control': localProjectControl,
     '@lody/shared/node/local-session-control': localSessionControl,
@@ -1292,4 +1298,222 @@ void test('managed Rust daemon launch passes --exit-on-stdin-eof with piped stdi
   t.mock.timers.reset()
   await managedService.shutdownForQuit(1_000)
   assert.equal(stdinEnded, true, 'managed Rust shutdown must close parent stdin pipe')
+})
+
+void test('resolveBundledRustCliBinary rejects .asar paths, handles win32 lody.exe, and uses unified app.asar.unpacked path', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  const asarAppPath = join(fixture.resourcesPath, 'app.asar')
+  writeFixtureFile(join(asarAppPath, 'resources', 'cli', 'lody'), '#!/bin/sh\n')
+  writeFixtureFile(fixture.rustPackagedBin, '#!/bin/sh\n')
+  const winPackagedBin = join(
+    fixture.resourcesPath,
+    'app.asar.unpacked',
+    'resources',
+    'cli',
+    'lody.exe'
+  )
+  writeFixtureFile(winPackagedBin, 'mz')
+
+  const { module } = await loadCliServiceModule({
+    resourcesPath: fixture.resourcesPath,
+    appPath: asarAppPath
+  })
+
+  const resolvedUnix = module.resolveBundledRustCliBinary({
+    resourcesPath: fixture.resourcesPath,
+    appPath: asarAppPath,
+    platform: 'darwin',
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    processArgv: ['/Applications/Lody.app/Contents/MacOS/Lody']
+  })
+  assert.equal(
+    resolvedUnix,
+    join(fixture.resourcesPath, 'app.asar.unpacked', 'resources', 'cli', 'lody')
+  )
+
+  // When only a broken .asar archive path exists, resolution returns null instead of walking into app.asar.
+  rmSync(join(fixture.resourcesPath, 'app.asar.unpacked', 'resources', 'cli', 'lody'), {
+    force: true
+  })
+  const rejectedAsar = module.resolveBundledRustCliBinary({
+    resourcesPath: fixture.resourcesPath,
+    appPath: asarAppPath,
+    platform: 'darwin',
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    processArgv: ['/Applications/Lody.app/Contents/MacOS/Lody']
+  })
+  assert.equal(rejectedAsar, null)
+
+  const resolvedWin = module.resolveBundledRustCliBinary({
+    resourcesPath: fixture.resourcesPath,
+    appPath: asarAppPath,
+    platform: 'win32',
+    env: { LODY_CLI_RUNTIME: 'rust' },
+    processArgv: ['C:\\Program Files\\Lody\\Lody.exe']
+  })
+  assert.equal(resolvedWin, winPackagedBin)
+})
+
+void test('CliService exposes local_data_incompatible workspaces, records e2ee_binding_conflict, and clears on reset', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodePackagedEntry, 'export {}\n')
+  let spawnedManaged = false
+  let runtimeState = {
+    schemaVersion: 1,
+    phase: 'running',
+    startupStage: 'ready',
+    pid: 7777,
+    port: 9100,
+    startedAtMs: 1,
+    updatedAtMs: 10,
+    issues: [],
+    connectivity: 'online',
+    e2ee: {
+      workspaces: [
+        {
+          workspaceId: 'ws-legacy-daemon',
+          accountHashPrefix: 'acct0001',
+          state: 'local_data_incompatible',
+          detail: 'legacy binding.json version 1',
+          isFailClosed: true
+        }
+      ]
+    }
+  }
+  const resetRequests = []
+  const { module, spawned } = await loadCliServiceModule({
+    dataDir: fixture.dataDir,
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    probeRuntimeState: async () => (spawnedManaged ? runtimeState : null),
+    localControlClient: {
+      e2eePrepare: () => effectMod.Effect.fail(new Error('e2ee_binding_conflict')),
+      e2eeReset: (req) => {
+        resetRequests.push(req)
+        return effectMod.Effect.succeed({ ok: true, workspaceId: req.workspaceId, removed: true })
+      }
+    },
+    startProcessLegacy: () => {
+      spawnedManaged = true
+      const child = new EventEmitter()
+      child.pid = 7777
+      child.exitCode = null
+      child.signalCode = null
+      child.connected = false
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      let resolveRun = null
+      const finish = () => {
+        if (child.exitCode !== null) return
+        child.exitCode = 0
+        child.emit('exit', 0, null)
+        child.emit('close', 0, null)
+        resolveRun?.({
+          terminated: true,
+          terminationKind: 'exit',
+          code: 0,
+          signal: null,
+          stdout: '',
+          stderr: ''
+        })
+      }
+      child.kill = () => {
+        finish()
+        return true
+      }
+      child.send = (msg) => {
+        if (msg?.type === 'shutdown') {
+          queueMicrotask(finish)
+        }
+        return true
+      }
+      child.stdin = {
+        destroyed: false,
+        writableEnded: false,
+        end: (cb) => {
+          cb?.()
+          finish()
+        },
+        destroy: () => {}
+      }
+      return {
+        child,
+        result: new Promise((resolve) => {
+          resolveRun = resolve
+        }),
+        terminate: async () => finish()
+      }
+    }
+  })
+
+  const service = new module.CliService({
+    dataDir: fixture.dataDir,
+    executionHost: {
+      instanceId: 'test-e2ee-incompat',
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        inspect: async () => null,
+        release: async () => {}
+      }
+    }
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'], now: Date.UTC(2026, 11, 12, 6, 0, 0) })
+  t.after(() => t.mock.timers.reset())
+  service.autoStart(undefined)
+  await waitUntil(() => spawned.length === 1, 'cli spawned')
+  t.mock.timers.tick(75)
+  await waitUntil(() => service.getCliState().phase === 'running', 'cli running')
+  t.mock.timers.reset()
+
+  await service.refreshRuntimeState()
+  assert.deepEqual(
+    service.getIncompatibleE2eeWorkspaces().map((item) => ({ ...item })),
+    [
+      {
+        workspaceId: 'ws-legacy-daemon',
+        accountHashPrefix: 'acct0001',
+        detail: 'legacy binding.json version 1',
+        source: 'daemon_state'
+      }
+    ]
+  )
+
+  await assert.rejects(
+    () =>
+      service.prepareLocalE2eeDevice({
+        workspaceId: 'ws-pair-conflict',
+        accountId: 'acct-1',
+        machineId: 'machine-1'
+      }),
+    (error) => error?.message === 'e2ee_binding_conflict'
+  )
+
+  assert.deepEqual(
+    service.getIncompatibleE2eeWorkspaces().map((item) => item.workspaceId),
+    ['ws-legacy-daemon', 'ws-pair-conflict']
+  )
+
+  runtimeState = {
+    ...runtimeState,
+    updatedAtMs: 20,
+    e2ee: {
+      workspaces: [
+        {
+          workspaceId: 'ws-pair-conflict',
+          accountHashPrefix: 'acct0002',
+          state: 'unlocked',
+          isFailClosed: false
+        }
+      ]
+    }
+  }
+  const resetResult = await service.resetLocalE2eeIdentity({
+    workspaceId: 'ws-pair-conflict',
+    resetId: 'reset-1'
+  })
+  assert.equal(resetResult.ok, true)
+  assert.equal(resetRequests.length, 1)
+  assert.deepEqual(service.getIncompatibleE2eeWorkspaces(), [])
+
+  await service.shutdownForQuit(1_000)
 })
