@@ -333,3 +333,120 @@ async fn history_validates_budgets_and_preserves_verbose_authors() {
         assert_eq!(turn["item"]["nextOffset"], 1);
     }
 }
+
+#[tokio::test]
+async fn roost_status_does_not_requeue_settled_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, workspace, caller) = fixture(dir.path());
+    let id = "roost-queue";
+    seed_session(&hub, &workspace, id, "here", false);
+    let status = async || {
+        let result = payload(
+            runtime
+                .query_async(
+                    &caller,
+                    AppQuery::McpGetSessionStatuses {
+                        workspace_id: workspace.clone(),
+                        session_ids: vec![id.into()],
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        result["items"][0]["value"]["execution"].clone()
+    };
+    let append = |row: Value| hub.roost_append_raw_entry(&workspace, id, &row).unwrap();
+    let activate = |latest: &str, handled: &str| {
+        hub.update_loro_session_meta_fields(
+            &workspace,
+            id,
+            &BTreeMap::from([
+                ("latestUserMsgId".into(), json!(latest)),
+                ("lastHandledUserMsgId".into(), json!(handled)),
+            ]),
+        )
+        .unwrap()
+    };
+
+    append(json!({"role":"user","id":"a","status":"seen"}));
+    append(json!({"role":"assistant","id":"assistant-a","userTurnId":"a"}));
+    let mutate = |mutation| {
+        hub.mutate_loro_session_doc(&workspace, id, true, &mutation)
+            .unwrap()
+    };
+    mutate(lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+        item: json!({"userTurnId":"b","operationId":"op-b","task":"follow up","userId":"owner"}),
+    });
+    assert_eq!(status().await["queuedTurnCount"], 1);
+    let withdrawal = mutate(lody_ports::LoroSessionDocMutation::WithdrawMqMessage {
+        operation_id: "op-b".into(),
+        turn_id: "b".into(),
+    });
+    assert_eq!(withdrawal.as_deref(), Some("withdrawn"));
+    let running = status().await;
+    assert_eq!(running["activeTurnId"], "assistant-a");
+    assert_eq!(running["queuedTurnCount"], 0);
+
+    hub.roost_upsert_raw_entry(
+        &workspace,
+        id,
+        &json!({
+            "role":"assistant","id":"assistant-a","userTurnId":"a","endedAt":1760000000000_i64
+        }),
+    )
+    .unwrap();
+    let assert_idle = async || {
+        let snapshot = status().await;
+        assert_eq!(snapshot["queuedTurnCount"], 0, "{snapshot}");
+        assert_eq!(snapshot["executionState"], "idle");
+        assert!(snapshot["activeTurnId"].is_null());
+    };
+    assert_idle().await;
+    append(json!({"role":"user","id":"withdrawn","status":"canceled"}));
+    activate("withdrawn", "a");
+    assert_idle().await;
+    append(json!({"role":"user","id":"c","status":"pending"}));
+    append(json!({"role":"assistant","id":"reply","userTurnId":"c","finished":true}));
+    activate("c", "a");
+    assert_idle().await;
+
+    hub.update_loro_session_meta_fields(
+        &workspace,
+        id,
+        &BTreeMap::from([
+            ("settledActivationUserMsgId".into(), json!("settled")),
+            ("missingHistoryUserMsgIds".into(), json!({"missing":true})),
+            ("lastMissingHistoryUserMsgId".into(), json!("legacy")),
+            (
+                "queuePromotionLedger".into(),
+                json!({"queue:d":{"userTurnId":"d","state":"queue_consumed"}}),
+            ),
+        ]),
+    )
+    .unwrap();
+    for latest in ["settled", "missing", "legacy"] {
+        activate(latest, "c");
+        assert_idle().await;
+    }
+
+    // Consuming the draft during promotion does not finish its newly published turn.
+    activate("d", "c");
+    assert_eq!(status().await["queuedTurnCount"], 1);
+    append(json!({"role":"user","id":"d","status":"pending"}));
+    assert_eq!(status().await["queuedTurnCount"], 1);
+    let queue = payload(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpListSessionQueue {
+                    workspace_id: workspace.clone(),
+                    invoking_session_id: SessionId(id.into()),
+                    session_id: id.into(),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(queue["items"].as_array().unwrap().len(), 1);
+    assert_eq!(queue["items"][0]["userTurnId"], "d");
+}

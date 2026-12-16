@@ -44,7 +44,7 @@ pub(super) struct NormalizedSessionMeta {
     pub(super) last_handled_user_msg_id: Option<String>,
     pub(super) processing_user_msg_id: Option<String>,
     pub(super) steer_turn_statuses: BTreeMap<String, String>,
-    pub(super) missing_history_user_turns: BTreeSet<String>,
+    pub(super) retired_user_turns: BTreeSet<String>,
 }
 
 impl NormalizedSessionMeta {
@@ -81,7 +81,7 @@ impl NormalizedSessionMeta {
             last_handled_user_msg_id: None,
             processing_user_msg_id: None,
             steer_turn_statuses: BTreeMap::new(),
-            missing_history_user_turns: BTreeSet::new(),
+            retired_user_turns: BTreeSet::new(),
         }
     }
 }
@@ -309,21 +309,24 @@ pub(super) fn normalize_meta_from_fields(
             }
         }
     }
-    let mut missing_history_user_turns = BTreeSet::new();
-    if let Some(obj) = fields
-        .get("missingHistoryUserTurns")
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            if v.as_bool() == Some(true) {
-                missing_history_user_turns.insert(k.clone());
+    let mut retired_user_turns = BTreeSet::new();
+    for key in ["missingHistoryUserMsgIds", "missingHistoryUserTurns"] {
+        if let Some(obj) = fields.get(key).and_then(Value::as_object) {
+            for (id, value) in obj {
+                if value.as_bool() == Some(true) {
+                    retired_user_turns.insert(id.clone());
+                }
             }
         }
-    } else if let Some(s) = fields
-        .get("missingHistoryUserTurnId")
-        .and_then(Value::as_str)
-    {
-        missing_history_user_turns.insert(s.to_string());
+    }
+    for key in [
+        "lastMissingHistoryUserMsgId",
+        "missingHistoryUserTurnId",
+        "settledActivationUserMsgId",
+    ] {
+        if let Some(id) = non_empty_str(fields, key) {
+            retired_user_turns.insert(id.to_owned());
+        }
     }
 
     NormalizedSessionMeta {
@@ -360,7 +363,7 @@ pub(super) fn normalize_meta_from_fields(
             .map(ToOwned::to_owned),
         processing_user_msg_id: non_empty_str(fields, "processingUserMsgId").map(ToOwned::to_owned),
         steer_turn_statuses,
-        missing_history_user_turns,
+        retired_user_turns,
     }
 }
 
@@ -406,19 +409,42 @@ pub(super) fn resolve_root_conversation_id(
     None
 }
 
-pub(super) fn has_pending_user_turn_activation(meta: &NormalizedSessionMeta) -> bool {
-    let settled = meta.last_handled_user_msg_id.as_deref();
-    if let Some(latest) = meta.latest_user_msg_id.as_deref()
-        && !meta.missing_history_user_turns.contains(latest)
-        && Some(latest) != settled
-    {
-        return true;
+/// Roost may still show a pending user row after the paired assistant finished.
+/// Only retire exact IDs: a newer activation can arrive before its history.
+pub(super) fn retired_turn_ids<'a>(
+    meta: &'a NormalizedSessionMeta,
+    entries: &'a [Value],
+) -> BTreeSet<&'a str> {
+    let mut ids: BTreeSet<_> = meta.retired_user_turns.iter().map(String::as_str).collect();
+    ids.extend(meta.last_handled_user_msg_id.as_deref());
+    for entry in entries {
+        let id = match entry["role"].as_str() {
+            Some("user")
+                if entry["status"]
+                    .as_str()
+                    .is_some_and(is_terminal_turn_status) =>
+            {
+                entry["id"].as_str()
+            }
+            Some("assistant") if assistant_finished(entry) => entry["userTurnId"].as_str(),
+            _ => None,
+        };
+        ids.extend(id);
     }
-    meta.steer_turn_statuses.iter().any(|(id, status)| {
-        status == "pending"
-            && !meta.missing_history_user_turns.contains(id)
-            && Some(id.as_str()) != settled
-    })
+    ids
+}
+
+pub(super) fn has_pending_user_turn_activation(
+    meta: &NormalizedSessionMeta,
+    retired: &BTreeSet<&str>,
+) -> bool {
+    meta.latest_user_msg_id
+        .as_deref()
+        .is_some_and(|id| !retired.contains(id))
+        || meta
+            .steer_turn_statuses
+            .iter()
+            .any(|(id, status)| status == "pending" && !retired.contains(id.as_str()))
 }
 
 pub(super) fn parse_github_pr_url(raw: &str) -> Option<(String, u64)> {
@@ -618,6 +644,17 @@ fn is_terminal_turn_status(status: &str) -> bool {
     )
 }
 
+fn assistant_finished(entry: &Value) -> bool {
+    entry["finished"].as_bool() == Some(true)
+        || entry["endedAt"].is_number()
+        || entry["endedAt"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        || entry["status"]
+            .as_str()
+            .is_some_and(is_terminal_turn_status)
+}
+
 pub(super) fn resolve_active_assistant_turn_id(entries: &[Value]) -> Option<String> {
     let mut latest_user_status: BTreeMap<&str, &str> = BTreeMap::new();
     for entry in entries {
@@ -658,19 +695,12 @@ pub(super) fn resolve_active_assistant_turn_id(entries: &[Value]) -> Option<Stri
         if role != Some("assistant") {
             continue;
         }
-        let assistant_status = entry.get("status").and_then(Value::as_str).unwrap_or("");
         let paired_terminal = entry
             .get("userTurnId")
             .and_then(Value::as_str)
             .and_then(|uid| latest_user_status.get(uid).copied())
             .is_some_and(is_terminal_turn_status);
-        let finished = entry.get("finished").and_then(Value::as_bool) == Some(true)
-            || entry
-                .get("endedAt")
-                .is_some_and(|v| v.is_number() || v.as_str().is_some_and(|s| !s.trim().is_empty()))
-            || is_terminal_turn_status(assistant_status)
-            || paired_terminal;
-        if finished {
+        if assistant_finished(entry) || paired_terminal {
             return None;
         }
         return entry

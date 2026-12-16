@@ -479,8 +479,21 @@ impl DaemonRuntime {
             }
         }
 
+        let (entries, doc_queued) = if read_doc {
+            self.read_session_raw_history_entries(
+                workspace_id,
+                &meta.id,
+                meta.history_backend.as_deref(),
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            (Vec::new(), 0)
+        };
+        let retired = retired_turn_ids(meta, &entries);
+        let pending_activation = has_pending_user_turn_activation(meta, &retired);
         if !live.working
-            && has_pending_user_turn_activation(meta)
+            && pending_activation
             && now_i64.saturating_sub(meta.last_activity_ms) < MCP_PRE_START_WINDOW_MS
         {
             live.working = true;
@@ -504,15 +517,6 @@ impl DaemonRuntime {
             let queued = live.queued_inputs.max(queued_from_inbox);
             return (live, None, queued, None);
         }
-
-        let (entries, doc_queued) = self
-            .read_session_raw_history_entries(
-                workspace_id,
-                &meta.id,
-                meta.history_backend.as_deref(),
-            )
-            .await
-            .unwrap_or_default();
 
         let active_turn_id = live
             .active_turn_id
@@ -573,7 +577,8 @@ impl DaemonRuntime {
                 else {
                     return false;
                 };
-                !(meta.processing_user_msg_id.as_deref() == Some(tid)
+                !(retired.contains(tid)
+                    || meta.processing_user_msg_id.as_deref() == Some(tid)
                     || active_turn_id.as_deref() == Some(tid)
                     || active_turn_id
                         .as_deref()
@@ -585,10 +590,7 @@ impl DaemonRuntime {
         let mut queued_turn_count = (doc_queued + pending_history_count)
             .max(live.queued_inputs)
             .max(pending_inbox_count);
-        if queued_turn_count == 0
-            && has_pending_user_turn_activation(meta)
-            && active_turn_id.is_none()
-        {
+        if queued_turn_count == 0 && pending_activation && active_turn_id.is_none() {
             queued_turn_count = 1;
         }
         let last_turn_failure = read_last_turn_failure(&entries, now_i64);
@@ -2606,6 +2608,7 @@ impl DaemonRuntime {
         let mut seen_turn_ids = BTreeSet::new();
         let caller_sid_str = caller_sid.0.as_str();
 
+        let retired = retired_turn_ids(target_meta, &raw_entries);
         for entry in &raw_entries {
             if items.len() >= MAX_QUEUE_LIST_ITEMS {
                 break;
@@ -2632,7 +2635,7 @@ impl DaemonRuntime {
             else {
                 continue;
             };
-            if !seen_turn_ids.insert(tid.to_string()) {
+            if retired.contains(tid) || !seen_turn_ids.insert(tid.to_string()) {
                 continue;
             }
             let (sender, own) = format_queued_sender(entry.get("author"), caller_sid_str);
