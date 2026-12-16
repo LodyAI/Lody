@@ -1321,6 +1321,71 @@ rl.on("line", (line) => {{
         assert!(saw_exited_event, "A-03: expected ProcessExited event");
     }
 
+    #[test]
+    fn session_load_replay_is_excluded_from_first_prompt_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("load-replay.mjs");
+        fs::write(&script, r#"
+import readline from "node:readline";
+const write = payload => console.log(JSON.stringify({ jsonrpc: "2.0", ...payload }));
+const update = update => write({ method: "session/update", params: { sessionId: "saved", update } });
+const chunk = text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize") {
+    write({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (method === "session/load") {
+    chunk("a".repeat(300));
+    chunk("b".repeat(278));
+    update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "help", description: "Help" }] });
+    write({ id, result: {} });
+  } else if (method === "session/prompt") {
+    chunk("01234567");
+    chunk("89abcdef");
+    write({ id, result: { stopReason: "end_turn" } });
+  } else if (id !== undefined) {
+    write({ id, error: { code: -32601, message: "unsupported" } });
+  }
+}
+"#).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:replay".into(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: Some("saved".into()),
+                session_config: None,
+            },
+            Arc::new(ChannelEventSink(tx)),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        AcpSessionPort::send_prompt(&session, "go").unwrap();
+        let mut output = String::new();
+        let mut has_help = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                AcpInboundEvent::MessageChunk { text } => output.push_str(&text),
+                AcpInboundEvent::AvailableCommandsUpdated { commands } => {
+                    has_help |= commands.iter().any(|cmd| cmd["name"] == "help");
+                }
+                AcpInboundEvent::PromptFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(has_help);
+        assert_eq!(
+            output,
+            "0123456789abcdef",
+            "received {} bytes",
+            output.len()
+        );
+    }
+
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn a04_session_load_transient_32603_never_falls_back_to_session_new() {
