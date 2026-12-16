@@ -235,6 +235,12 @@ this page is the full text of the rules summarised there.
     (avoiding Full Disk Access prompts) and never attempt to bypass Windows Chromium `v20`
     App-Bound Encryption (cross-platform Firefox remains supported and persistent sign-in inside
     Lody covers all other sites).
-- **Native view overlay ordering**: `PublicBrowserSurface` passes `{ includeMenus: true }` to
-  `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
-  native `WebContentsView` instead of letting it paint over DOM overlays.
+- **Native view overlay ordering & bounds**: `PublicBrowserSurface` passes `{ includeMenus: true }`
+  to `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
+  native `WebContentsView` instead of letting it paint over DOM overlays. Before hiding an active
+  healthy view for an overlay, `PublicBrowserSurface` requests a bounded renderer-only freeze-frame
+  JPEG via `publicBrowser.captureSnapshot`, paints it into the host backdrop before calling
+  `setVisible(false)`, and clears it once the view becomes visible again (never persisted or exposed
+  to agents/CLI). `normalizePublicBrowserBounds` scales renderer CSS pixel bounds by
+  `hostWindow.webContents.getZoomFactor()` and clamps edge overshoot to the host window content
+  area while still rejecting completely off-screen rects.

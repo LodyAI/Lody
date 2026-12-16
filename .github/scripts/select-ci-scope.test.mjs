@@ -32,6 +32,7 @@ function syntheticWorkspace() {
         '@lody/cloud-api',
         '@lody/loro-streams-rpc',
         '@lody/platform',
+        '@lody/plugin-sdk',
         '@lody/shared',
         '@lody/turn-diff-store',
         'lody-code-review-viewer',
@@ -59,11 +60,13 @@ function syntheticWorkspace() {
         '@lody/cloud-api',
         '@lody/loro-streams-rpc',
         '@lody/platform',
+        '@lody/plugin-sdk',
         '@lody/shared',
         '@lody/configs',
       ],
     }),
     pkg('@lody/platform', 'packages/platform', { deps: ['@lody/shared'] }),
+    pkg('@lody/plugin-sdk', 'packages/plugin-sdk', { test: false, typecheck: false }),
     pkg('@lody/cli-supervisor', 'packages/cli-supervisor', { deps: ['@lody/shared'] }),
     pkg('@lody/cloud-api', 'packages/cloud-api', {
       test: false,
@@ -489,4 +492,24 @@ void test('loadWorkspace on the real repo classifies apps/mobile as @lody/mobile
   const mapped = classifyPath('apps/mobile/backend-config.mjs', loaded);
   assert.equal(mapped.kind, 'source');
   assert.deepEqual(mapped.packages, ['@lody/mobile']);
+});
+
+void test('plugin SDK and its dependents schedule repository script tests', () => {
+  const sdk = select(['packages/plugin-sdk/src/manifest.ts']);
+  assert.equal(sdk.mode, 'affected');
+  assert.equal(sdk.runScriptTests, true);
+  assertExcludes(sdk.testPackages, ['@lody/plugin-sdk']);
+  assertIncludes(sdk.testPackages, ['@lody/components', 'lody']);
+
+  const dependent = select(['packages/components/src/index.ts']);
+  assert.equal(dependent.runScriptTests, true);
+
+  const testOnly = select(['packages/plugin-sdk/src/manifest.test.ts']);
+  assert.equal(testOnly.runScriptTests, true);
+
+  const unrelated = select(['packages/ignore/src/index.ts']);
+  assert.equal(unrelated.runScriptTests, false);
+
+  assert.equal(select(['README.md']).runScriptTests, false);
+  assert.equal(select(['pnpm-lock.yaml']).runScriptTests, true);
 });

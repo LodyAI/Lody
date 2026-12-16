@@ -553,6 +553,13 @@ export function selectCiScope(input) {
   const typecheckPackages = packagesWithScripts(input.workspace, selected, 'hasTypecheck');
   const runTests = testPackages.length > 0;
   const runTypecheck = typecheckPackages.length > 0;
+  // The SDK contracts fixture lives under scripts/ and typechecks against the
+  // SDK source, so affected scopes reaching the SDK or its consumers need scripts.
+  const scriptTestPackages = new Set([
+    '@lody/plugin-sdk',
+    ...transitiveDependents(input.workspace, ['@lody/plugin-sdk']),
+  ]);
+  const runScriptTests = selected.some((name) => scriptTestPackages.has(name));
 
   return {
     mode: MODES.AFFECTED,
@@ -561,7 +568,7 @@ export function selectCiScope(input) {
     runTypecheck,
     runCheckQuick: true,
     prepareAcpAdapters: runTests || runTypecheck,
-    runScriptTests: false,
+    runScriptTests,
     testPackages,
     typecheckPackages,
     seedPackages,
@@ -591,6 +598,7 @@ export function formatCiScopeLog(scope) {
     `  runTypecheck: ${scope.runTypecheck}`,
     `  runCheckQuick: ${scope.runCheckQuick}`,
     `  prepareAcpAdapters: ${scope.prepareAcpAdapters}`,
+    `  runScriptTests: ${scope.runScriptTests}`,
   ];
   if (shown.length > 0) {
     lines.push('  changed:');

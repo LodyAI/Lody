@@ -194,6 +194,42 @@ void test('changes Vitest cannot trace through imports keep whole package suites
   assert.equal(relatedTestFiles(scopeFor(['apps/cli/src/a.ts'], 'full'), { exists }), null);
 });
 
+void test('affected scope flagged for repository scripts runs test:scripts in the rest group', () => {
+  const scope = { ...affected(['@lody/components', 'lody']), runScriptTests: true };
+  assert.deepEqual(planCiTests({ scope, group: 'rest' }), [['test:scripts']]);
+  assert.deepEqual(planCiTests({ scope, group: 'components', shard: '1/2' }), [
+    ['--filter', '@lody/components', 'run', 'test', '--maxWorkers=4', '--shard=1/2'],
+  ]);
+
+  const withRest = { ...affected(['@lody/shared']), runScriptTests: true };
+  assert.deepEqual(planCiTests({ scope: withRest, group: 'rest' }), [
+    ['test:scripts'],
+    ['test:rest', '--maxWorkers=4', '--project=shared:*'],
+  ]);
+
+  const scriptOnly = {
+    mode: 'affected',
+    runTests: false,
+    testPackages: [],
+    runScriptTests: true,
+  };
+  assert.deepEqual(planCiTests({ scope: scriptOnly, group: 'rest' }), [['test:scripts']]);
+  for (const group of TEST_GROUPS.filter((name) => name !== 'rest')) {
+    assert.deepEqual(planCiTests({ scope: scriptOnly, group }), []);
+  }
+  assert.deepEqual(
+    planCiTests({ scope: scriptOnly, full: true, group: 'rest' }),
+    planCiTests({ scope: null, group: 'rest' })
+  );
+});
+
+void test('affected scope without repository script flag omits test:scripts', () => {
+  const scope = affected(['@lody/shared']);
+  assert.deepEqual(planCiTests({ scope, group: 'rest' }), [
+    ['test:rest', '--maxWorkers=4', '--project=shared:*'],
+  ]);
+});
+
 void test('skip-tests scope runs nothing; empty affected list fails open to full', () => {
   const skip = { mode: 'skip-tests', runTests: false, testPackages: [] };
   for (const group of TEST_GROUPS) assert.deepEqual(planCiTests({ scope: skip, group }), []);
@@ -237,6 +273,15 @@ void test('matrix planning selects both shards and represents docs-only as an em
       'e2ee-lab',
     ]);
     assert.deepEqual(plan(affected(['@lody/shared', '@lody/electron'])), ['rest', 'electron']);
+    assert.deepEqual(plan({ ...affected(['@lody/components']), runScriptTests: true }), [
+      'components 1/2',
+      'components 2/2',
+      'rest',
+    ]);
+    assert.deepEqual(
+      plan({ mode: 'affected', runTests: false, testPackages: [], runScriptTests: true }),
+      ['rest']
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -253,6 +298,13 @@ void test('matrix planning fails open for missing, malformed, or contradictory s
       JSON.stringify({ mode: 'affected', runTests: false }),
       JSON.stringify({ mode: 'affected', runTests: false, testPackages: ['lody'] }),
       JSON.stringify({ mode: 'affected', runTests: true, testPackages: [null] }),
+      JSON.stringify({
+        mode: 'affected',
+        runTests: true,
+        testPackages: ['lody'],
+        runScriptTests: 1,
+      }),
+      JSON.stringify({ mode: 'skip-tests', runTests: false, runScriptTests: true }),
     ]) {
       if (scope !== null) writeFileSync(scopePath, scope);
       main(['node', 'run-ci-tests.mjs', '--scope', scopePath, '--plan-matrix'], {
