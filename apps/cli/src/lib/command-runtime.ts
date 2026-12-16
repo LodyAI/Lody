@@ -29,6 +29,8 @@ import {
   type LocalSessionControlResponse,
   type LodyError,
   type MachineId,
+  normalizeSessionTurnInputConfig,
+  type SessionId,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
@@ -511,17 +513,65 @@ function isDaemonRpcProxyEligibleMethod(method: LoroStreamsRpcMethod): boolean {
   return true;
 }
 
+/** Desktop controls use daemon identity and metadata. Only the final Streams client
+ * creates the request id, reply stream, expiry and signed bytes. */
+export async function sendDesktopSessionControl(
+  auth: AuthContext,
+  manager: LoroDocumentManager,
+  request: LocalMachineRpcRequest
+) {
+  const denied = { ok: false as const, error: 'session_control_denied' };
+  if (
+    (request.method !== 'session/cancel' && request.method !== 'session/steer') ||
+    manager.isEncryptedWorkspace() ||
+    request.machineId === auth.machineId ||
+    request.ownerSessionId !== undefined ||
+    (request.method === 'session/steer' && request.params.userId !== auth.userId)
+  )
+    return denied;
+  const id = request.params.sessionId as SessionId;
+  const record = await manager.repo.getDocMeta(getSessionRoomId(id));
+  if (
+    !record?.meta ||
+    isLoroRepoDocDeleted(record) ||
+    record.meta.isArchived ||
+    record.meta.machineId !== request.machineId ||
+    record.meta.userId !== auth.userId
+  )
+    return denied;
+  const session = { ...(record.meta as SessionMeta), id };
+  const result = await withMachineRpcClient(
+    {
+      auth,
+      workspaceId: request.workspaceId as WorkspaceId,
+      machineId: request.machineId as MachineId,
+      control: { manager, session, requireOwnerProof: true },
+    },
+    async (client) => {
+      if (request.method === 'session/cancel')
+        return client.requestSessionCancel({ ...request.params, timeoutMs: 30_000 });
+      const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
+      if (!inputConfig) throw new Error('invalid_steer');
+      return client.requestSessionSteer({ ...request.params, inputConfig, userId: auth.userId });
+    }
+  );
+  return result
+    ? { ok: true as const, result }
+    : { ok: false as const, error: 'session_control_unconfirmed' };
+}
+
 export async function withMachineRpcClient<T>(
   args: {
     auth: AuthContext;
     workspaceId: WorkspaceId;
     machineId: MachineId;
     localIpcOptions?: LocalIpcDiscoveryOptions;
-    control?: { session: SessionMeta; manager: LoroDocumentManager };
+    control?: { session: SessionMeta; manager: LoroDocumentManager; requireOwnerProof?: boolean };
   },
   fn: (client: LoroStreamsMachineRpcClient) => Promise<T>
 ): Promise<T> {
   const encrypted = resolveEncryptedMachineRpc(args.workspaceId);
+  if (encrypted && args.control?.requireOwnerProof) throw new Error('session_control_denied');
   if (encrypted) return await withEncryptedMachineRpcClient(args, encrypted, fn);
   const logger = getLogger('session');
   const webSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
@@ -595,6 +645,12 @@ export async function withMachineRpcClient<T>(
               ? { ...(parent.meta as SessionMeta), id: child.parentSessionId! }
               : undefined;
           const root = parentMeta && isContainedSession(child, parentMeta) ? parentMeta : child;
+          if (
+            control.requireOwnerProof &&
+            child.parentSessionId &&
+            (!parentMeta || parentMeta.userId !== args.auth.userId || root === child)
+          )
+            throw new Error('session_control_denied');
           return mintCliSessionHistoryReadProof({
             token: args.auth.token,
             authBaseUrl: LODY_AUTH_URL,
@@ -608,7 +664,7 @@ export async function withMachineRpcClient<T>(
             sessionOwnerUserId: root.userId,
             localProjectId:
               child.project?.kind === 'local' ? child.project.localProjectId : undefined,
-            requester: getSessionHistoryRequester(),
+            requester: control.requireOwnerProof ? undefined : getSessionHistoryRequester(),
             edit: true,
             requestId,
             intentDigest: createHash('sha256')
@@ -618,6 +674,14 @@ export async function withMachineRpcClient<T>(
           });
         }
       : undefined;
+  if (
+    control?.requireOwnerProof &&
+    (!signSessionControl ||
+      !machine ||
+      isLoroRepoDocDeleted(machine) ||
+      machine.meta?.ownerUserId !== args.auth.userId)
+  )
+    throw new Error('session_control_denied');
   let daemonUnavailable = false;
   const client = new LoroStreamsMachineRpcClient({
     workspaceId: args.workspaceId,

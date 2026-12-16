@@ -157,6 +157,15 @@ session edit proof for that request ID and SHA-256 of the UTF-8 domain
 `lody.session-control.v1`, one zero byte, then the intent bytes. Only the
 short-lived proof travels over Streams. A proxy would change the signed ID.
 
+For Electron Stop and Steer, main resolves the account and local machine.
+It sends a typed command over authenticated local IPC with
+`verifiedSessionControl: true`. The Node daemon checks workspace access,
+machine capability and ownership, then uses the CLI sender above. Older
+daemons reject the extra field. With the local agent disabled or unavailable,
+the desktop cannot obtain this proof. Never retry a failed handoff unsigned.
+Withdraw remains an invoking-session operation. The desktop has no verified
+invoking Session for a human input.
+
 The Rust receiver checks envelope equality, uses local target metadata for
 `verify-edit`, and requires the verified CLI issuer and requester to match
 the host account and session owner. Withdrawal also binds the invoking

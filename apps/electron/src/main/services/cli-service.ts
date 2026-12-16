@@ -1761,6 +1761,60 @@ export class CliService {
     )
   }
 
+  async sendRemoteSessionControl(
+    request: Extract<LocalMachineRpcRequest, { method: 'session/cancel' | 'session/steer' }>
+  ) {
+    const denied = { ok: false as const, error: 'session_control_unavailable' }
+    if (isLocalPlatform() || !this.cliAutoStartEnabled) return denied
+    try {
+      const machineId = await this.getLocalMachineId()
+      if (!machineId || machineId === request.machineId) return denied
+      const session = await this.resolveBootstrapSessionForAutoStart()
+      if (
+        !this.cliAutoStartEnabled ||
+        !session?.userId ||
+        (request.method === 'session/steer' && request.params.userId !== session.userId)
+      )
+        return denied
+      const response = await Effect.runPromise(
+        this.localControlClient.machineRpcProxy(
+          {
+            requesterMachineId: machineId,
+            requesterUserId: session.userId,
+            verifiedSessionControl: true,
+            request
+          },
+          { timeoutMs: 40_000 }
+        )
+      )
+      if (!response.ok) return denied
+      const result = response.result
+      if (!result || typeof result !== 'object' || !('type' in result)) return denied
+      if (
+        request.method === 'session/cancel' &&
+        result.type === 'session/cancel_response' &&
+        result.sessionId === request.params.sessionId
+      )
+        return {
+          ok: true as const,
+          result: result.error ? { ...result, error: 'session_control_unconfirmed' } : result
+        }
+      if (
+        request.method === 'session/steer' &&
+        result.type === 'session/steer_response' &&
+        result.sessionId === request.params.sessionId &&
+        result.userTurnId === request.params.userTurnId
+      )
+        return {
+          ok: true as const,
+          result: result.error ? { ...result, error: 'session_control_unconfirmed' } : result
+        }
+    } catch {
+      return denied
+    }
+    return denied
+  }
+
   async sendLocalAutomationControl(message: AutomationControlRequest) {
     return await Effect.runPromise(this.localControlClient.automationControl(message))
   }

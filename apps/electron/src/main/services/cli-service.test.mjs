@@ -76,6 +76,7 @@ function createCliFixtureWorkspace(t) {
 }
 
 async function loadCliServiceModule({
+  cloud = false,
   env = {},
   resourcesPath = '',
   appPath = '',
@@ -189,7 +190,7 @@ async function loadCliServiceModule({
         namespace: 'lody',
         releaseChannel: 'local'
       },
-      isLocalPlatform: () => true,
+      isLocalPlatform: () => !cloud,
       mainPlatformKind: 'local'
     },
     '../desktop-log': {
@@ -1515,4 +1516,51 @@ void test('CliService exposes local_data_incompatible workspaces, records e2ee_b
   assert.deepEqual(service.getIncompatibleE2eeWorkspaces(), [])
 
   await service.shutdownForQuit(1_000)
+})
+
+void test('desktop control uses the authenticated account and local host without forwarding tokens', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  const sent = []
+  const { module } = await loadCliServiceModule({
+    cloud: true,
+    dataDir: fixture.dataDir,
+    appPath: fixture.appPath,
+    probeRuntimeState: async () => ({ machineId: 'here' }),
+    localControlClient: {
+      machineRpcProxy: (message) => {
+        sent.push(localMachineRpc.LocalMachineRpcProxyRequestSchema.parse(message))
+        return effectMod.Effect.succeed({
+          ok: true,
+          result: { type: 'session/cancel_response', sessionId: 's', success: true }
+        })
+      }
+    }
+  })
+  const service = new module.CliService({
+    resolveBootstrapSession: async () => ({ userId: 'owner', token: 'synthetic' })
+  })
+  const request = {
+    workspaceId: 'ws',
+    machineId: 'there',
+    method: 'session/cancel',
+    params: { sessionId: 's', turnId: 't' }
+  }
+  assert.equal(
+    (await service.sendRemoteSessionControl({ ...request, machineId: 'here' })).ok,
+    false
+  )
+  assert.equal(
+    (
+      await service.sendRemoteSessionControl({
+        ...request,
+        method: 'session/steer',
+        params: { userId: 'other' }
+      })
+    ).ok,
+    false
+  )
+  assert.equal((await service.sendRemoteSessionControl(request)).ok, true)
+  assert.deepEqual(sent, [
+    { requesterUserId: 'owner', requesterMachineId: 'here', verifiedSessionControl: true, request }
+  ])
 })
