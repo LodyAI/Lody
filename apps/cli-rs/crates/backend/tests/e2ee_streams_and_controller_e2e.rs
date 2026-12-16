@@ -1357,12 +1357,11 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
         &ProtocolProfile::LODY_V1,
     )
     .unwrap();
-    let encoded_cmd = RemoteMachineCommandV2 {
+    let command = RemoteMachineCommandV2 {
         offer,
         claim_secret: Some(claim_secret),
-    }
-    .encode_payload()
-    .unwrap();
+    };
+    let encoded_cmd = command.encode_payload().unwrap();
 
     let bridge = Arc::new(RecordingKeyringBridge::default());
     let mut cfg = E2eeMachineControllerConfig::new(
@@ -1377,9 +1376,40 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
     cfg.remote_pair_max_polls = 5;
     let controller = E2eeMachineLifecycleController::new(cfg).unwrap();
 
-    let receipt = Box::pin(controller.pair_remote_offer(&encoded_cmd))
-        .await
-        .unwrap();
+    let mut displayed = None;
+    let receipt = Box::pin(
+        controller.pair_remote_offer_with_progress(&encoded_cmd, |progress| {
+            // The first claim can immediately be approved. It must not race ahead of display.
+            assert!(
+                cloud.lock().pairing_sessions[&hex::encode(psid)]
+                    .material
+                    .is_none()
+            );
+            assert_eq!(progress.workspace_id, ws_id);
+            assert_eq!(progress.machine_id, machine_id);
+            displayed = Some((
+                progress.confirmation_summary.to_owned(),
+                progress.protection,
+            ));
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    let (summary, protection) = displayed.expect("pre-claim confirmation");
+    {
+        let state = cloud.lock();
+        let material = state.pairing_sessions[&hex::encode(psid)]
+            .material
+            .as_ref()
+            .unwrap();
+        assert_eq!(summary, command.offer.summary(material).unwrap());
+        assert_eq!(json!(protection), json!(material.protection));
+    }
+    assert_eq!(receipt["confirmationSummary"], summary);
+    assert_eq!(receipt["protection"], protection);
+    assert!(receipt.get("claimMac").is_none());
+    assert!(receipt.get("token").is_none());
     assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["reference"], format!("{account_id}/{ws_id}"));
     assert_eq!(receipt["activeEpoch"], 0);

@@ -1,7 +1,8 @@
 use clap::Args;
 use lody_app::{ApplicationService, PortError, PortErrorKind, PortResult};
+use serde_json::json;
 use std::fmt;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write};
 
 const MAX_OFFER_BYTES: usize = 32_768;
 const UNAVAILABLE: &str = "e2ee_pairing_unavailable";
@@ -13,7 +14,7 @@ pub struct PairArgs {
     /// Signed desktop offer. Use "-" to read it from stdin.
     #[arg(long, visible_alias = "e2ee-offer", value_name = "TOKEN")]
     offer: String,
-    /// Print the pairing receipt as JSON.
+    /// Write JSON progress to stderr and a single JSON receipt to stdout.
     #[arg(long)]
     json: bool,
 }
@@ -35,6 +36,34 @@ pub(crate) fn invalid_offer_input() -> PortError {
 }
 
 impl PairArgs {
+    /// Render the pre-claim confirmation on the host's progress stream.
+    pub fn write_confirmation(
+        mut output: impl Write,
+        json: bool,
+        workspace: &str,
+        machine: &str,
+        protection: &str,
+        summary: &str,
+    ) -> PortResult<()> {
+        let message = if json {
+            json!({
+                "status": "waitingForApproval",
+                "workspaceId": workspace,
+                "machineId": machine,
+                "protection": protection,
+                "confirmationSummary": summary,
+            })
+            .to_string()
+        } else {
+            format!(
+                "Waiting for approval. Compare all eight groups on the approving device.\nWorkspace: {workspace}\nMachine: {machine:?}\nProtection: {protection}\nConfirmation summary:\n{summary}"
+            )
+        };
+        writeln!(output, "{message}")
+            .and_then(|()| output.flush())
+            .map_err(|_| PortError::new(PortErrorKind::Internal, UNAVAILABLE))
+    }
+
     pub(crate) fn execute(self, service: &dyn ApplicationService) -> PortResult<String> {
         let offer = if self.offer == "-" {
             let mut input = String::new();

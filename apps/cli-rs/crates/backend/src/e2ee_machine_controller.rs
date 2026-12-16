@@ -4,11 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "e2ee_machine_controller_pairing.rs"]
+mod pairing;
 #[path = "e2ee_machine_controller_recovery.rs"]
 mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
 pub(crate) mod store;
 
+pub use pairing::PairingConfirmation;
 pub use store::LocalFsE2eeWipeFence;
 use store::{
     FileE2eeStore, PENDING_WIPE_FILE, RUNTIME_STATE_FILE, atomic_write_private_file,
@@ -37,7 +40,7 @@ use lody_core::e2ee::machine_pairing::{
     LocalE2eeActivateResponse, LocalE2eePairingRequestV2, LocalE2eePrepareReplyV2,
     LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2, LocalE2eePrepareSupersededResponse,
     LocalE2eeResetRequest, LocalE2eeResetResponse, MachineBootstrapV2, MachineKeyProtection,
-    RemoteMachineCommandV2, RemoteMachineOfferContext, RemoteMachinePairingState,
+    RemoteMachineCommandV2, RemoteMachineOfferContext,
 };
 use lody_core::e2ee::retained_binding::{
     RetainedBinding, RetainedModeVerdict, classify_retained_e2ee_mode, delete_retained_binding,
@@ -1471,6 +1474,16 @@ impl E2eeMachineLifecycleController {
 
     /// Executes headless remote offer pairing (`lody machine pair --offer <token>`).
     pub async fn pair_remote_offer(&self, offer_token: &str) -> PortResult<Value> {
+        self.pair_remote_offer_with_progress(offer_token, |_| Ok(()))
+            .await
+    }
+
+    /// Publishes only the local confirmation fields before submitting the first claim.
+    pub async fn pair_remote_offer_with_progress(
+        &self,
+        offer_token: &str,
+        show: impl FnOnce(PairingConfirmation<'_>) -> PortResult<()> + Send,
+    ) -> PortResult<Value> {
         let command = RemoteMachineCommandV2::decode_payload(offer_token)?;
         let offer = &command.offer;
         let now_ms = self.cfg.clock.now_epoch_ms().as_u64();
@@ -1538,104 +1551,17 @@ impl E2eeMachineLifecycleController {
         let (secrets, device_credential, _cred_hash, material) =
             generate_prepare_material(&prep_req, &self.cfg.machine_id, protection)?;
 
-        let claim_req = E2eeMachinePairingClaimRequest::from_command(&command, material.clone())?;
-        let control_url = self.cfg.profile.discovery.control_api_url.trim();
-        let is_loopback_http = reqwest::Url::parse(control_url).is_ok_and(|u| {
-            u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
-        });
-        let claim_base = if is_loopback_http {
-            self.cfg
-                .profile
-                .discovery
-                .blob_service_url
-                .as_deref()
-                .unwrap_or(self.machine_backend.convex_base_url())
-        } else {
-            if !matches_deployment(
-                &offer.deployment_url,
-                control_url,
-                &self.cfg.profile.server_origin,
-            ) {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "e2ee_pairing_conflict_create_new_command",
-                ));
-            }
-            if offer.ingress_url.trim().is_empty() {
-                &offer.deployment_url
-            } else {
-                &offer.ingress_url
-            }
-        };
-        let claim_status = self
-            .machine_backend
-            .pairing_claim(claim_base, &claim_req)
-            .await
-            .map_err(map_remote_pairing_error)?;
-        if let Some(secret) = command.claim_secret.as_ref()
-            && claim_status.claim_mac.is_some()
-        {
-            claim_status.verify_claim_mac(secret, &offer.genesis_hash)?;
-        }
+        let claim_req = E2eeMachinePairingClaimRequest::from_command(&command, material)?;
+        let material = &claim_req.material;
+        let summary = self
+            .claim_until_admitted(&command, &claim_req, show)
+            .await?;
 
         let cred_hex = Zeroizing::new(hex::encode(*device_credential));
         let access = E2eeDeviceAccessArgs::new(
             offer.workspace_id.clone(),
             SecretString::new(cred_hex.to_string()),
         );
-
-        // A claimant has no workspace access until admission. Re-submit the same signed claim.
-        let max_polls = self.cfg.remote_pair_max_polls.max(1);
-        let mut status = claim_status;
-        for attempt in 0..max_polls {
-            match status.status {
-                RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready => break,
-                RemoteMachinePairingState::Cancelled => {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "e2ee_pairing_cancelled_create_new_command",
-                    ));
-                }
-                RemoteMachinePairingState::Conflict => {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "e2ee_pairing_conflict_create_new_command",
-                    ));
-                }
-                RemoteMachinePairingState::Expired => {
-                    return Err(PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "e2ee_pairing_expired_create_new_command",
-                    ));
-                }
-                RemoteMachinePairingState::Pending
-                | RemoteMachinePairingState::Claimed
-                | RemoteMachinePairingState::Admitting => {
-                    if attempt + 1 >= max_polls {
-                        return Err(PortError::new(
-                            PortErrorKind::Timeout,
-                            "e2ee_pairing_unavailable_retry_same_command",
-                        ));
-                    }
-                    if self.cfg.remote_pair_poll_interval_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            self.cfg.remote_pair_poll_interval_ms,
-                        ))
-                        .await;
-                    }
-                    status = self
-                        .machine_backend
-                        .pairing_claim(claim_base, &claim_req)
-                        .await
-                        .map_err(map_remote_pairing_error)?;
-                    if let Some(secret) = command.claim_secret.as_ref()
-                        && status.claim_mac.is_some()
-                    {
-                        status.verify_claim_mac(secret, &offer.genesis_hash)?;
-                    }
-                }
-            }
-        }
 
         let complete_reply = self
             .machine_backend
@@ -1743,7 +1669,9 @@ impl E2eeMachineLifecycleController {
             "reference": format!("{}/{}", offer.account_id, offer.workspace_id),
             "accountId": offer.account_id,
             "workspaceId": offer.workspace_id,
-            "machineId": self.cfg.machine_id,
+            "machineId": material.machine_id,
+            "confirmationSummary": summary,
+            "protection": material.protection,
             "deviceId": hex::encode(material.device_id),
             "genesisHash": hex::encode(offer.genesis_hash),
             "activeEpoch": active_epoch,
@@ -2961,39 +2889,4 @@ fn sanitize_secret(raw: Option<&str>) -> Option<SecretString> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(SecretString::new)
-}
-
-fn matches_deployment(deployment: &str, control: &str, server: &str) -> bool {
-    let Ok(candidate) = lody_core::normalize_server_origin(deployment) else {
-        return false;
-    };
-    let official = |origin: &str| {
-        lody_core::ServerId::from_origin(origin).is_ok_and(|id| id.is_official_cloud())
-    };
-    [control, server].into_iter().any(|endpoint| {
-        reqwest::Url::parse(endpoint).is_ok_and(|url| {
-            let trusted = url.origin().ascii_serialization();
-            candidate == trusted || (official(&candidate) && official(&trusted))
-        })
-    })
-}
-
-#[test]
-fn pairing_matches_only_discovered_or_official_origins() {
-    let cloud = "https://lody.ai";
-    let api = "https://api.example.org:8443/api";
-    let host = "https://app.example.org";
-    let official = |url| matches_deployment(url, cloud, cloud);
-    assert!(official("https://convex.lody.ai"));
-    assert!(official("https://backend.lody.ai:443/"));
-    assert!(!official("https://lody.ai.evil.org"));
-    assert!(!official("https://evillody.ai"));
-    assert!(!official("https://convex.lody.ai:444"));
-    assert!(!official("http://lody.ai"));
-    assert!(!official("https://evil.org@lody.ai"));
-    let discovered = |url| matches_deployment(url, api, host);
-    assert!(discovered("https://API.EXAMPLE.org:8443/"));
-    assert!(discovered(host));
-    assert!(!discovered("https://api.example.org"));
-    assert!(!discovered(cloud));
 }

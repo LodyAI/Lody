@@ -281,6 +281,8 @@ pub trait OsKeyringDriver: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct SubprocessOsKeyringDriver {
     timeout: Duration,
+    #[cfg(target_os = "macos")]
+    keychain: Option<String>,
 }
 
 impl Default for SubprocessOsKeyringDriver {
@@ -293,15 +295,42 @@ impl SubprocessOsKeyringDriver {
     /// Creates a driver with the standard 10-second timeout.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            timeout: DEFAULT_KEYRING_TIMEOUT,
-        }
+        Self::with_timeout(DEFAULT_KEYRING_TIMEOUT)
     }
 
     /// Creates a driver with a custom bounded timeout.
     #[must_use]
     pub const fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            #[cfg(target_os = "macos")]
+            keychain: None,
+        }
+    }
+
+    /// Scope every macOS operation to an explicit file keychain, including stdin writes.
+    #[cfg(target_os = "macos")]
+    pub fn with_keychain(path: &Path) -> Result<Self, MachineKekCustodyError> {
+        let Some(path) = path
+            .to_str()
+            .filter(|s| path.is_absolute() && !s.contains('\\'))
+        else {
+            return Err(MachineKekCustodyError::InvalidInput(
+                "invalid keychain path".into(),
+            ));
+        };
+        validate_keyring_arg(path, "keychain path")?;
+        Ok(Self {
+            keychain: Some(path.to_owned()),
+            ..Self::new()
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn security(&self, args: &[&str]) -> Result<SubprocessOutput, MachineKekCustodyError> {
+        let mut args = args.to_vec();
+        args.extend(self.keychain.as_deref());
+        run_subprocess_with_stdin("/usr/bin/security", &args, None, self.timeout)
     }
 }
 
@@ -502,20 +531,17 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
 
         #[cfg(target_os = "macos")]
         {
-            let output = run_subprocess_with_stdin(
-                "security",
-                &["find-generic-password", "-s", service, "-a", account, "-w"],
-                None,
-                self.timeout,
-            )?;
+            let output =
+                self.security(&["find-generic-password", "-s", service, "-a", account, "-w"])?;
             if output.status.success() {
-                let raw = String::from_utf8(output.stdout).map_err(|_| {
+                let mut raw = Zeroizing::new(String::from_utf8(output.stdout).map_err(|_| {
                     MachineKekCustodyError::Corrupt(
                         "keychain returned non-UTF-8 secret".to_string(),
                     )
-                })?;
-                let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
-                return Ok(Some(Zeroizing::new(trimmed)));
+                })?);
+                let len = raw.trim_end_matches(['\r', '\n']).len();
+                raw.truncate(len);
+                return Ok(Some(raw));
             }
             if output.status.code() == Some(44) {
                 return Ok(None);
@@ -609,11 +635,17 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
 
         #[cfg(target_os = "macos")]
         {
+            // Add only: overwriting an existing wrapping key would strand its sealed master KEK.
+            let target = self
+                .keychain
+                .as_deref()
+                .map(|path| format!(" \"{path}\""))
+                .unwrap_or_default();
             let stdin_cmd = Zeroizing::new(format!(
-                "add-generic-password -s \"{service}\" -a \"{account}\" -w \"{secret}\"\n"
+                "add-generic-password -s \"{service}\" -a \"{account}\" -w \"{secret}\"{target}\n"
             ));
             let output = run_subprocess_with_stdin(
-                "security",
+                "/usr/bin/security",
                 &["-i"],
                 Some(stdin_cmd.as_bytes()),
                 self.timeout,
@@ -702,12 +734,8 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
 
         #[cfg(target_os = "macos")]
         {
-            let output = run_subprocess_with_stdin(
-                "security",
-                &["delete-generic-password", "-s", service, "-a", account],
-                None,
-                self.timeout,
-            )?;
+            let output =
+                self.security(&["delete-generic-password", "-s", service, "-a", account])?;
             if output.status.success() || output.status.code() == Some(44) {
                 return Ok(());
             }

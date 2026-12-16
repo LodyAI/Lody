@@ -96,6 +96,17 @@ fn local_pairing_manifest() {
     )
     .expect("calculate claim MAC");
     let summary = remote_machine_summary_v2(&offer, &material).expect("calculate summary");
+    // Both values come from the TypeScript remoteMachineSummaryV2 for this UTF-8 fixture.
+    assert_eq!(
+        summary,
+        "bd2d520c d651d76b 90c30c3e 98930a2d 64109b44 e7ba7c87 d751b076 057eafce"
+    );
+    let mut os_material = material.clone();
+    os_material.protection = MachineKeyProtection::OsKeystore;
+    assert_eq!(
+        offer.summary(&os_material).unwrap(),
+        "83e8dcc8 f1381483 0f0c058d 039265b4 746f7072 cce838c4 82b095be 9089dd09"
+    );
 
     // Captured by libtest during ordinary runs. The TS parity suite selects this
     // test and reads the single marked JSON line with --nocapture.
