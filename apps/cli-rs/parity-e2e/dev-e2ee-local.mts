@@ -208,23 +208,14 @@ async function main() {
           if (!values.headless) {
             seedCliAccount(sandbox.dataDir, credentials);
             env.LODY_E2E_SHOW_WINDOW = '1';
+          } else {
+            env.LODY_E2E_SELFHOST_URL = cloud.baseUrl;
           }
           const pnpm = (args: string[]) =>
             runCommand('pnpm', args, env, electronDir, shutdown.signal);
-          await pnpm(['run', 'build:cli']);
-          await pnpm(['run', 'sync:cli']);
 
           if (values.headless) {
-            await runCommand(
-              process.execPath,
-              ['scripts/build-app.mjs'],
-              {
-                ...env,
-                LODY_ENV: 'staging',
-              },
-              electronDir,
-              shutdown.signal
-            );
+            await pnpm(['run', 'build:e2e']);
             const args = [
               playwright,
               'test',
@@ -243,6 +234,8 @@ async function main() {
             sandbox.own(result.stop);
             await waitForShutdown(result.exited, shutdown.signal, true);
           } else {
+            await pnpm(['run', 'build:cli']);
+            await pnpm(['run', 'sync:cli']);
             const result = spawnOwned(
               'pnpm',
               [
