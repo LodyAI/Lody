@@ -1021,92 +1021,70 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
     assert_eq!(file_unlock["unlocked"], true);
     assert_eq!(file_unlock["openedPackage"]["genesisHash"], genesis_hex);
 
-    // Unlock password+passkey vault on Device D, extract full RecoveryPackageV2, and restore workspace!
-    let pw_unlock = device_d
+    // Replacing the workspace entry mints a new Recovery Device R at a higher generation and
+    // revokes the superseded R on the ledger.
+    let original_r = sealed_pw_entry["sealedEntry"]["recoveryDeviceId"]
+        .as_str()
+        .expect("original R")
+        .to_string();
+    admin
         .exec_e2ee(
             &ws,
             "vault_unlock",
             json!({
                 "vaultId": pw_vault_id,
                 "password": "correct-horse-battery-staple",
-                "openEntryId": pw_entry_id,
             }),
         )
         .await
-        .expect("D vault_unlock with password");
-    assert_eq!(pw_unlock["unlocked"], true);
-
-    // Open full RecoveryPackageV2 via E2eeRuntime on Device D to obtain recovered secrets.
-    let d_rt_direct = loro_e2ee::E2eeRuntime::for_group(
-        loro_e2ee::E2eeRuntimeConfig::new(
-            lody_core::ServerId::official_cloud().as_str(),
-            ws.0.clone(),
-            Arc::new(
-                lody_client::ControlBackendE2eeAdapter::from_control_backend(common::make_backend(
-                    "alice@lody",
-                ))
-                .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>),
-            ),
-            Arc::clone(&device_d.store) as Arc<dyn E2eeStore>,
-            Arc::new(lody_client::HostBridgeKekAdapter::new(
-                Arc::new(common::SimHostBridge {
-                    token: None,
-                    kek: Arc::clone(&device_d.kek),
-                    passkey: common::MockPasskeyPort,
-                }),
-                ws.0.clone(),
-                "lody-host-kek",
-            )),
-            Arc::clone(device_d.engine.keyring_sync()) as Arc<dyn loro_e2ee::KeyringSync>,
-        ),
-        genesis,
+        .expect("admin re-unlocks password vault");
+    let replaced = admin
+        .exec_e2ee(
+            &ws,
+            "vault_add_slot",
+            json!({
+                "kind": "workspace_entry_replace",
+                "genesisRecordB64": genesis_rec_b64,
+                "generation": 2,
+            }),
+        )
+        .await
+        .expect("replace workspace entry");
+    assert_eq!(replaced["sealedEntry"]["generation"], 2);
+    assert_eq!(
+        replaced["sealedEntry"]["revokedPriorRecoveryDeviceId"],
+        json!(original_r)
     );
-    let locator = common::test_profile().recovery_service_locator();
-    d_rt_direct
-        .unlock_recovery_vault_with_password(&pw_vault_id, &locator, "correct-horse-battery-staple")
-        .await
-        .expect("D direct vault unlock");
-    let pkg = d_rt_direct
-        .open_group_from_recovery_vault(&pw_entry_id)
-        .await
-        .expect("open RecoveryPackageV2");
-    assert_eq!(pkg.genesis, genesis_hex);
-    let recovered_secrets = NodeDeviceSecrets {
-        transport_seed: pkg.transport_private[16..48]
-            .try_into()
-            .expect("32B transport seed"),
-        encryption_seed: pkg.encryption_private,
-        signature_seed: pkg.signature_seed,
-    };
-    let member_id: [u8; 16] = hex::decode(&pkg.membership_id)
-        .expect("hex")
-        .try_into()
-        .expect("16B");
-    let mut alice_uid = [0u8; 32];
-    let admin_state = admin
-        .store
-        .load(&CustodyScope {
-            server_id: lody_core::ServerId::official_cloud().as_str().to_string(),
-            group_id: genesis,
-        })
-        .await
-        .expect("load admin state")
-        .expect("admin state present");
-    let admin_container =
-        loro_e2ee::CustodyContainer::decode(&admin_state.custody_blob).expect("decode container");
-    alice_uid.copy_from_slice(&admin_container.user_id);
+    let replaced_entry_id = replaced["entryId"]
+        .as_str()
+        .expect("replacement entryId")
+        .to_string();
 
-    device_d
-        .seed_custody_for_device(&ws, genesis, member_id, alice_uid, &recovered_secrets)
-        .await;
-    device_d
-        .exec_e2ee(&ws, "unlock", json!({}))
+    // Cold restore on empty Device D: the replacement R admits D as a fresh personal device
+    // that holds the full epoch history.
+    let restored = device_d
+        .exec_e2ee(
+            &ws,
+            "vault_unlock",
+            json!({
+                "vaultId": pw_vault_id,
+                "password": "correct-horse-battery-staple",
+                "recoverEntryId": replaced_entry_id,
+            }),
+        )
         .await
-        .expect("D unlock");
-    device_d
-        .exec_e2ee(&ws, "sync_ledger", json!({}))
-        .await
-        .expect("D sync_ledger");
+        .expect("D cold restore from Recovery Vault");
+    assert!(
+        device_d.at_rest_keys.key_for(&ws.0).is_some(),
+        "a restored workspace must seal its namespace at rest"
+    );
+    let recovered = &restored["recovered"];
+    assert_eq!(recovered["genesisHash"], genesis_hex);
+    assert_eq!(recovered["partialRecovery"], false);
+    assert_eq!(recovered["generation"], 2);
+    assert_ne!(recovered["recoveryDeviceId"], json!(original_r));
+    assert_ne!(recovered["admittedDeviceId"], recovered["recoveryDeviceId"]);
+
     let d_env = device_d
         .exec_e2ee(&ws, "sync_envelopes", json!({}))
         .await
@@ -1185,6 +1163,13 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         .await
         .expect("passkey unlock still works");
     assert_eq!(pk_unlock["unlocked"], true);
+
+    // Locking drops the at-rest key, so the namespace cannot be reopened until unlock.
+    device_d
+        .exec_e2ee(&ws, "lock", json!({}))
+        .await
+        .expect("D lock");
+    assert!(device_d.at_rest_keys.key_for(&ws.0).is_none());
 
     assert!(Argon2idParams::recovery_vault_v1().m_cost_kib >= 19456);
 }

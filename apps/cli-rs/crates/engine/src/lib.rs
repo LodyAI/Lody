@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod agent_store;
+pub mod at_rest;
 pub mod data_plane;
 pub mod e2ee_keyring;
 pub mod history;
@@ -15,6 +16,7 @@ mod session_loro;
 mod session_read;
 mod workspace_bundle;
 
+pub use at_rest::AtRestKeyRegistry;
 pub use history::RoostHistoryStore;
 pub use hub::{LoroEngineHub, WorkspaceE2eeState};
 pub use loro_repo_engine::RemoteConfig;

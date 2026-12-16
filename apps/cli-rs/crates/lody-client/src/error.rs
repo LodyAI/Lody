@@ -1,6 +1,6 @@
 use lody_ports::{PortError, PortErrorKind};
 use loro_repo_client::ClientError;
-use loro_repo_client::loro_repo_types::{RepoError, RoostErrorKind};
+use loro_repo_client::loro_repo_types::{AtRestErrorKind, RepoError, RoostErrorKind};
 
 /// Maps a [`loro_repo_client::ClientError`] into a domain [`PortError`].
 pub(crate) fn map_client_err(err: ClientError) -> PortError {
@@ -44,6 +44,17 @@ fn map_repo_err(err: RepoError) -> PortError {
             PortErrorKind::Unavailable,
             format!("receiving halted for workspace '{namespace}'"),
         ),
+        RepoError::AtRest { kind, message } => {
+            let port_kind = match kind {
+                AtRestErrorKind::KeyRequired => PortErrorKind::Unavailable,
+                AtRestErrorKind::KeyMismatch => PortErrorKind::Forbidden,
+                AtRestErrorKind::Corrupt => PortErrorKind::Internal,
+            };
+            PortError::new(
+                port_kind,
+                format!("at-rest encryption ({kind:?}): {message}"),
+            )
+        }
         RepoError::RoostError { kind, message } => {
             let port_kind = match kind {
                 RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed => {

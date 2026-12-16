@@ -362,7 +362,7 @@ impl LoroE2eeRuntimeEngine {
         Box::pin(real_rt.unlock())
             .await
             .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
-        self.mark_workspace_unlocked(&real_ws, true);
+        self.finish_workspace_unlock(&real_ws).await?;
         drop(self.refresh_and_emit_status(&real_ws).await?);
 
         let (recovery_bundle_json, recovery_file_name) =

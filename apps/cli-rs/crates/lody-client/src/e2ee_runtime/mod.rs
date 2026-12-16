@@ -13,6 +13,7 @@
 //! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
 //! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
 
+mod at_rest;
 mod custody;
 mod lifecycle;
 mod ops;
@@ -21,6 +22,7 @@ mod pins;
 mod projection;
 mod recovery;
 
+pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
@@ -179,6 +181,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
+    at_rest_keys: Option<Arc<AtRestKeyRing>>,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -234,7 +237,16 @@ impl LoroE2eeRuntimeEngine {
             cached_recovery_vault: AsyncMutex::new(None),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
+            at_rest_keys: None,
         }
+    }
+
+    /// Installs each unlocked encrypted workspace's R19 namespace at-rest key into `ring`,
+    /// which the `RepoEngine` composition root reads through its `AtRestKeyProvider`.
+    #[must_use]
+    pub fn with_at_rest_key_ring(mut self, ring: Arc<AtRestKeyRing>) -> Self {
+        self.at_rest_keys = Some(ring);
+        self
     }
 
     /// Attaches a blind [`E2eeBackend`] (for example `loro_e2ee::SimControlCloud` in simulations
@@ -640,8 +652,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "rpc_secret_send" => self.handle_rpc_secret_send(workspace_id, &payload).await?,
             "agent_config" => self.handle_agent_config(workspace_id, &payload).await?,
             "vault_create" => self.handle_vault_create(workspace_id, &payload).await?,
-            "vault_unlock" => self.handle_vault_unlock(workspace_id, &payload).await?,
-            "vault_add_slot" => self.handle_vault_add_slot(workspace_id, &payload).await?,
+            "vault_unlock" => Box::pin(self.handle_vault_unlock(workspace_id, &payload)).await?,
+            "vault_add_slot" => {
+                Box::pin(self.handle_vault_add_slot(workspace_id, &payload)).await?
+            }
             "vault_remove_slot" => {
                 self.handle_vault_remove_slot(workspace_id, &payload)
                     .await?
