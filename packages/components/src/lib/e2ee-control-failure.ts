@@ -180,7 +180,7 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
   if (decodedIpc?.code === 'custody_locked')
     return { kind: 'custody-locked', code: 'e2ee_custody_locked' };
   const local =
-    /\be2ee_(permissions|identity-lost|corrupt|rewrap-failed|custody_unavailable|identity-busy|local-history-recovery-required|trusted-pin-unavailable|restart-required|storage)\b/.exec(
+    /\be2ee_(permissions|identity-lost|corrupt|rewrap-failed|custody_unavailable|identity-busy|local-history-recovery-required|trusted-pin-unavailable|local-data-incompatible|restart-required|storage)\b/.exec(
       message
     );
   if (local) return { kind: 'local-identity', code: `e2ee_${local[1]}` };

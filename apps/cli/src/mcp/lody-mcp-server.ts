@@ -39,7 +39,7 @@ import {
   assertMachineFlockCacheSufficient,
   type MachineFlockFreshness,
 } from '@/commands/session-catalog-read';
-import { getMachineRoomId } from '@lody/shared';
+import { getMachineHostType, getMachineRoomId, type MachineHostType } from '@lody/shared';
 import { getLogger } from '@/utils/logger';
 import {
   machineSupportsProtocolCapability,
@@ -149,8 +149,10 @@ import {
   WorkspaceSyncUnavailableError,
   classifyLocalDaemonIpcError,
 } from '@/lib/command-runtime';
+import { resolveAppServerRoute, withAppServerPipeClient } from '@/lib/app-server-pipe-client';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 import {
   bindAgentRoleCreateOptions,
   composeAgentRolePrompt,
@@ -162,6 +164,8 @@ import { listWorkspaceGitHubRepositoriesForCliToken } from '@/lib/workspace';
 import {
   cancelSessionTurn,
   createSessionResult,
+  ensureTargetMachineNotOffline,
+  type CloudMachineWakeMemo,
   MachineFlockReadUnavailableError,
   MachineOfflineError,
   readLocalProjectGitStateOnMachine,
@@ -172,6 +176,7 @@ import {
   resolveTurnDispatchConfig,
   readSessionMcpIdsForAuthoring,
   sendSessionChatResult,
+  SESSION_CHAT_DELIVERY_MODES,
   type SessionChatDelivery,
   toSessionTranscriptEntry,
   validateSessionChatTarget,
@@ -851,10 +856,10 @@ const MAX_CHAT_QUOTES = 3;
 const MAX_QUOTE_CHARS = 2_000;
 
 const ChatDeliveryModeInputSchema = z
-  .enum(['queue', 'steer'])
+  .enum(SESSION_CHAT_DELIVERY_MODES)
   .optional()
   .describe(
-    'queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.'
+    'queue (default) waits. steer redirects a supported active turn. interrupt queues first and explicitly requests a stop of the observed turn.'
   );
 
 const SessionChatToolInputSchema = z
@@ -1769,6 +1774,38 @@ const readActiveInvocationContext = async (
 ): Promise<SessionActiveInvocationContextResult> => {
   const daemon = getDaemonWorkspace();
   if (daemon) return daemon.readInvocation(ctx.sessionId);
+  if (!ctx.localControlSocketPath) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      const response = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+        },
+        async (client) =>
+          await client.machineRpc(
+            {
+              machineId: ctx.machineId,
+              workspaceId: ctx.workspaceId,
+              sessionId: ctx.sessionId,
+              method: 'session/get-active-invocation-context',
+              params: { sessionId: ctx.sessionId },
+            },
+            { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+          )
+      );
+      if (!response.ok) {
+        throw new Error('machine/rpc session/get-active-invocation-context failed');
+      }
+      const invocation = SessionActiveInvocationContextResultSchema.parse(response.data);
+      if (invocation.sessionId !== ctx.sessionId) {
+        throw new Error(
+          `Active invocation context session mismatch: expected ${ctx.sessionId}, received ${invocation.sessionId}`
+        );
+      }
+      return invocation;
+    }
+  }
   const response = await Effect.runPromise(
     makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath })
       .machineRpc(
@@ -1823,12 +1860,45 @@ const pickResponse = <TType extends LocalSessionControlResponsePayload['type']>(
 const postPreviewCandidate = async (
   request: PreviewCandidateReportRequestPayload,
   localControlSocketPath?: string
-): Promise<PreviewCandidateReportResponsePayload> =>
-  pickResponse(
+): Promise<PreviewCandidateReportResponsePayload> => {
+  if (!localControlSocketPath) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      const result = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+        },
+        async (client) =>
+          await client.previewEndpointReport(
+            {
+              workspaceId: request.workspaceId,
+              sessionId: request.sessionId,
+              protocol: request.target.protocol,
+              host: request.target.host,
+              port: request.target.port,
+              ...(request.target.path !== undefined ? { path: request.target.path } : {}),
+              ...(request.source?.devServerType !== undefined
+                ? { devServerType: request.source.devServerType }
+                : {}),
+            },
+            { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+          )
+      );
+      return {
+        type: 'session/preview-candidate-report_response',
+        sessionId: request.sessionId,
+        success: result.accepted,
+        ...(!result.accepted ? { error: 'internal_error' as const, message: result.reason } : {}),
+      };
+    }
+  }
+  return pickResponse(
     await postSessionControl(request, localControlSocketPath),
     'session/preview-candidate-report_response',
     'a preview candidate response'
   );
+};
 
 const postImageUpload = async (
   request: SessionImageUploadRequestPayload,
@@ -2172,6 +2242,7 @@ const buildMcpCreateOptions = (
 type McpExecutionContext =
   | { kind: 'chat' }
   | { kind: 'github'; repo: string; branch?: string }
+  | { kind: 'gitlab'; repo: string; baseUrl: string; branch?: string }
   | { kind: 'local'; projectId: string; branch?: string; worktree?: true };
 
 const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutionContext => {
@@ -2182,6 +2253,14 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutio
     return {
       kind: 'github',
       repo: project.repoFullName,
+      ...(project.branch ? { branch: project.branch } : {}),
+    };
+  }
+  if (project.kind === 'gitlab') {
+    return {
+      kind: 'gitlab',
+      repo: project.remoteRepo.repoPath,
+      baseUrl: project.remoteRepo.baseUrl,
       ...(project.branch ? { branch: project.branch } : {}),
     };
   }
@@ -2883,14 +2962,27 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
       (id) => readCurrentSessionMeta(manager, id),
       (id) => sessionResolver.resolve(id)
     );
+    const sessions = targets
+      .map(({ session }) => session)
+      .filter((session): session is SessionMeta => session !== undefined);
     const liveStatuses = await readSessionLiveStatusesMany({
       auth,
       workspaceId: workspace.id as WorkspaceId,
       manager,
-      sessions: targets
-        .map(({ session }) => session)
-        .filter((session): session is SessionMeta => session !== undefined),
+      sessions,
     });
+    const machineHostTypes = new Map<MachineId, MachineHostType>();
+    for (const machineId of new Set(sessions.map((session) => session.machineId))) {
+      const record = await manager.repo
+        ?.getDocMeta?.(getMachineRoomId(machineId))
+        .catch(() => undefined);
+      machineHostTypes.set(
+        machineId,
+        record?.meta && !isLoroRepoDocDeleted(record)
+          ? getMachineHostType(record.meta as MachineMeta)
+          : 'user'
+      );
+    }
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
@@ -2974,7 +3066,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
                   chat: 'forbidden' as const,
                   reason: makeLodyError('SESSION_ARCHIVED', 'Session is archived.', false),
                 }
-              : machineState !== 'offline'
+              : machineState !== 'offline' || machineHostTypes.get(session.machineId) === 'cloud'
                 ? { chat: 'allowed' as const }
                 : {
                     chat: 'temporarily_blocked' as const,
@@ -3691,14 +3783,30 @@ const makeMachineLivenessLookupForMcp = (
  * later against its own deadline if it really is down, which is a truthful slow
  * failure instead of a fast wrong one.
  */
-const assertMachineNotOfflineForSingleCommand = async (
-  manager: LoroDocumentManager,
-  machineId: MachineId,
-  ctx: ReturnType<typeof getSessionContext>
-): Promise<void> => {
-  if ((await makeMachineLivenessLookupForMcp(manager, ctx)(machineId)) === 'offline') {
-    throw new MachineOfflineError({ machineId });
+const assertMachineNotOfflineForSingleCommand = async (args: {
+  auth: AuthContext;
+  workspaceId: WorkspaceId;
+  manager: LoroDocumentManager;
+  machineId: MachineId;
+  ctx: ReturnType<typeof getSessionContext>;
+  requesterUserId: string;
+  localProjectId?: string;
+  memo?: CloudMachineWakeMemo;
+}): Promise<void> => {
+  if (args.machineId === (args.ctx.machineId as MachineId)) {
+    return;
   }
+  await ensureTargetMachineNotOffline({
+    auth: args.auth,
+    workspaceId: args.workspaceId,
+    machineId: args.machineId,
+    manager: args.manager,
+    wakeCloudMachine: {
+      requesterUserId: args.requesterUserId,
+      ...(args.localProjectId ? { localProjectId: args.localProjectId } : {}),
+      ...(args.memo ? { memo: args.memo } : {}),
+    },
+  });
 };
 
 const operationDeadline = (deadlineSeconds: number | undefined) => {
@@ -3779,7 +3887,7 @@ const readMachineAcpCapabilities = async (
   workspaceId: WorkspaceId,
   machineId: MachineId
 ): Promise<Record<string, AcpCapabilityCacheEntry>> => {
-  const handle = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(manager.repo, workspaceId, machineId);
   return getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,
@@ -3989,7 +4097,10 @@ const buildSessionCreateOptions = async (
       workspaceId,
       input.machineId !== undefined
         ? allMachines
-        : allMachines.filter((machine) => machineLivenessOf(machine.id) !== 'offline'),
+        : allMachines.filter(
+            (machine) =>
+              machineLivenessOf(machine.id) !== 'offline' || getMachineHostType(machine) === 'cloud'
+          ),
       delegatedRequester
     );
     const machines = selectMachineMetasForOptions(authorizedMachines, input.machineId);
@@ -4331,6 +4442,11 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       }
     }
     let targetMachineId = (resolved.input.machineId ?? currentSession.machineId) as MachineId;
+    const initialTargetMachineId = targetMachineId;
+    let resolvedLocalProjectId =
+      resolved.input.workContext?.kind === 'local'
+        ? resolved.input.workContext.projectId
+        : undefined;
     await ensureWorkspaceMetaSyncedForTargets({
       metaSynced,
       auth,
@@ -4340,11 +4456,46 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       targetMachineIds: [targetMachineId],
       reason: `mcp.session_create:${ctx.sessionId}:operation`,
     });
-    await assertMachineNotOfflineForSingleCommand(manager, targetMachineId, ctx);
+    const assertSingleCreateMachineAvailable = async (
+      targetMachine: MachineId,
+      localProjectId?: string
+    ): Promise<void> => {
+      try {
+        await assertMachineNotOfflineForSingleCommand({
+          auth,
+          workspaceId: workspace.id as WorkspaceId,
+          manager,
+          machineId: targetMachine,
+          ctx,
+          requesterUserId: invoking.identity.userId,
+          ...(localProjectId ? { localProjectId } : {}),
+        });
+      } catch (error) {
+        if (
+          error instanceof MachineOfflineError ||
+          error instanceof LocalDaemonAvailabilityError ||
+          error instanceof WorkspaceSyncUnavailableError ||
+          error instanceof MachineFlockReadUnavailableError
+        ) {
+          throw error;
+        }
+        const machineAccessError = toMachineAccessMcpError(error);
+        if (machineAccessError) {
+          throw new LodyOperationStoreError(
+            machineAccessError.code,
+            machineAccessError.message,
+            machineAccessError.retryable
+          );
+        }
+        throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
+      }
+    };
+    await assertSingleCreateMachineAvailable(targetMachineId, resolvedLocalProjectId);
     const createOptions = buildMcpCreateOptions(resolved.input, ctx);
     bindMcpCreateContext(createOptions, invoking.identity, currentSession);
     bindAgentRoleCreateOptions(createOptions, resolved.role);
     createOptions.workspaceMetaPrewriteSatisfied = true;
+    createOptions.cloudMachineWakeSatisfied = true;
     let effectiveDispatchConfig: ResolvedTurnDispatchConfig;
     let targetsChanged = false;
     try {
@@ -4358,6 +4509,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         onResolvedTargets: (targets) => {
           targetsChanged = applyValidatedCreateTargets(resolved, targets, createOptions);
           targetMachineId = targets.machineId;
+          resolvedLocalProjectId = targets.localProjectId ?? resolvedLocalProjectId;
         },
       });
     } catch (error) {
@@ -4387,6 +4539,11 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     }
     if (targetsChanged) {
       canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
+    }
+    if (targetMachineId !== initialTargetMachineId) {
+      createOptions.cloudMachineWakeSatisfied = false;
+      await assertSingleCreateMachineAvailable(targetMachineId, resolvedLocalProjectId);
+      createOptions.cloudMachineWakeSatisfied = true;
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
@@ -4663,7 +4820,9 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       const canonical = {
         sessionId,
         prompt: args.prompt,
-        ...(args.deliveryMode === 'steer' ? { deliveryMode: 'steer' as const } : {}),
+        ...(args.deliveryMode && args.deliveryMode !== 'queue'
+          ? { deliveryMode: args.deliveryMode }
+          : {}),
         ...(args.mcpServerIds !== undefined ? { mcpServerIds: args.mcpServerIds } : {}),
         ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
@@ -5349,7 +5508,7 @@ const startSessionCreateManyOperation = async (
       ),
       reason: `mcp.session_create_many:${ctx.sessionId}`,
     });
-    const machineLiveness = makeMachineLivenessLookupForMcp(manager, ctx);
+    const wakeMemo: CloudMachineWakeMemo = new Map();
     const validatedItems = await mapWithConcurrency(
       expanded,
       5,
@@ -5406,18 +5565,27 @@ const startSessionCreateManyOperation = async (
             dispatchConfig: null,
           };
         }
-        const targetMachineId = (resolved.input.machineId ?? requester.machineId) as MachineId;
-        if ((await machineLiveness(targetMachineId)) === 'offline') {
-          const offline = new MachineOfflineError({ machineId: targetMachineId }).toLodyError();
-          return {
-            operationItem: batchFailure(offline.code, offline.message, offline.retryable, label),
-            dispatchConfig: null,
-          };
-        }
+        const initialTargetMachineId = (resolved.input.machineId ??
+          requester.machineId) as MachineId;
+        let targetMachineId = initialTargetMachineId;
+        let resolvedLocalProjectId =
+          resolved.input.workContext?.kind === 'local'
+            ? resolved.input.workContext.projectId
+            : undefined;
         const options = buildMcpCreateOptions(resolved.input, ctx);
         bindMcpCreateContext(options, invoking.identity, requester);
         bindAgentRoleCreateOptions(options, resolved.role);
         try {
+          await assertMachineNotOfflineForSingleCommand({
+            auth,
+            workspaceId: workspace.id as WorkspaceId,
+            manager,
+            machineId: targetMachineId,
+            ctx,
+            requesterUserId: invoking.identity.userId,
+            ...(resolvedLocalProjectId ? { localProjectId: resolvedLocalProjectId } : {}),
+            memo: wakeMemo,
+          });
           const effectiveDispatchConfig = await validateSessionCreateOptions({
             auth,
             workspace,
@@ -5427,13 +5595,34 @@ const startSessionCreateManyOperation = async (
             skipMachineAvailabilityCheck: true,
             onResolvedTargets: (targets) => {
               applyValidatedCreateTargets(resolved, targets, options);
+              targetMachineId = targets.machineId;
+              resolvedLocalProjectId = targets.localProjectId ?? resolvedLocalProjectId;
             },
           });
+          if (targetMachineId !== initialTargetMachineId) {
+            await assertMachineNotOfflineForSingleCommand({
+              auth,
+              workspaceId: workspace.id as WorkspaceId,
+              manager,
+              machineId: targetMachineId,
+              ctx,
+              requesterUserId: invoking.identity.userId,
+              ...(resolvedLocalProjectId ? { localProjectId: resolvedLocalProjectId } : {}),
+              memo: wakeMemo,
+            });
+          }
           return {
             operationItem: activeOperationItem(randomUUID() as SessionId, randomUUID(), label),
             dispatchConfig: effectiveDispatchConfig,
           };
         } catch (error) {
+          if (error instanceof MachineOfflineError) {
+            const offline = error.toLodyError();
+            return {
+              operationItem: batchFailure(offline.code, offline.message, offline.retryable, label),
+              dispatchConfig: null,
+            };
+          }
           if (
             error instanceof WorkspaceSyncUnavailableError ||
             error instanceof MachineFlockReadUnavailableError
@@ -5548,6 +5737,7 @@ const startSessionCreateManyOperation = async (
           options.chainDepth = invoking.chainDepth + 1;
           options.bypassSessionQuota = shouldBypassSessionQuota('session_create_many');
           options.workspaceMetaPrewriteSatisfied = true;
+          options.cloudMachineWakeSatisfied = true;
           const result = await createSessionResult(
             auth,
             workspace,
@@ -5726,6 +5916,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
       throw reverseChatError();
     }
     const validatedTargets: Array<SessionMeta | undefined> = new Array(expanded.length);
+    const wakeMemo: CloudMachineWakeMemo = new Map();
     const initialItems = await mapWithConcurrency(
       expanded,
       5,
@@ -5768,6 +5959,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               sessionId: target.id,
               delegatedRequester: toDelegatedSessionRequester(invoking.identity),
               workspaceMetaPrewriteSatisfied: metaSynced,
+              wakeMemo,
             })) ?? target;
         } catch (error) {
           if (error instanceof WorkspaceSyncUnavailableError) {
@@ -5992,7 +6184,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
   'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
-  'Busy targets: deliveryMode defaults to "queue", which safely waits behind any running turn without interrupting it. Pass deliveryMode="steer" to immediately redirect an active turn when the target agent supports steering (agents without steering support still queue). delivery=steered means handed to the active turn, queued means waiting for a later turn, dispatched means the target was idle. These delivery states do not mean task completion. Delivery metadata is absent on retries or when uncertain; absence does not prove non-delivery.',
+  'Busy targets: deliveryMode="queue" (default) waits. "steer" redirects a supported turn, otherwise queues. Use "interrupt" only when authorized to stop a turn in another Session you own. It queues first, then asks to stop that exact turn if the machine confirms dispatch and can preserve the queue. delivery=interrupt_requested acknowledges a stop request, steered means handed to the active turn, queued means waiting (no confirmed stop), dispatched means idle. Receipts do not mean completion. Retries and uncertain outcomes may omit them.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
 
@@ -6092,6 +6284,45 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       if (getDaemonWorkspace()) return execute();
       try {
         const ctx = getSessionContext();
+        const timeoutMs =
+          typeof args === 'object' && args !== null && 'wait' in args && args.wait === true
+            ? DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS
+            : DAEMON_SESSION_TOOL_TIMEOUT_MS;
+        if (!ctx.localControlSocketPath) {
+          const route = resolveAppServerRoute();
+          if (route.active) {
+            const parsedArgs = z.record(z.string(), z.json()).parse(args);
+            const result = await withAppServerPipeClient(
+              {
+                endpoint: route.discovery.parsedEndpoint.endpoint,
+                requestTimeoutMs: timeoutMs,
+              },
+              async (client) =>
+                await client.sessionCallTool(
+                  {
+                    workspaceId: ctx.workspaceId,
+                    sessionId: ctx.sessionId,
+                    toolName: name,
+                    arguments: parsedArgs,
+                  },
+                  { timeoutMs }
+                )
+            );
+            const output = result.output;
+            if (
+              output &&
+              typeof output === 'object' &&
+              'content' in output &&
+              Array.isArray(output.content)
+            ) {
+              return {
+                content: output.content as CallToolResult['content'],
+                isError: !result.ok || Boolean((output as { isError?: boolean }).isError),
+              };
+            }
+            return jsonTextResult(output ?? { ok: result.ok }, !result.ok);
+          }
+        }
         const outcome = await Effect.runPromise(
           makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath })
             .machineRpc(
@@ -6107,10 +6338,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
                 },
               },
               {
-                timeoutMs:
-                  typeof args === 'object' && args !== null && 'wait' in args && args.wait === true
-                    ? DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS
-                    : DAEMON_SESSION_TOOL_TIMEOUT_MS,
+                timeoutMs,
               }
             )
             .pipe(Effect.result)
@@ -6372,6 +6600,30 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
   registerSimulatorPreviewTool(toolServer, {
     ios: async (command) => {
       const ctx = getSessionContext();
+      if (!ctx.localControlSocketPath) {
+        const route = resolveAppServerRoute();
+        if (route.active) {
+          const response = await withAppServerPipeClient(
+            {
+              endpoint: route.discovery.parsedEndpoint.endpoint,
+              requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+            },
+            async (client) =>
+              await client.machineRpc(
+                {
+                  method: 'ios-simulator/agent-control',
+                  machineId: ctx.machineId,
+                  workspaceId: ctx.workspaceId,
+                  sessionId: ctx.sessionId,
+                  params: { sessionId: ctx.sessionId, command },
+                },
+                { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+              )
+          );
+          if (!response.ok) throw new Error('Simulator control unavailable.');
+          return response.data;
+        }
+      }
       const response = await Effect.runPromise(
         makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
           {
@@ -6388,6 +6640,30 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     },
     android: async (command) => {
       const ctx = getSessionContext();
+      if (!ctx.localControlSocketPath) {
+        const route = resolveAppServerRoute();
+        if (route.active) {
+          const response = await withAppServerPipeClient(
+            {
+              endpoint: route.discovery.parsedEndpoint.endpoint,
+              requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+            },
+            async (client) =>
+              await client.machineRpc(
+                {
+                  method: 'android-emulator/agent-control',
+                  machineId: ctx.machineId,
+                  workspaceId: ctx.workspaceId,
+                  sessionId: ctx.sessionId,
+                  params: { sessionId: ctx.sessionId, command },
+                },
+                { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+              )
+          );
+          if (!response.ok) throw new Error('Simulator control unavailable.');
+          return response.data;
+        }
+      }
       const response = await Effect.runPromise(
         makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
           {
@@ -6707,7 +6983,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     SESSION_CHAT_TOOL_NAME,
     {
       summary:
-        'Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode="steer".',
+        'Send work to an existing conversation. Queue by default, steer, or explicitly interrupt the active turn.',
       title: 'Send a prompt to a Lody session',
       description:
         'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately.\n\n' +
@@ -7161,7 +7437,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
   const linkResult = (result: SessionPullRequestLinkResult) =>
     jsonTextResult(result, 'reason' in result);
   const PR_LINK_FACTS =
-    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR after its provider confirms it. Only github.com pull request URLs are supported today; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
+    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR or MR after its provider confirms it. github.com pull request URLs and GitLab merge request URLs (gitlab.com and self-hosted instances using /-/merge_requests/<iid>) are supported; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
   const prLinkAction = defineToolAction({
     summary: 'Link a pull request (PR) this Session opened to it.',
     description: `Link a pull request URL to the calling Session. Use it for a PR this Session opened that is not linked yet: gh pr create links automatically only in Sessions running Lody's managed GitHub credentials, and a PR opened through a web page, an API or another tool is never linked automatically. ${PR_LINK_FACTS} Linking an already linked URL is a no-op success.`,

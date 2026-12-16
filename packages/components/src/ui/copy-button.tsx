@@ -5,7 +5,7 @@ import React, { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { themeDuration, themeEasing, themeSpace } from '../style/theme-scale.stylex';
 
 const styles = stylex.create({
@@ -45,12 +45,13 @@ export const CopyButton = ({
   className?: string;
   xstyle?: stylex.StyleXStyles;
 } & React.ComponentProps<'button'>) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = (e: React.MouseEvent<HTMLButtonElement>) => {
+  const handleCopy = async (e: React.MouseEvent<HTMLButtonElement>) => {
     if (!value) return;
     e.stopPropagation();
-    void copyTextToClipboard(value);
+    if (!(await writeTextToClipboard(value))) return;
     setCopied(true);
     setTimeout(() => {
       setCopied(false);

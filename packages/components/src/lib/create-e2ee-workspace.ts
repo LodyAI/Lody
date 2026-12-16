@@ -1,4 +1,5 @@
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
+import { offerAddPhonePrompt } from './e2ee-add-phone-prompt';
 import {
   clearPendingE2eeWorkspace,
   listPendingE2eeWorkspaces,
@@ -156,6 +157,7 @@ export async function createPreparedE2eeWorkspace(
   saveE2eeGenesisPin(storage, pending.accountId, result.workspaceId, prepared.genesisHashHex);
   retainWorkspaceModeProof(storage, pending.accountId, pending.slug, result);
   clearPendingE2eeWorkspace(storage, pending);
+  offerAddPhonePrompt(storage, pending.accountId, result.workspaceId);
   return result;
 }
 

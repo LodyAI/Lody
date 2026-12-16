@@ -259,7 +259,6 @@ describe('createRustPreviewWorker', () => {
       upsertSnapshots.map((s) => (s.preview as S.SessionPreviewDocState)?.connection?.status)
     ).toEqual(['creating', 'active']);
 
-    // Exercise real HTTP forwarding through the LocalPreviewProxy + viewer Origin rewriting.
     const u = new URL(res.connection!.publicUrl!);
     const httpRes = await fetch(`${proxyOrigin}${u.pathname}${u.search}`, {
       headers: { origin: 'https://synthetic-worker-preview.trycloudflare.com' },
@@ -268,7 +267,6 @@ describe('createRustPreviewWorker', () => {
     expect(await httpRes.text()).toBe('development server');
     expect(lastSeenOrigin).toBe(`http://127.0.0.1:${targetPort}`);
 
-    // Tokenless v2 responses omit __lody_preview_token and forward HTTP & WebSocket directly.
     expect(u.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBeNull();
     const wsUrl = proxyOrigin.replace(/^http:/, 'ws:');
     const ws = new WebSocket(`${wsUrl}/ws`, {
@@ -284,7 +282,6 @@ describe('createRustPreviewWorker', () => {
     expect(echo).toBe('echo:hello-rust-worker');
     ws.close();
 
-    // Non-proof revoke preserves link/process and closes tunnel cleanly.
     const revoked = await h.call({
       method: 'session/preview-revoke',
       owner: ownerId,
@@ -332,7 +329,6 @@ describe('createRustPreviewWorker', () => {
     });
     harnesses.push(h);
 
-    // Denied teammate create fails with grant_denied and propagates localProjectId.
     const denied = await h.call({
       method: 'session/preview-create',
       owner: ownerId,
@@ -359,7 +355,6 @@ describe('createRustPreviewWorker', () => {
       localProjectId: 'proj-shared-42',
     });
 
-    // Allowed teammate can create directly without proof (previewControl v2 ordinary create).
     allowMember = true;
     const created = await h.call({
       method: 'session/preview-create',
@@ -379,7 +374,6 @@ describe('createRustPreviewWorker', () => {
     const endpointId = (created.result as S.SessionPreviewCreateResponse).connection?.endpointId;
     expect(endpointId).toBeTruthy();
 
-    // `session/preview-status` with proof mints legacy compat token only after `verify-control`.
     acceptProof = true;
     const statusWithProof = await h.call({
       method: 'session/preview-status',
@@ -405,7 +399,6 @@ describe('createRustPreviewWorker', () => {
     ).toContain('__lody_preview_token=');
     expect(verifyControlRequests.length).toBe(1);
 
-    // `stopProcess: true` without proof is blocked when `requireProofForStopProcess: true`.
     const stopNoProof = await h.call({
       method: 'session/preview-revoke',
       owner: ownerId,
@@ -426,7 +419,6 @@ describe('createRustPreviewWorker', () => {
       error: 'grant_denied',
     });
 
-    // Invalid proof on `stopProcess` fails via `verify-control`.
     acceptProof = false;
     const stopBadProof = await h.call({
       method: 'session/preview-revoke',
@@ -495,8 +487,6 @@ describe('createRustPreviewWorker', () => {
       });
       harnesses.push(h);
 
-      // 1. Seed session 1 against `externalChild`, revoke with stopProcess:true & NO matching ownedRootPids.
-      // Preview link must be revoked while externalChild stays alive.
       await h.call({
         method: 'session/preview-create',
         owner: ownerId,
@@ -591,7 +581,6 @@ describe('createRustPreviewWorker', () => {
       );
       await exited;
 
-      // 3. Simulate worker restart with Loro-seeded `active` preview: `status` must detect `runtime_lost` and write it back.
       const lostStatus = await h.call({
         method: 'session/preview-status',
         owner: ownerId,
@@ -730,7 +719,6 @@ describe('createRustPreviewWorker', () => {
     });
     expect((status.result as S.SessionPreviewStatusResponse).success).toBe(true);
 
-    // Mirrors workspace RPC create without user approval while background download is still stalled.
     const createNoApproval = await h.call({
       method: 'session/preview-create',
       owner: ownerId,
@@ -826,7 +814,6 @@ describe('createRustPreviewWorker', () => {
       },
     });
 
-    // Simulate cleanup sent with empty owner and null runtimeBaseUrl (e.g., deleted session meta).
     const cleanup = await h.call({
       method: 'session/preview-cleanup',
       owner: '',
@@ -844,7 +831,6 @@ describe('createRustPreviewWorker', () => {
       'closed'
     );
 
-    // Worker becomes idle once cleanup clears both tunnel and endpoints.
     await vi.waitFor(() => {
       expect(exitedCode).toBe(0);
     });

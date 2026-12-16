@@ -3,10 +3,9 @@ import { act, createElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   type CodeCollabV2FileDigest,
-  type CodeCollabV2OpenTextOk,
-  type CodeCollabV2RefreshTextResponse,
   type CodeCollabV2SaveTextResponse,
   type FilePreviewV3Response,
+  filePreviewV3Error,
   getLodyMachinePresenceKey,
   getMachineRoomId,
   getServerNow,
@@ -15,13 +14,27 @@ import {
   type MachineMeta,
   type SessionId,
   type SessionMeta,
+  type WorkspaceId,
 } from '@lody/shared';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, type TestContext, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
 import {
   SessionFileContentView,
   type SessionFileSaveViewState,
 } from '../src/components/sessions/session-file-content-view';
+import { PlatformContext } from '@lody/platform/react';
+import { TEST_CLOUD_PLATFORM } from './test-platform';
+import { createTestI18n, withTestI18n } from './test-i18n';
+import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
+import { settingsActiveTabAtom, settingsDialogOpenAtom } from '../src/atoms';
+import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
+import {
+  TEST_DIGEST_1 as DIGEST_1,
+  TEST_DIGEST_2 as DIGEST_2,
+  createCodeCollabRuntime as createRuntime,
+  previewOk,
+  textResult,
+} from './code-collab-test-helpers';
 import { createFakeSessionFileProvider } from '../src/lib/session-file-provider';
 import {
   CodeCollabSessionFileProvider,
@@ -33,23 +46,50 @@ import { lodyPresenceStatesAtom, lodyPresenceSyncStateAtom } from '../src/atoms/
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 
 import { Tooltip } from '@lody/ui/tooltip';
-import { writeTextToClipboard } from '../src/lib/clipboard';
+import { useSessionFileActions } from '../src/hooks/use-session-file-actions';
+import { SessionFileActionsMenu } from '../src/components/sessions/session-file-actions-menu';
+import { DiffFileHeaderActions } from '../src/ui/diff-viewer/diff-file-header-actions';
+import { DetachedPanelWindowPortal } from '../src/components/sessions/side-panel/detached-panel-window';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (_key: string, defaultValue?: string) => defaultValue ?? _key,
-    i18n: {
-      language: 'en',
-      resolvedLanguage: 'en',
-      changeLanguage: () => Promise.resolve(),
-    },
-  }),
+const i18n = createTestI18n();
+
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useRouter: () => ({ navigate: vi.fn() }),
 }));
 
-vi.mock('../src/lib/clipboard', () => ({
-  writeTextToClipboard: vi.fn(async () => true),
-}));
+function createClipboard() {
+  return {
+    text: '',
+    async writeText(text: string) {
+      this.text = text;
+    },
+  };
+}
+
+const mainClipboard = createClipboard();
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+beforeAll(() => {
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: mainClipboard });
+});
+afterAll(() => {
+  if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+  else Reflect.deleteProperty(navigator, 'clipboard');
+});
+
+function createPanelWindow(onTestFinished: TestContext['onTestFinished']) {
+  const frame = document.createElement('iframe');
+  document.body.appendChild(frame);
+  onTestFinished(() => frame.remove());
+  const popup = frame.contentDocument!.defaultView!;
+  popup.focus = () => {};
+  const clipboard = createClipboard();
+  Object.defineProperty(popup.navigator, 'clipboard', { value: clipboard });
+  const button = (label: string) =>
+    popup.document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+  return { popup, clipboard, button };
+}
 
 const saveBytesAsFile = vi.fn(async (..._args: unknown[]) => ({ saved: true }));
 vi.mock('../src/lib/download-file', () => ({
@@ -156,7 +196,7 @@ afterEach(() => {
   monacoMockState.emitInitialContentChange = false;
   monacoMockState.onContentChange = undefined;
   monacoMockState.readOnly = undefined;
-  vi.mocked(writeTextToClipboard).mockClear();
+  mainClipboard.text = '';
   sharedCodeCollabTextState = createCodeCollabSessionFileProviderTextState();
   delete window.__LODY_ELECTRON__;
   delete window.ipc;
@@ -210,9 +250,7 @@ async function render(node: ReactNode, options: RenderOptions = {}): Promise<HTM
       },
     });
   }
-  await act(async () => {
-    root?.render(createElement(Provider, { store }, createElement(Tooltip.Provider, null, node)));
-  });
+  await rerender(node);
   return container;
 }
 
@@ -222,7 +260,11 @@ async function rerender(node: ReactNode): Promise<void> {
   }
   await act(async () => {
     root?.render(
-      createElement(Provider, { store: currentStore }, createElement(Tooltip.Provider, null, node))
+      createElement(
+        Provider,
+        { store: currentStore },
+        createElement(Tooltip.Provider, null, withTestI18n(node, i18n))
+      )
     );
   });
 }
@@ -261,90 +303,19 @@ const session = {
   agentType: 'codex',
 } satisfies SessionMeta;
 
-const DIGEST_1 = `sha256:${'1'.repeat(64)}` as CodeCollabV2FileDigest;
-const DIGEST_2 = `sha256:${'2'.repeat(64)}` as CodeCollabV2FileDigest;
-
-function codeCollabTextResult(
-  status: 'ok' | 'updated',
-  text: string,
-  digest: CodeCollabV2FileDigest
-): CodeCollabV2OpenTextOk | Extract<CodeCollabV2RefreshTextResponse, { status: 'updated' }> {
-  return {
-    status,
-    path: 'src/live.ts',
-    digest,
-    text: {
-      encoding: 'plain',
-      text,
-      rawBytes: new TextEncoder().encode(text).byteLength,
-    },
-    format: {
-      encoding: 'utf8',
-      eol: 'lf',
-    },
-  };
-}
-
-function filePreviewResult(text: string, digest: CodeCollabV2FileDigest): FilePreviewV3Response {
-  return {
-    status: 'ok',
-    v: 3,
-    path: 'src/live.ts',
-    digest,
-    kind: 'text',
-    content: {
-      encoding: 'utf8-plain',
-      text,
-      rawBytes: new TextEncoder().encode(text).byteLength,
-    },
-    format: { eol: 'lf' },
-    sizeBytes: new TextEncoder().encode(text).byteLength,
-  };
-}
-
 function createCodeCollabRuntime(
   overrides: Partial<CodeCollabSessionFileProviderRuntime> = {}
 ): CodeCollabSessionFileProviderRuntime {
-  return {
+  return createRuntime({
     sessionId: session.id,
-    previewFile: vi.fn(async (path: string, knownDigest?: string) =>
-      knownDigest === DIGEST_1
-        ? ({
-            status: 'unchanged',
-            v: 3,
-            path,
-            digest: DIGEST_1,
-            sizeBytes: 14,
-          } satisfies FilePreviewV3Response)
-        : filePreviewResult('let value = 1;', DIGEST_1)
+    previewFile: vi.fn(
+      async (path: string, knownDigest?: string): Promise<FilePreviewV3Response> =>
+        knownDigest === DIGEST_1
+          ? { status: 'unchanged', v: 3, path, digest: DIGEST_1, sizeBytes: 14 }
+          : previewOk('let value = 1;', DIGEST_1, path)
     ),
-    openText: vi.fn(async () => codeCollabTextResult('ok', 'let value = 1;', DIGEST_1)),
-    refreshText: vi.fn(async () => ({
-      status: 'up_to_date',
-      path: 'src/live.ts',
-      digest: DIGEST_1,
-    })),
-    saveText: vi.fn(async () => ({
-      status: 'ok',
-      path: 'src/live.ts',
-      digest: DIGEST_2,
-      rawBytes: 0,
-    })),
-    openCurrentDiff: vi.fn(async () => ({
-      status: 'unavailable',
-      path: 'src/live.ts',
-      reason: 'base_unavailable',
-    })),
-    openTurnDiff: vi.fn(async (_path, turnId) => ({
-      status: 'unavailable',
-      path: 'src/live.ts',
-      turnId,
-      reason: 'turn_unavailable',
-    })),
-    lspDefinition: vi.fn(async () => ({ status: 'unsupported', code: 'lsp_not_wired' })),
-    lspReferences: vi.fn(async () => ({ status: 'unsupported', code: 'lsp_not_wired' })),
     ...overrides,
-  };
+  });
 }
 
 function createCodeCollabProvider(runtime: CodeCollabSessionFileProviderRuntime) {
@@ -417,6 +388,116 @@ async function renderCodeCollabProviderFile(
 }
 
 describe('SessionFileContentView', () => {
+  it('cancels a hidden preview and discards a late response before reopening', async () => {
+    const path = 'photo.png';
+    const pending = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<AbortSignal>();
+    const provider = createFakeSessionFileProvider({
+      files: [{ path, kind: 'binary', sourceState: 'live-readonly' }],
+      snapshots: { [path]: { kind: 'binary', bytes: Uint8Array.of(137, 80, 78, 71) } },
+    });
+    const open = provider.openFile.bind(provider);
+    provider.openFile = async (file, options) => {
+      if (!options) throw new Error('Missing active preview signal');
+      reading.resolve(options.previewSignal);
+      await pending.promise;
+      return open(file);
+    };
+    const file = (active: boolean) => (
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath={path}
+        fileProvider={provider}
+        fileProviderPending={false}
+        active={active}
+      />
+    );
+    const view = await render(file(true));
+    const signal = await reading.promise;
+    await rerender(file(false));
+    expect(signal.aborted).toBe(true);
+    await act(async () => pending.resolve());
+    expect(view.querySelector('img')).toBeNull();
+    await rerender(file(true));
+    expect(view.querySelector('img')?.src).toMatch(/^blob:/);
+  });
+
+  it('offers billing only for a confirmed free Web preview refusal and opens the current workspace billing tab', async () => {
+    const runtime = createCodeCollabRuntime({
+      previewFile: async (path) =>
+        filePreviewV3Error('too_large', { path, sizeBytes: 3 * 1024 * 1024 }),
+      readFileChunk: async (path) => ({
+        status: 'error',
+        code: path === 'old.mp3' ? 'unsupported_protocol' : 'paid_plan_required',
+      }),
+    });
+    const provider = createCodeCollabProvider(runtime);
+    const file = (path: string, tier = 'free', mobile = false) => {
+      const platform = {
+        ...TEST_CLOUD_PLATFORM,
+        cloudApi: {
+          ...TEST_CLOUD_PLATFORM.cloudApi!,
+          useQueryState: (operation: { name: string }, args: { workspaceId: string }) => ({
+            data:
+              operation.name === 'billing:getWorkspaceBillingEntitlement' &&
+              args.workspaceId === 'preview-ws'
+                ? {
+                    effectivePlanTier: tier === 'pending' ? 'free' : tier,
+                    checkoutPending: tier === 'pending',
+                  }
+                : undefined,
+            error: null,
+            retry: vi.fn(),
+          }),
+        } as typeof TEST_CLOUD_PLATFORM.cloudApi,
+      };
+      return (
+        <PlatformContext.Provider value={platform}>
+          <ForceMobileLayoutProvider force={mobile}>
+            <SessionFileContentView
+              sessionId={session.id}
+              session={session}
+              filePath={path}
+              fileProvider={provider}
+              fileProviderPending={false}
+            />
+          </ForceMobileLayoutProvider>
+        </PlatformContext.Provider>
+      );
+    };
+    const view = await render(file('mix.mp3'));
+    const store = currentStore!;
+    await act(async () => {
+      store.set(setWorkspaceContextAtom, {
+        workspaceId: 'preview-ws' as WorkspaceId,
+        slug: 'preview',
+      });
+    });
+    const upgrade = () =>
+      Array.from(view.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Upgrade plan'
+      );
+    expect(view.textContent).toContain('Free workspaces can preview files up to 2 MB');
+    expect(view.textContent).toContain('up to 100 MB');
+    expect(upgrade()).toBeDefined();
+    await act(async () => upgrade()?.click());
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('billing');
+    await rerender(file('book.xlsx'));
+    expect(view.textContent).toContain('up to 25 MB');
+    for (const node of [
+      file('old.mp3'),
+      file('mix.mp3', 'plus'),
+      file('mix.mp3', 'pending'),
+      file('mix.mp3', 'free', true),
+    ]) {
+      await rerender(node);
+      expect(view.textContent).toContain('File is too large to preview');
+      expect(upgrade()).toBeUndefined();
+    }
+  });
+
   it('falls back to an idle same-machine github worktree when Code Collab is unavailable', async () => {
     const readSessionWorktreeFile = vi.fn(async () => ({
       path: 'README.md',
@@ -540,7 +621,9 @@ describe('SessionFileContentView', () => {
         rawBytes: 15,
       } satisfies CodeCollabV2SaveTextResponse);
     const secondRuntime = createCodeCollabRuntime({
-      refreshText: vi.fn(async () => codeCollabTextResult('updated', 'let value = 2;', DIGEST_2)),
+      refreshText: vi.fn(async () =>
+        textResult('updated', 'let value = 2;', DIGEST_2, 'src/live.ts')
+      ),
       saveText,
     });
     const firstProvider = createCodeCollabProvider(firstRuntime);
@@ -590,7 +673,7 @@ describe('SessionFileContentView', () => {
   it('refreshes clean provider text after provider rebuild', async () => {
     const firstRuntime = createCodeCollabRuntime();
     const secondRuntime = createCodeCollabRuntime({
-      previewFile: vi.fn(async () => filePreviewResult('let value = 2;', DIGEST_2)),
+      previewFile: vi.fn(async () => previewOk('let value = 2;', DIGEST_2, 'src/live.ts')),
     });
     const firstProvider = createCodeCollabProvider(firstRuntime);
     const secondProvider = createCodeCollabProvider(secondRuntime);
@@ -838,7 +921,7 @@ describe('SessionFileContentView', () => {
         );
         expect(guide).toBeDefined();
         await act(async () => guide!.click());
-        expect(vi.mocked(writeTextToClipboard).mock.lastCall?.[0]).toBe('./guide.md');
+        expect(mainClipboard.text).toBe('./guide.md');
         expect(destinations).toEqual([uri, 'lody://session/legacy-target', actionUri, scheduleUri]);
         expect(
           view.querySelector('a[href="https://example.com/guide"]')?.getAttribute('target')
@@ -937,12 +1020,92 @@ describe('SessionFileContentView', () => {
       view.querySelector<HTMLButtonElement>('button[aria-label="Copy full Markdown"]')?.click();
     });
     await flushMicrotasks();
-    expect(writeTextToClipboard).toHaveBeenLastCalledWith(markdown);
+    expect(mainClipboard.text).toBe(markdown);
 
+    mainClipboard.text = '';
     await rerender(renderView(1));
     await flushMicrotasks();
-    expect(writeTextToClipboard).toHaveBeenCalledTimes(2);
-    expect(writeTextToClipboard).toHaveBeenLastCalledWith(markdown);
+    expect(mainClipboard.text).toBe(markdown);
+  });
+
+  it('uses the window showing the file menu and diff even when the opener built the actions', async ({
+    onTestFinished,
+  }) => {
+    const { popup, clipboard, button } = createPanelWindow(onTestFinished);
+    function Opener() {
+      const { menuItems } = useSessionFileActions({ session });
+      return (
+        <DetachedPanelWindowPortal
+          target={{ host: 'browser', popup }}
+          title="Changes"
+          onDockBack={() => {}}
+          moreSlot={<SessionFileActionsMenu filePath="docs/readme.md" items={menuItems} />}
+        >
+          <DiffFileHeaderActions path="src/changed.ts" />
+        </DetachedPanelWindowPortal>
+      );
+    }
+    await render(<Opener />);
+    await act(async () => button('Copy file path').click());
+    expect(clipboard.text).toBe('src/changed.ts');
+    await act(async () => button('File actions').click());
+    const copy = [...popup.document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === 'Copy relative path'
+    );
+    expect(copy).toBeDefined();
+    await act(async () => copy!.click());
+    expect(clipboard.text).toBe('docs/readme.md');
+    expect(mainClipboard.text).toBe('');
+  });
+
+  it('copies full Markdown through the detached window, including selection fallback', async ({
+    onTestFinished,
+  }) => {
+    const { popup, clipboard, button } = createPanelWindow(onTestFinished);
+    const markdown =
+      '# Detached\n\n**Full source**\n\n| Key | Value |\n| --- | --- |\n| name | Lody |';
+    const fileProvider = createFakeSessionFileProvider({
+      files: [{ path: 'README.md', kind: 'text', sourceState: 'live-readonly' }],
+      snapshots: { 'README.md': { kind: 'text', text: markdown } },
+    });
+    await render(
+      <DetachedPanelWindowPortal
+        target={{ host: 'browser', popup }}
+        title="README.md"
+        onDockBack={() => {}}
+      >
+        <SessionFileContentView
+          sessionId={session.id}
+          session={session}
+          filePath="README.md"
+          fileProvider={fileProvider}
+        />
+      </DetachedPanelWindowPortal>
+    );
+    await flushMicrotasks();
+    const table = button('Copy table');
+    await act(async () => table.click());
+    expect(clipboard.text).toBe('| Key | Value |\n| --- | --- |\n| name | Lody |');
+    const copy = button('Copy full Markdown');
+    await act(async () => copy.click());
+    expect(clipboard.text).toBe(markdown);
+    expect(mainClipboard.text).toBe('');
+
+    clipboard.text = '';
+    clipboard.writeText = async () => {
+      throw new Error('Clipboard unavailable');
+    };
+    popup.document.execCommand = (command) => {
+      const field = popup.document.querySelector('textarea:focus');
+      if (command !== 'copy' || !field) return false;
+      const { value, selectionStart, selectionEnd } = field as HTMLTextAreaElement;
+      clipboard.text = value.slice(selectionStart, selectionEnd);
+      return true;
+    };
+    await act(async () => copy.click());
+    expect(clipboard.text).toBe(markdown);
+    expect(popup.document.querySelector('textarea')).toBeNull();
+    expect(mainClipboard.text).toBe('');
   });
 
   it('uses the native selectable text surface for Markdown source on mobile', async () => {
@@ -1092,7 +1255,7 @@ describe('SessionFileContentView', () => {
         view.querySelector<HTMLButtonElement>('button[aria-label="Copy full Markdown"]')?.click();
       });
       await flushMicrotasks();
-      expect(writeTextToClipboard).toHaveBeenLastCalledWith(editedMarkdown);
+      expect(mainClipboard.text).toBe(editedMarkdown);
     }
   );
 
@@ -1239,12 +1402,14 @@ describe('SessionFileContentView', () => {
     expect(view.querySelector('button[aria-label="Reload"]')).not.toBeNull();
     expect(view.querySelector('button[aria-label="Refresh"]')).toBeNull();
 
-    const openFile = vi.spyOn(provider, 'openFile');
+    await provider.saveText('artifacts/result.html', '<h1>Updated artifact</h1>');
     await act(async () => {
       view.querySelector<HTMLButtonElement>('button[aria-label="Reload"]')?.click();
     });
     await flushMicrotasks();
-    expect(openFile).toHaveBeenCalledWith('artifacts/result.html');
+    expect(
+      view.querySelector('[data-testid="managed-html-preview"]')?.getAttribute('data-document-html')
+    ).toContain('Updated artifact');
   });
 
   it('previews the latest editor text instead of the opened HTML snapshot', async () => {
@@ -1610,7 +1775,7 @@ describe('independent preview remount investigation', () => {
   it('retains acknowledged provider live text after preview remount', async () => {
     const runtime = createCodeCollabRuntime({
       previewFile: async () => ({
-        ...filePreviewResult('# Original', DIGEST_1),
+        ...previewOk('# Original', DIGEST_1, 'README.md'),
         path: 'README.md',
       }),
       saveText: async () => ({ status: 'ok', path: 'README.md', digest: DIGEST_2, rawBytes: 18 }),
@@ -1672,17 +1837,17 @@ describe('independent preview remount investigation', () => {
   it('discards a live ack when a fresh open returns the original text', async () => {
     const firstRuntime = createCodeCollabRuntime({
       previewFile: async () => ({
-        ...filePreviewResult('# Original', DIGEST_1),
+        ...previewOk('# Original', DIGEST_1, 'README.md'),
         path: 'README.md',
       }),
       saveText: async () => ({ status: 'ok', path: 'README.md', digest: DIGEST_2, rawBytes: 18 }),
     });
     const secondRuntime = createCodeCollabRuntime({
       previewFile: async () => ({
-        ...filePreviewResult('# Original', DIGEST_1),
+        ...previewOk('# Original', DIGEST_1, 'README.md'),
         path: 'README.md',
       }),
-      openText: async () => codeCollabTextResult('ok', '# Original', DIGEST_1),
+      openText: async () => textResult('ok', '# Original', DIGEST_1, 'README.md'),
     });
     const firstProvider = new CodeCollabSessionFileProvider({
       runtime: firstRuntime,
@@ -1751,7 +1916,7 @@ describe('failed file preview recovery', () => {
       createCodeCollabRuntime({
         previewFile: async () =>
           available
-            ? filePreviewResult('recovered file', DIGEST_1)
+            ? previewOk('recovered file', DIGEST_1, 'src/live.ts')
             : { status: 'error', v: 3, code: 'file_not_found', message: 'File was not found.' },
       })
     );

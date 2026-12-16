@@ -1,5 +1,6 @@
 import { createLocalCloudPort, type CloudPort } from '@lody/platform';
 import {
+  githubRemoteRepoRef,
   machineFlockKeys,
   type AgentConfigId,
   type LocalSessionControlRequest,
@@ -780,6 +781,76 @@ it.each(['e2ee_pairing_required', 'e2ee_device_revoked'] as const)(
   }
 );
 
+it.each(['installed', 'stopped'] as const)(
+  'keeps an approved paired workspace parked until its key wait ends: %s',
+  async (result) => {
+    const remote = await import('../src/lib/e2ee/remote-pairing');
+    const outcome = Promise.withResolvers<
+      { status: 'installed' } | { status: 'stopped'; code: string }
+    >();
+    let signal: AbortSignal | undefined;
+    const finish = vi
+      .spyOn(remote, 'finishRemoteMachineActivation')
+      .mockImplementation(async (options) => {
+        signal = options.signal;
+        return outcome.promise;
+      });
+    const harness = createFleetHarness(
+      createCatalogStub(() => Effect.succeed(catalogSnapshot({}))),
+      { ...createTestCloudPort(), e2ee: {} as never }
+    );
+    const fleet = harness.fleet as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      waitingForPairing: Set<string>;
+      finishRemoteActivation(activation: never): void;
+      remoteActivationCompletion: Promise<void> | undefined;
+      remoteActivationAbort: AbortController | undefined;
+    };
+    const workspace = {
+      id: 'paired',
+      name: 'Paired',
+      slug: null,
+      role: 'owner',
+      contentMode: 'e2ee',
+      genesisHash: 'ab'.repeat(32),
+    };
+    fleet.desiredWorkspaces.set(workspace.id, workspace);
+    try {
+      fleet.finishRemoteActivation({
+        accountId: 'user-1',
+        workspaceId: workspace.id,
+        genesisHash: workspace.genesisHash,
+      } as never);
+      expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+
+      outcome.resolve(
+        result === 'installed'
+          ? { status: 'installed' }
+          : { status: 'stopped', code: 'e2ee_binding_conflict' }
+      );
+      await fleet.remoteActivationCompletion;
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+      const issueCodes = harness.runtimeStateReporter.upsertIssue.mock.calls
+        .map(([issue]) => issue.code)
+        .filter((code) => code.endsWith(`:${workspace.id}`));
+      if (result === 'installed') {
+        expect(fleet.waitingForPairing.has(workspace.id)).toBe(false);
+        expect(harness.started).toEqual([workspace.id]);
+        expect(issueCodes).toEqual([]);
+      } else {
+        expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+        expect(harness.started).toEqual([]);
+        expect(issueCodes).toEqual([`e2ee_pairing_failed:${workspace.id}`]);
+      }
+      fleet.remoteActivationAbort?.abort();
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      finish.mockRestore();
+    }
+  }
+);
+
 it.each(['EMFILE', 'EACCES'])(
   'retries an encrypted workspace after %s clears without requiring activation',
   async (code) => {
@@ -977,7 +1048,7 @@ describe('Fleet PR observation composition', () => {
         } else {
           expect(
             await runtime?.prPollerWorkspace?.associatePullRequest?.({
-              repoFullName: 'synthetic/repo',
+              repo: githubRemoteRepoRef('synthetic/repo'),
               branch: 'synthetic-branch',
               prNumber: 1,
               prUrl: 'https://github.com/synthetic/repo/pull/1',
@@ -1324,3 +1395,138 @@ it('keeps manual terminals through agent termination and workspace cleanup until
     schedules.mockRestore();
   }
 });
+
+it('uses per-workspace exponential backoff for transient start failures and keeps healthy sibling workspaces online', async () => {
+  vi.useFakeTimers();
+  const create = vi.spyOn(Lody, 'create').mockRejectedValue({
+    _tag: 'LocalStoreError',
+    store: 'LedgerFeedStore',
+    reason: 'storage',
+  });
+  const harness = createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))));
+  const fleet = harness.fleet as unknown as {
+    desiredWorkspaces: Map<string, unknown>;
+    runtimes: Map<string, unknown>;
+    retryTimers: Map<string, ReturnType<typeof setTimeout>>;
+    startWorkspace(workspace: never): Promise<void>;
+    stopped: boolean;
+  };
+  delete (fleet as unknown as { startWorkspace?: unknown }).startWorkspace;
+  const healthy = {
+    id: 'ws-healthy',
+    name: 'Healthy',
+    slug: 'healthy',
+    role: 'owner',
+    contentMode: 'plaintext',
+  };
+  const flaky = {
+    id: 'ws-flaky',
+    name: 'Flaky',
+    slug: 'flaky',
+    role: 'owner',
+    contentMode: 'e2ee',
+  };
+  fleet.desiredWorkspaces.set(healthy.id, healthy);
+  fleet.desiredWorkspaces.set(flaky.id, flaky);
+  fleet.runtimes.set(healthy.id, {
+    workspace: healthy,
+    lody: {
+      isControlPlaneReady: () => true,
+      isControlPlaneRecovering: () => false,
+      getActiveSessionCount: () => 0,
+      getConnectedRoomCount: () => 1,
+      isRemoteBridgeAttached: () => true,
+    },
+  });
+  try {
+    await fleet.startWorkspace(flaky as never);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(fleet.retryTimers.has(flaky.id)).toBe(true);
+    expect(harness.runtimeStateReporter.setConnectivity).toHaveBeenLastCalledWith('online');
+    expect(
+      harness.runtimeStateReporter.upsertIssue.mock.calls.some(
+        ([issue]) => issue.code === `workspace_start_failed:${flaky.id}`
+      )
+    ).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(create).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(create).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(create).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(create).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(create).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(create).toHaveBeenCalledTimes(4);
+  } finally {
+    fleet.stopped = true;
+    for (const timer of fleet.retryTimers.values()) clearTimeout(timer);
+    create.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(['corrupt', 'incompatible'] as const)(
+  'quarantines permanent LocalStoreError(%s) without periodic retries while keeping E2EE closed',
+  async (reason) => {
+    vi.useFakeTimers();
+    const create = vi.spyOn(Lody, 'create').mockRejectedValue({
+      _tag: 'LocalStoreError',
+      store: 'E2eeLocalStore',
+      reason,
+    });
+    const harness = createFleetHarness(
+      createCatalogStub(() => Effect.succeed(catalogSnapshot({})))
+    );
+    const fleet = harness.fleet as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      runtimes: Map<string, unknown>;
+      retryTimers: Map<string, ReturnType<typeof setTimeout>>;
+      quarantinedWorkspaceIds: Set<string>;
+      startWorkspace(workspace: never): Promise<void>;
+      applyWorkspaceList(next: unknown[]): Promise<void>;
+      stopped: boolean;
+    };
+    delete (fleet as unknown as { startWorkspace?: unknown }).startWorkspace;
+    const broken = {
+      id: `ws-${reason}`,
+      name: 'Broken E2EE',
+      slug: null,
+      role: 'owner',
+      contentMode: 'e2ee',
+    };
+    fleet.desiredWorkspaces.set(broken.id, broken);
+    try {
+      await fleet.startWorkspace(broken as never);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(fleet.quarantinedWorkspaceIds.has(broken.id)).toBe(true);
+      expect(fleet.retryTimers.has(broken.id)).toBe(false);
+      expect(fleet.runtimes.has(broken.id)).toBe(false);
+      expect(harness.runtimeStateReporter.setConnectivity).toHaveBeenLastCalledWith('online');
+      expect(
+        harness.runtimeStateReporter.upsertIssue.mock.calls.some(
+          ([issue]) => issue.code === `workspace_start_failed:${broken.id}`
+        )
+      ).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(create).toHaveBeenCalledTimes(1);
+
+      await fleet.applyWorkspaceList([]);
+      expect(fleet.quarantinedWorkspaceIds.has(broken.id)).toBe(false);
+      expect(harness.runtimeStateReporter.clearIssue).toHaveBeenCalledWith(
+        `workspace_start_failed:${broken.id}`
+      );
+    } finally {
+      fleet.stopped = true;
+      for (const timer of fleet.retryTimers.values()) clearTimeout(timer);
+      create.mockRestore();
+      vi.useRealTimers();
+    }
+  }
+);

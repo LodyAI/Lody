@@ -79,6 +79,7 @@
     "posthog-node": "^5.38.8",
     "react": "catalog:",
     "react-dom": "catalog:",
+    "tldts": "6.1.86",
     "zod": "catalog:",
     "@lody/cloud-api": "workspace:*",
     "@lody/loro-streams-rpc": "workspace:*"
@@ -91,6 +92,7 @@
     "@electron-toolkit/tsconfig": "^2.0.0",
     "@lody/components": "workspace:*",
     "@lody/ui": "workspace:*",
+    "@lody/views": "workspace:*",
     "@lody/configs": "workspace:*",
     "@types/node": "catalog:",
     "@types/react": "catalog:",

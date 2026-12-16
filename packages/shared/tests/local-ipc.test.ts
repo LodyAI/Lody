@@ -535,8 +535,6 @@ describe('local IPC socket client', () => {
       publishedTerminalSocket
     );
 
-    // Backward compatibility: older Node daemon.json without terminalSocketPath falls back
-    // to the default private run-dir socket path.
     const legacyRunFilePath = path.join(tmpDir, 'legacy-run', 'daemon.json');
     writeLocalDaemonRunFile(
       {

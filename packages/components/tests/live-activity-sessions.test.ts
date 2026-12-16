@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildLiveActivityConversationItems,
+  buildLiveActivitySemanticKey,
   countLiveActivityConversationCandidates,
   countLiveActivityConversationStatuses,
   findLiveActivityPermissionAlertCandidate,
+  resolveLiveActivityLifecycle,
   type SessionMeta,
   type SessionStatus,
 } from '@lody/shared';
@@ -294,5 +296,118 @@ describe('buildLiveActivityConversationItems', () => {
         currentUserId: 'user-1',
       })
     ).toBe(0);
+  });
+
+  it('preserves relative order among running sessions across parallel streaming ticks without rotating when > maxItems', () => {
+    vi.useFakeTimers();
+    const base = Date.parse('2026-06-02T12:00:00.000Z');
+    vi.setSystemTime(base + 30_000);
+    const makeRunning = (id: string, lastMessageAt: number): SessionMeta =>
+      ({
+        ...baseSession,
+        id,
+        title: `Task ${id}`,
+        lastMessageAt,
+        lastRunningSeen: lastMessageAt,
+        status: { type: 'running' },
+      }) as SessionMeta;
+
+    const initial = buildLiveActivityConversationItems({
+      sessions: [
+        makeRunning('s-1', base + 5_000),
+        makeRunning('s-2', base + 4_000),
+        makeRunning('s-3', base + 3_000),
+        makeRunning('s-4', base + 2_000),
+        makeRunning('s-5', base + 1_000),
+      ],
+      currentUserId: 'user-1',
+      defaultTitle: 'New Task',
+      statusLabels: labels,
+      formatUpdatedAt: String,
+      maxItems: 4,
+    });
+    expect(initial.map((item) => item.status)).toEqual([
+      'running',
+      'running',
+      'running',
+      'running',
+    ]);
+    expect(initial.map((item) => item.id)).toEqual(['s-1', 's-2', 's-3', 's-4']);
+
+    // Even when s-4 and s-5 tick newer than s-1..s-3, the displayed running slots do not ping-pong or rotate.
+    const next = buildLiveActivityConversationItems({
+      sessions: [
+        makeRunning('s-1', base + 5_000),
+        makeRunning('s-2', base + 4_000),
+        makeRunning('s-3', base + 3_000),
+        makeRunning('s-4', base + 20_000),
+        makeRunning('s-5', base + 30_000),
+      ],
+      currentUserId: 'user-1',
+      defaultTitle: 'New Task',
+      statusLabels: labels,
+      formatUpdatedAt: String,
+      maxItems: 4,
+      previousItems: initial,
+    });
+    expect(next.map((item) => item.id)).toEqual(['s-1', 's-2', 's-3', 's-4']);
+  });
+
+  it('computes semantic keys that ignore timestamps, relative labels, statusLabel, and known-brand logo text', () => {
+    const baseItem = {
+      id: 's-1',
+      status: 'running' as const,
+      statusLabel: 'Running',
+      agentLogoKind: 'codex' as const,
+      agentLogoText: 'CX',
+      title: 'Fix build',
+      updatedAt: 1_000,
+      updatedAtLabel: 'now',
+    };
+    const key1 = buildLiveActivitySemanticKey({
+      totalCount: 1,
+      statusCounts: { permission: 0, question: 0, running: 1, unread: 0 },
+      items: [baseItem],
+    });
+    const key2 = buildLiveActivitySemanticKey({
+      totalCount: 1,
+      statusCounts: { permission: 0, question: 0, running: 1, unread: 0 },
+      items: [
+        {
+          ...baseItem,
+          statusLabel: '运行中',
+          agentLogoText: 'CODEX',
+          updatedAt: 61_000,
+          updatedAtLabel: '1m',
+        },
+      ],
+    });
+    expect(key2).toBe(key1);
+
+    // Visual/interactive field changes MUST produce a distinct semantic key.
+    const keyTitleChanged = buildLiveActivitySemanticKey({
+      totalCount: 1,
+      statusCounts: { permission: 0, question: 0, running: 1, unread: 0 },
+      items: [{ ...baseItem, title: 'Fix build v2' }],
+    });
+    expect(keyTitleChanged).not.toBe(key1);
+
+    // Unread-only summary resolves to ended with Lock Screen retention.
+    expect(
+      resolveLiveActivityLifecycle({
+        totalCount: 1,
+        statusCounts: { permission: 0, question: 0, running: 0, unread: 1 },
+        items: [{ ...baseItem, status: 'unread' }],
+      })
+    ).toEqual({ lifecycle: 'ended', retainUnreadSummary: true });
+
+    // Empty summary resolves to ended with immediate dismissal.
+    expect(
+      resolveLiveActivityLifecycle({
+        totalCount: 0,
+        statusCounts: { permission: 0, question: 0, running: 0, unread: 0 },
+        items: [],
+      })
+    ).toEqual({ lifecycle: 'ended', retainUnreadSummary: false });
   });
 });

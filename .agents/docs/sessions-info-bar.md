@@ -26,7 +26,11 @@ The execution-machine control sits before the canonical cluster and never
 takes the stage. `session-machine-info.tsx` shows a monitor icon and machine name
 on desktop, or a compact icon-only button on mobile (`compactMachineInfo`).
 Its tap/click popover (also hover on desktop) exposes ownership from machine
-metadata, device identity when known, and connection status. Unknown presence
+metadata, device identity when known, connection status, and—when the target is
+online (or awake for a Cloud Machine) and fresh presence resource telemetry
+exists—live CPU, memory, and available disk usage via `MachineResourceSummary`,
+subscribed lazily only while the popover is open (or supplied via
+`machine.resources`). Unknown presence
 stays neutral, while confirmed offline presence tints the control. Unknown local
 identity omits the device row.
 Below a 360px bar the desktop control also drops its name (icon only), and the
@@ -36,7 +40,8 @@ repository action label, and the ±diff chip clips last inside itself.
 Mobile controls remain in the same 32px row. With only machine information the bar
 is a transparent row; existing items and actions retain the raised bar surface. The
 [draft Spec](../../specs/composer-machine-owner.md) owns the presentation intent.
-The parent passes already-resolved metadata and presence without new subscriptions.
+The parent passes already-resolved metadata and presence without new subscriptions;
+live resource meters subscribe per machine inside the open popover only.
 The workspace diff entry uses the complete changed-path count (`diffStats.allChange.files`)
 when supplied, including binary, empty-file and permission changes. Positive text
 additions/deletions remain the visible summary for text-only and mixed comparisons;

@@ -6,13 +6,17 @@ import {
   type FileDownloadResponse,
 } from '@lody/shared';
 
-/** One in-flight chunk, exact original bytes, no preview/editor cache. */
+export type FileDownloadRange = Pick<FileDownloadRequest, 'offset' | 'revision'>;
+type DownloadResult =
+  | { status: 'ok'; bytes: Uint8Array }
+  | { status: 'error'; code: 'unsupported_protocol' | 'paid_plan_required' | 'too_large' };
+
+/** Read one range at a time. An in-flight RPC can finish after abort, but its
+ * response must never start another read or deliver a partial file. */
 export async function collectFileDownload(
-  request: (
-    range: Pick<FileDownloadRequest, 'offset' | 'revision'>
-  ) => Promise<FileDownloadResponse>,
-  signal?: AbortSignal
-): Promise<Uint8Array | null> {
+  request: (range: FileDownloadRange) => Promise<FileDownloadResponse>,
+  { signal, maxBytes = FILE_DOWNLOAD_MAX_BYTES }: { signal?: AbortSignal; maxBytes?: number } = {}
+): Promise<DownloadResult> {
   let bytes: Uint8Array | undefined;
   let revision: string | undefined;
   let offset = 0;
@@ -21,21 +25,19 @@ export async function collectFileDownload(
     const result = FileDownloadResponseSchema.parse(await request({ offset, revision }));
     signal?.throwIfAborted();
     if (result.status === 'error') {
-      if (
-        result.code === 'unsupported_protocol' ||
-        result.code === 'paid_plan_required' ||
-        result.code === 'too_large'
-      )
-        return null;
+      const { code } = result;
+      if (code === 'paid_plan_required' || code === 'unsupported_protocol' || code === 'too_large')
+        return { status: 'error', code };
       throw new Error(result.code);
     }
     if (
       result.offset !== offset ||
-      result.sizeBytes > FILE_DOWNLOAD_MAX_BYTES ||
       (revision !== undefined &&
         (revision !== result.revision || bytes?.length !== result.sizeBytes))
     )
       throw new Error('Invalid file download range');
+    // Enforce the viewer budget against the first actual range before allocating.
+    if (result.sizeBytes > maxBytes) return { status: 'error', code: 'too_large' };
     revision = result.revision;
     bytes ??= new Uint8Array(result.sizeBytes);
     const raw = atob(result.data);
@@ -44,5 +46,5 @@ export async function collectFileDownload(
     for (let index = 0; index < raw.length; index++) bytes[offset + index] = raw.charCodeAt(index);
     offset += raw.length;
   } while (offset < bytes.length);
-  return bytes;
+  return { status: 'ok', bytes };
 }

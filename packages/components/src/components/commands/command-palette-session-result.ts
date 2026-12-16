@@ -1,3 +1,4 @@
+import { resolveProjectRepoLabel } from '@lody/shared';
 import type { SessionListEntry } from '@/lib/session-visibility';
 import {
   getLocalProjectVisibilityKey,
@@ -35,7 +36,7 @@ export function resolveSessionProjectLabel(
       const name = entry?.project.name?.trim();
       if (name) return name;
     }
-    return session.project.githubRepoFullName ?? session.repoFullName ?? null;
+    return resolveProjectRepoLabel(session.project, session.repoFullName) ?? null;
   }
-  return session.repoFullName ?? null;
+  return resolveProjectRepoLabel(session.project, session.repoFullName) ?? null;
 }

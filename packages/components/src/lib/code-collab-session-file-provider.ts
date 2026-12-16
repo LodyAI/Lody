@@ -5,7 +5,14 @@ import {
   type CodeCollabDiffBlobKey,
   type CodeCollabDiffManifestEntry,
   CODE_COLLAB_DIFF_BLOB_LIMITS,
+  FILE_DOWNLOAD_MAX_BYTES,
+  isBinaryImagePath,
+  type FileDownloadResponse,
 } from '@lody/shared';
+import { collectFileDownload, type FileDownloadRange } from './file-download';
+import { getMediaMimeTypeForPath } from './video-file-preview';
+import { isPdfFilePath } from './pdf-file-preview';
+import { getOfficePreviewKind, MAX_OFFICE_PREVIEW_BYTES } from './session-file-office-source';
 import { DiffBlobCache } from './diff-blob-cache';
 import i18next from 'i18next';
 import { readDiffBlob, manifestEntryToDiff, DiffBlobReadError } from './diff-blob-client';
@@ -53,13 +60,20 @@ import type {
   SessionFileOpenResult,
   SessionFileProvider,
   SessionFileProviderEntry,
-  SessionFileProviderMode,
+  SessionFilePreviewOptions,
   SessionFileSnapshot,
   SessionFileProviderState,
 } from './session-file-provider';
 
 const CODE_COLLAB_V2_UNAVAILABLE_MESSAGE = 'Code Collab v2 file browsing is unavailable.';
 export const CODE_COLLAB_OPEN_TEXT_CACHE_MAX_BYTES = 75 * 1024 * 1024;
+
+function binaryPreviewBudget(path: string): number | undefined {
+  if (getOfficePreviewKind(path)) return MAX_OFFICE_PREVIEW_BYTES;
+  if (isBinaryImagePath(path) || isPdfFilePath(path) || getMediaMimeTypeForPath(path))
+    return FILE_DOWNLOAD_MAX_BYTES;
+  return undefined;
+}
 
 export type ParsedFileMetadataSnapshot = {
   readonly files: readonly SessionFileProviderEntry[];
@@ -79,7 +93,7 @@ export type CodeCollabSessionFileProviderRuntime = {
     length: number,
     path: string
   ): Promise<CodeCollabReadBlobResponse | CodeCollabV2Error | null>;
-  downloadFile?(path: string, signal?: AbortSignal): Promise<Uint8Array | null>;
+  readFileChunk?(path: string, range: FileDownloadRange): Promise<FileDownloadResponse>;
   /**
    * File Preview v3 — the read path behind `openFile`. Always resolves; a
    * transport failure arrives as `status: 'error'`.
@@ -562,6 +576,13 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     return this.findFile(pathOrFileId);
   }
 
+  async downloadFile(path: string, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const read = this.runtime?.readFileChunk;
+    if (!read) return null;
+    const result = await collectFileDownload((range) => read(path, range), { signal });
+    return result.status === 'ok' ? result.bytes : null;
+  }
+
   /**
    * Open a file for preview through File Preview v3.
    *
@@ -572,13 +593,9 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
    * which is the only authority on what the file actually is. The machine
    * answers with a plain read; it never activates Code Collab for a preview.
    */
-  async downloadFile(path: string, signal?: AbortSignal): Promise<Uint8Array | null> {
-    return (await this.runtime?.downloadFile?.(path, signal)) ?? null;
-  }
-
   async openFile(
     pathOrFileId: string,
-    _mode?: SessionFileProviderMode
+    options?: SessionFilePreviewOptions
   ): Promise<SessionFileOpenResult> {
     const path = this.resolvePath(pathOrFileId);
     const indexed = this.findFile(pathOrFileId) ?? textEntry(path, this.sourceState);
@@ -595,6 +612,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
 
     const cached = this.openCache.get(path);
     const response = await this.runtime.previewFile(path, cached?.digest);
+    options?.previewSignal.throwIfAborted();
     if (!response) {
       return unavailable(indexed, 'transient-io', 'File preview request timed out.');
     }
@@ -605,7 +623,63 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         'Expected file content, received link candidates.'
       );
     }
+    // Only complete text can back save conflicts. Drop every previous alias
+    // when any spelling now resolves to binary or paged content.
+    const readonlyPreview = (
+      reported: string,
+      sizeBytes: number,
+      snapshot: Extract<SessionFileSnapshot, { kind: 'binary' | 'paged-text' }>
+    ): SessionFileOpenResult => {
+      for (const key of [path, reported]) {
+        for (const alias of this.openCache.get(key)?.cacheKeys ?? [key])
+          this.openCache.delete(alias);
+      }
+      return {
+        status: 'ready',
+        entry: {
+          ...indexed,
+          path: reported,
+          fileId: reported,
+          kind: snapshot.kind === 'binary' ? 'binary' : 'text',
+          sizeBytes,
+          readonly: true,
+        },
+        snapshot,
+      };
+    };
+
     if (response.status === 'error') {
+      const read = this.runtime.readFileChunk;
+      const signal = options?.previewSignal;
+      const maxBytes = binaryPreviewBudget(path);
+      if (
+        response.code === 'too_large' &&
+        signal &&
+        read &&
+        maxBytes &&
+        (response.sizeBytes === undefined || response.sizeBytes <= maxBytes)
+      ) {
+        const result = await collectFileDownload((range) => read(path, range), {
+          signal,
+          maxBytes,
+        });
+        signal.throwIfAborted();
+        if (result.status === 'ok') {
+          return readonlyPreview(response.path ?? path, result.bytes.length, {
+            kind: 'binary',
+            bytes: result.bytes,
+          });
+        }
+        if (result.code === 'paid_plan_required') {
+          return {
+            status: 'unavailable',
+            entry: indexed,
+            reason: 'blob-too-large',
+            paidPreviewLimitBytes: maxBytes,
+            message: response.message ?? response.code,
+          };
+        }
+      }
       return unavailable(
         indexed,
         filePreviewErrorCodeToUnavailableReason(response.code),
@@ -613,32 +687,16 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       );
     }
     if (response.status === 'resource') {
-      // Paged content must never seed save-text's full-document conflict cache.
-      for (const key of new Set([
-        path,
+      return readonlyPreview(
         response.path,
-        ...(cached?.cacheKeys ?? []),
-        ...(this.openCache.get(response.path)?.cacheKeys ?? []),
-      ]))
-        this.openCache.delete(key);
-      return {
-        status: 'ready',
-        entry: {
-          ...indexed,
-          path: response.path,
-          fileId: response.path,
-          kind: response.kind,
-          sizeBytes: response.sizeBytes,
-          readonly: true,
-        },
-        snapshot:
-          response.kind === 'text'
-            ? {
-                kind: 'paged-text',
-                source: createLocalPagedFileSource(response.url, response.sizeBytes),
-              }
-            : { kind: 'binary', url: response.url },
-      };
+        response.sizeBytes,
+        response.kind === 'text'
+          ? {
+              kind: 'paged-text',
+              source: createLocalPagedFileSource(response.url, response.sizeBytes),
+            }
+          : { kind: 'binary', url: response.url }
+      );
     }
     if (response.status === 'unchanged') {
       return {
@@ -652,42 +710,19 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       };
     }
 
-    const entry: SessionFileProviderEntry = {
-      ...indexed,
-      path: response.path,
-      fileId: response.path,
-      kind: response.kind === 'binary' ? 'binary' : 'text',
-      sizeBytes: response.sizeBytes,
-      // Preview reads a WIDER set of paths than save-text writes: preview also
-      // serves the temp/scratch roots, while `save-text` refuses anything outside
-      // the session workspace. An `external` file is therefore readonly no matter
-      // what the index says — otherwise the editor offers a Save that the machine
-      // is guaranteed to reject, and the user loses the edit. Binary is readonly
-      // for the ordinary reason: there is no text editor for it.
-      readonly: response.kind === 'binary' || response.external === true ? true : indexed.readonly,
-    };
-
     if (response.kind === 'binary') {
       if (response.content.encoding !== 'base64') {
         return unavailable(
-          entry,
+          indexed,
           'unsupported-encoding',
           'Binary preview arrived with a text encoding.'
         );
       }
-      // Binary is never put in the text open cache: that cache backs save-text
-      // conflict detection, and there is no text to conflict on.
-      this.openCache.delete(path);
-      this.openCache.delete(response.path);
-      return {
-        status: 'ready',
-        entry,
-        snapshot: {
-          kind: 'binary',
-          bytes: base64ToUint8Array(response.content.data),
-          ...(response.mimeType === undefined ? {} : { mimeType: response.mimeType }),
-        },
-      };
+      return readonlyPreview(response.path, response.sizeBytes, {
+        kind: 'binary',
+        bytes: base64ToUint8Array(response.content.data),
+        ...(response.mimeType === undefined ? {} : { mimeType: response.mimeType }),
+      });
     }
 
     const text = await decodeFilePreviewText(response);
@@ -701,7 +736,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           };
     // Cache under BOTH spellings when the machine resolved a different one.
     //
-    // `response.path` is required: it becomes `entry.fileId` above, so it is
+    // `response.path` becomes `entry.fileId`, so it is
     // what `saveText` is later called with, and keying only by the request made
     // save report "Open the file before saving it." for a file open on screen.
     // The requested path is required too: the viewer tab keeps the spelling it
@@ -724,7 +759,13 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     return {
       status: 'ready',
       entry: {
-        ...entry,
+        ...indexed,
+        path: response.path,
+        fileId: response.path,
+        kind: 'text',
+        sizeBytes: response.sizeBytes,
+        // Preview also reads scratch roots that save-text cannot write.
+        readonly: response.external === true || indexed.readonly,
         ...(format?.eol === undefined ? {} : { textEol: format.eol }),
         ...(format?.bom === undefined ? {} : { hasBom: format.bom }),
       },

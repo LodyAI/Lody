@@ -10,7 +10,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LODY_PLATFORM=cloud \
     LODY_MACHINE_HOST_TYPE=cloud \
     TONBO_SECRETS_DIR=/run/tonbo/secrets \
-    HOME=/home/${LODY_USER}
+    HOME=/home/${LODY_USER} \
+    LODY_DATA_DIR=/home/${LODY_USER}/.lody
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
@@ -44,13 +45,14 @@ RUN groupadd --gid "${LODY_GID}" "${LODY_USER}" \
     && useradd --uid "${LODY_UID}" --gid "${LODY_GID}" --create-home --shell /bin/bash "${LODY_USER}" \
     && echo "${LODY_USER} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${LODY_USER}" \
     && chmod 0440 "/etc/sudoers.d/${LODY_USER}" \
-    && mkdir -p /workspace "/home/${LODY_USER}/.lody" /etc/tonbo/boot.d \
+    && mkdir -p /workspace "${LODY_DATA_DIR}" /etc/tonbo/boot.d \
     && chown -R "${LODY_USER}:${LODY_USER}" /workspace "/home/${LODY_USER}" \
-    && chmod 0700 "/home/${LODY_USER}/.lody"
+    && chmod 0700 "${LODY_DATA_DIR}"
 
 COPY --chmod=0755 scripts/lody-cloud-entrypoint /usr/local/bin/lody-cloud-entrypoint
 COPY --chmod=0755 scripts/lody-cloud-ensure-running /usr/local/bin/lody-cloud-ensure-running
 COPY --chmod=0755 scripts/10-lody-daemon /etc/tonbo/boot.d/10-lody-daemon
+COPY --chmod=0755 scripts/lody-cloud-on-resume /etc/tonbo/on-resume
 
 USER ${LODY_USER}
 WORKDIR /workspace

@@ -1201,6 +1201,43 @@ for (const [serverCode, code] of [
     )
   })
 
+void test("an approver's code the service already holds is reported as used", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(async () =>
+          Response.json(
+            {
+              status: 'error',
+              errorMessage: 'synthetic',
+              errorData: { code: 'e2ee_account_pairing_conflict' }
+            },
+            { status: 560 }
+          )
+        )
+        for (const [direction, code] of [
+          ['approver-shows', 'pairing-used'],
+          ['requester-shows', undefined]
+        ]) {
+          const result = yield* Effect.result(
+            client.pairingSubmit({
+              lookupId: '11'.repeat(16),
+              requestHex: '00',
+              requestTagHex: '22'.repeat(32),
+              direction,
+              deviceName: 'Synthetic desktop',
+              expiresAt: 1,
+              workspaces: []
+            })
+          )
+          assert.equal(result._tag, 'Failure')
+          assert.equal(result.failure.code, code)
+        }
+      })
+    )
+  )
+})
+
 const jwtExpiringAt = (seconds, id) =>
   [
     Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url'),
@@ -1473,23 +1510,19 @@ void test('mailbox put and epoch staging inline receipts save post-write readbac
             revision: 0,
             status: 'EnvelopeStored'
           })
-          // Single-use receipt: a second read/status goes back to the server.
           assert.deepEqual(yield* mailbox.read(id), frame)
           assert.deepEqual(yield* mailbox.status(target), {
             ...target,
             revision: 0,
             status: 'EnvelopeStored'
           })
-          // Second put on an older backend sends no includeReceipt flag.
           yield* mailbox.put(id, frame)
 
-          // Stage in a round-scoped instance and read back on a fresh instance (matching makeRoundStaging).
           yield* client.staging(access, undefined, 'round-1').stageGroup(group)
           assert.deepEqual(
             encodeEpochStagedGroup(yield* client.staging(access).readGroup(dto)),
             dto
           )
-          // Second readGroup hits the server after the single-use readback was consumed.
           assert.deepEqual(
             encodeEpochStagedGroup(yield* client.staging(access).readGroup(dto)),
             dto
@@ -1564,15 +1597,11 @@ void test('mailbox fetch inline slot primes self status cache, report invalidate
           const mailbox = client.mailbox(access)
           const page = yield* mailbox.fetch(target.epoch, null, 10)
           assert.equal(page.items.length, 1)
-          // 4 consecutive status reads (mirroring KeyReceiver) hit server 0 times when fetch primed slot,
-          // and 1 time (cached for the next 3) when older backend did not inline slot.
           for (let i = 0; i < 4; i++) {
             assert.deepEqual(yield* mailbox.status(target), slotStatus)
           }
-          // Report must invalidate the cached slot status immediately.
           yield* mailbox.report(new Uint8Array([9, 8, 7]))
           assert.deepEqual(yield* mailbox.status(target), afterReportStatus)
-          // Second fetch after fallback does not resend includeSlot on older backend.
           yield* mailbox.fetch(target.epoch, null, 10)
         })
       )
@@ -1621,9 +1650,7 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
             throw new Error(`unexpected endpoint ${path}`)
           })
           const mailbox = client.mailbox(access)
-          // Single-slot call in its own microtask tick must use single status endpoint.
           assert.deepEqual(yield* mailbox.status(slotA), statusOf(slotA))
-          // Wait > 200ms (or use distinct slots/epochs) — here distinct slots in the same tick coalesce.
           const slotC = { genesis: '11'.repeat(32), epoch: 2, recipient: 'cc'.repeat(32) }
           const slotD = { genesis: '11'.repeat(32), epoch: 2, recipient: 'dd'.repeat(32) }
           const [resC, resD] = yield* Effect.all([mailbox.status(slotC), mailbox.status(slotD)], {
@@ -1631,7 +1658,6 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
           })
           assert.deepEqual(resC, statusOf(slotC))
           assert.deepEqual(resD, statusOf(slotD))
-          // Next concurrent batch after fallback does not retry batchStatus.
           const slotE = { genesis: '11'.repeat(32), epoch: 3, recipient: 'ee'.repeat(32) }
           const slotF = { genesis: '11'.repeat(32), epoch: 3, recipient: 'ff'.repeat(32) }
           yield* Effect.all([mailbox.status(slotE), mailbox.status(slotF)], { concurrency: 2 })
@@ -1651,7 +1677,6 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
 })
 
 void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway blips with bounded backoff without masking 401/403/409/429/500/560 or e2ee_* refusals', async () => {
-  // 1. Recovers after transient 502/503/504 responses using [100, 300] ms delays without burning token cache.
   {
     const delays = []
     let minted = 0
@@ -1685,7 +1710,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
     assert.equal(minted, 1)
   }
 
-  // 2. Exhausting 4 consecutive 504 attempts surfaces unavailable and drops cached token.
   {
     const delays = []
     let minted = 0
@@ -1712,7 +1736,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
           assert.equal(failed.failure.reason, 'unavailable')
           assert.equal(attempts, 4)
           assert.deepEqual(delays, [100, 300, 800])
-          // Next call mints a fresh token and succeeds.
           const recovered = yield* client.mailbox(access).status(target)
           assert.equal(recovered.status, 'NeedsEnvelope')
           assert.equal(minted, 2)
@@ -1721,7 +1744,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
     )
   }
 
-  // 3. Non-retryable statuses (401, 403, 409, 429, 500, 560) and e2ee_* refusals (even inside 503) NEVER retry.
   const nonRetryableCases = [
     { status: 401, body: 'unauthorized', expectedReason: 'unavailable' },
     { status: 403, body: 'forbidden', expectedReason: 'unavailable' },
@@ -1781,7 +1803,6 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
     assert.deepEqual(delays, [])
   }
 
-  // 4. Caller AbortSignal aborts immediately during retry delay without waiting for the next attempt.
   {
     let attempts = 0
     const controller = new AbortController()

@@ -358,7 +358,7 @@ export const measureLabScenarioProbes = Effect.fnUntraced(function* (input: {
     path: join(fixture.directory, `${actor}-keys.sqlite`),
     mode: 'open',
     genesis: fixture.genesis,
-    recipient: device.publicKey,
+    recipient: device.deviceId,
     ledger: () => Effect.succeed(retained),
     protector: labSyntheticProtector,
   });

@@ -373,6 +373,7 @@ export function SessionHistoryView({
         pullRequest={
           latestPr?.url
             ? {
+                url: latestPr.url,
                 number: getPullRequestNumber(latestPr) ?? null,
                 status: latestPr.status,
                 onOpen: () => {

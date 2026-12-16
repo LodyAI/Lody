@@ -6,10 +6,12 @@ import type { CliService } from '../services/cli-service'
 import type { GlobalShortcutsService } from '../services/global-shortcuts-service'
 import type { LoroDataPlaneRelay } from '../services/loro-data-plane-relay'
 import type { NotificationService } from '../services/notification-service'
+import type { BrowserCookieImportService } from '../services/browser-cookie-import-service'
 import type { PublicBrowserService } from '../services/public-browser-service'
 import type { StorageGuard } from '../services/storage-guard'
 import type { TerminalRelay } from '../services/terminal-relay'
 import type { WindowBadgeService } from '../services/window-badge-service'
+import type { AppServerRuntime } from '../services/app-server-runtime'
 
 export type IpcServiceDeps = {
   appIconService: ReturnType<typeof createElectronAppIconService>
@@ -19,10 +21,12 @@ export type IpcServiceDeps = {
   notificationService: NotificationService
   terminalRelay: TerminalRelay
   publicBrowserService: PublicBrowserService
+  browserCookieImportService: BrowserCookieImportService
   storageGuard: StorageGuard
   loroDataPlaneRelay: LoroDataPlaneRelay
   windowBadgeService: WindowBadgeService
   globalShortcutsService: GlobalShortcutsService
+  appServerRuntime?: AppServerRuntime
   getMainWindow: () => BrowserWindow | null
   completeOnboarding: (window: BrowserWindow) => void
   restartOnboarding: (window: BrowserWindow) => void

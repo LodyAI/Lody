@@ -217,9 +217,7 @@ export function ensureDevTlsCerts(certDir: string, host = DEFAULT_HOST): DevTlsC
           return { caCertPath, certPath, keyPath, method: 'mkcert' };
         }
       }
-    } catch {
-      /* empty */
-    }
+    } catch {}
   }
 
   if (!commandExists('openssl')) {
@@ -572,9 +570,11 @@ export interface MobileSelfhostServer {
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
+/**
+ * Electron main's Better Auth requests carry `Origin: lody:/`, which Chromium sends as
+ * the opaque origin `null` and then enforces CORS on the response.
+ */
 function isAllowedOrigin(origin: string): boolean {
-  // Electron main's Better Auth requests carry `Origin: lody:/`, which Chromium sends as
-  // the opaque origin `null` and then enforces CORS on the response.
   return /^(?:null|capacitor:\/\/localhost|lody:\/\/\S*|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
     origin
   );
@@ -664,9 +664,7 @@ function parseCookies(req: IncomingMessage): Map<string, string> {
       let val = part.slice(idx + 1).trim();
       try {
         val = decodeURIComponent(val);
-      } catch {
-        /* empty */
-      }
+      } catch {}
       if (name) result.set(name, val);
     }
   }
@@ -2755,9 +2753,7 @@ export async function startMobileSelfhostServer(
           let parsed: { path?: string; args?: unknown; format?: string } = {};
           try {
             parsed = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
-          } catch {
-            /* empty */
-          }
+          } catch {}
           const isValidateToken = parsed.path === 'deviceAuth:validateCliToken';
           if (split && callerOrigin === siteOrigin && !isValidateToken) {
             fakeE2eeCloud.scanHttp(req, url, rawBody);

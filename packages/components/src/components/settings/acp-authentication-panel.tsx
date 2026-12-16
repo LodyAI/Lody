@@ -284,6 +284,7 @@ export function AcpAuthenticationPanel({
   excludedMethodIds,
   reauthentication = false,
   providerName,
+  disableAutoOpenBrowser = false,
   onBeforeStart,
   onAuthenticated,
   onAuthenticatedWithoutCapabilities,
@@ -293,6 +294,7 @@ export function AcpAuthenticationPanel({
   cliType: AgentConfigCliType;
   agentType: string;
   codexAuthMode?: 'chatgpt' | 'api-key';
+  disableAutoOpenBrowser?: boolean;
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   env?: Record<string, string>;
@@ -356,7 +358,23 @@ export function AcpAuthenticationPanel({
   const [runningMethodId, setRunningMethodId] = useState<string | null>(null);
   const waiting = phase === 'running' || phase === 'verifying';
   const elapsedSeconds = useElapsedSeconds(waiting ? runningSince : null);
-  const [error, setError] = useState<string | null>(null);
+  const [rawError, setError] = useState<string | null>(null);
+  // The CLI composes these two failures from plain English text (there is no
+  // structured error channel yet); map the deterministic suffixes onto the
+  // localized copy and keep everything else verbatim.
+  const error = useMemo(() => {
+    if (!rawError) return null;
+    if (/authentication timed out\. Please try again\.?$/.test(rawError)) {
+      return t('agents.authentication.timeout', 'Authentication timed out. Please try again.');
+    }
+    if (/authentication is already running$/.test(rawError)) {
+      return t(
+        'agents.authentication.alreadyRunning',
+        'Sign-in is already in progress for this agent.'
+      );
+    }
+    return rawError;
+  }, [rawError, t]);
   const [authorization, setAuthorization] = useState<AcpAuthorizationDetails | null>(null);
   const [interaction, setInteraction] = useState<AuthenticationInteraction | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
@@ -365,6 +383,7 @@ export function AcpAuthenticationPanel({
   const [authorizationCodeSubmitted, setAuthorizationCodeSubmitted] = useState(false);
   const [authorizationCodeUnknown, setAuthorizationCodeUnknown] = useState(false);
   const [submittingAuthorizationCode, setSubmittingAuthorizationCode] = useState(false);
+  const [authorizationUrlCopied, setAuthorizationUrlCopied] = useState(false);
   const [userCodeCopied, setUserCodeCopied] = useState(false);
   const [runtimeDownload, setRuntimeDownload] = useState<RuntimeDownloadProgress | null>(null);
   /**
@@ -573,7 +592,7 @@ export function AcpAuthenticationPanel({
     }
     closePendingAuthorizationWindow();
     pendingAuthorizationWindowRef.current =
-      cliType === 'builtin' && layout !== 'action'
+      !disableAutoOpenBrowser && cliType === 'builtin' && layout !== 'action'
         ? prepareAuthorizationWindow(
             t('agents.authentication.preparingBrowser', 'Preparing {{provider}} sign-in…', {
               provider,
@@ -594,6 +613,7 @@ export function AcpAuthenticationPanel({
     setAuthorizationCodeSubmitted(false);
     setAuthorizationCodeUnknown(false);
     setSubmittingAuthorizationCode(false);
+    setAuthorizationUrlCopied(false);
     setUserCodeCopied(false);
     setRuntimeDownload(null);
     try {
@@ -646,7 +666,8 @@ export function AcpAuthenticationPanel({
             ? (progress.interactionId ?? null)
             : null;
           setFormValues({});
-          if (!progress.requiresAuthorizationConsent && !autoStart) {
+          setAuthorizationUrlCopied(false);
+          if (!progress.requiresAuthorizationConsent && !autoStart && !disableAutoOpenBrowser) {
             void openProviderAuthorization(progress.authorizationUrl).then((opened) => {
               if (!opened && activeAuthenticationRef.current?.requestId === startedRequestId) {
                 setError(browserOpenError);
@@ -819,9 +840,12 @@ export function AcpAuthenticationPanel({
     active.cancel();
   };
 
-  const handleOpenAuthorization = async (): Promise<void> => {
+  const acceptAuthorizationConsent = async (options: {
+    copyOnly: boolean;
+  }): Promise<void> => {
     const active = activeAuthenticationRef.current;
-    if (!authorization || !active) return;
+    if (!authorization) return;
+    if (!options.copyOnly && !active) return;
     if (!isAllowedAcpAuthorizationUrl(authorization.authorizationUrl)) {
       setError(
         t(
@@ -831,26 +855,47 @@ export function AcpAuthenticationPanel({
       );
       return;
     }
-    if (
-      authorization.requiresAuthorizationConsent &&
-      authorization.interactionId &&
-      interactionIdRef.current === authorization.interactionId
-    ) {
+
+    const interactionId = authorization.interactionId;
+    const needsConsent = Boolean(
+      active &&
+        authorization.requiresAuthorizationConsent &&
+        interactionId &&
+        interactionIdRef.current === interactionId
+    );
+
+    // Trigger popup/clipboard synchronously inside the user-gesture turn before any await.
+    if (options.copyOnly) {
+      try {
+        await copyTextToClipboard(authorization.authorizationUrl);
+        setAuthorizationUrlCopied(true);
+      } catch {
+        setError(t('agents.authentication.copyLinkFailed', 'Could not copy the sign-in link.'));
+        return;
+      }
+    } else if (needsConsent) {
       closePendingAuthorizationWindow();
       pendingAuthorizationWindowRef.current = prepareAuthorizationWindow(
         t('agents.authentication.preparingBrowser', 'Preparing {{provider}} sign-in…', {
           provider,
         })
       );
+    }
+
+    if (needsConsent && active && interactionId) {
       setSubmittingInteraction(true);
       setError(null);
       try {
-        await active.submitInput(authorization.interactionId, { action: 'accept' });
+        await active.submitInput(interactionId, { action: 'accept' });
       } catch (nextError) {
-        closePendingAuthorizationWindow();
+        if (options.copyOnly) {
+          setAuthorizationUrlCopied(false);
+        } else {
+          closePendingAuthorizationWindow();
+        }
         if (
           activeAuthenticationRef.current?.requestId === active.requestId &&
-          interactionIdRef.current === authorization.interactionId
+          interactionIdRef.current === interactionId
         ) {
           setError(nextError instanceof Error ? nextError.message : String(nextError));
           setSubmittingInteraction(false);
@@ -859,15 +904,17 @@ export function AcpAuthenticationPanel({
       }
       if (
         activeAuthenticationRef.current?.requestId !== active.requestId ||
-        interactionIdRef.current !== authorization.interactionId
+        interactionIdRef.current !== interactionId
       ) {
-        closePendingAuthorizationWindow();
+        if (!options.copyOnly) {
+          closePendingAuthorizationWindow();
+        }
         return;
       }
       interactionIdRef.current = null;
       setSubmittingInteraction(false);
       setAuthorization((current) => {
-        if (!current || current.interactionId !== authorization.interactionId) return current;
+        if (!current || current.interactionId !== interactionId) return current;
         return {
           ...current,
           authorizationUrl: current.authorizationUrl,
@@ -875,6 +922,8 @@ export function AcpAuthenticationPanel({
         };
       });
     }
+
+    if (options.copyOnly || !active) return;
     const opened = await openProviderAuthorization(authorization.authorizationUrl, true);
     if (activeAuthenticationRef.current?.requestId === active.requestId) {
       setError((previous) => {
@@ -883,6 +932,10 @@ export function AcpAuthenticationPanel({
       });
     }
   };
+
+  const handleOpenAuthorization = () => acceptAuthorizationConsent({ copyOnly: false });
+
+  const handleCopyAuthorizationUrl = () => acceptAuthorizationConsent({ copyOnly: true });
 
   const handleSubmitInteraction = async (
     interactionId: string,
@@ -1132,7 +1185,10 @@ export function AcpAuthenticationPanel({
           authorizationCodeSubmitted={authorizationCodeSubmitted}
           submittingAuthorizationCode={submittingAuthorizationCode}
           userCodeCopied={userCodeCopied}
+          authorizationUrlCopied={authorizationUrlCopied}
+          disableAutoOpenBrowser={disableAutoOpenBrowser}
           onOpenAuthorization={() => void handleOpenAuthorization()}
+          onCopyAuthorizationUrl={() => void handleCopyAuthorizationUrl()}
           onCopyUserCode={() => void handleCopyUserCode()}
           onAuthorizationCodeChange={setAuthorizationCode}
           onSubmitAuthorizationCode={() => void handleSubmitAuthorizationCode()}
@@ -1304,7 +1360,10 @@ export function AcpAuthenticationAuthorizationView({
   authorizationCodeSubmitted,
   submittingAuthorizationCode,
   userCodeCopied,
+  authorizationUrlCopied = false,
+  disableAutoOpenBrowser = false,
   onOpenAuthorization,
+  onCopyAuthorizationUrl,
   onCopyUserCode,
   onAuthorizationCodeChange,
   onSubmitAuthorizationCode,
@@ -1318,7 +1377,10 @@ export function AcpAuthenticationAuthorizationView({
   authorizationCodeSubmitted: boolean;
   submittingAuthorizationCode: boolean;
   userCodeCopied: boolean;
+  authorizationUrlCopied?: boolean;
+  disableAutoOpenBrowser?: boolean;
   onOpenAuthorization: () => void;
+  onCopyAuthorizationUrl?: () => void;
   onCopyUserCode: () => void;
   onAuthorizationCodeChange: (value: string) => void;
   onSubmitAuthorizationCode: () => void;
@@ -1339,6 +1401,12 @@ export function AcpAuthenticationAuthorizationView({
   const expiryMinutes = authorization.expiresInSeconds
     ? Math.ceil(authorization.expiresInSeconds / 60)
     : null;
+  const isolatedBrowserHint = disableAutoOpenBrowser
+    ? t(
+        'agents.authentication.isolatedBrowserHint',
+        'Automatic browser launch is paused for isolated accounts. Open the page or copy the link into another browser profile or private window.'
+      )
+    : null;
 
   return (
     <div {...stylex.props(!dialog && surface.formBlock, styles.block)}>
@@ -1354,7 +1422,8 @@ export function AcpAuthenticationAuthorizationView({
               {authorization.message ??
                 (isManualReturn
                   ? manualReturnInstructions
-                  : t(
+                  : isolatedBrowserHint ??
+                    t(
                       'agents.authentication.browserOpened',
                       'Complete authorization in the browser window, then return to Lody.'
                     ))}
@@ -1362,24 +1431,53 @@ export function AcpAuthenticationAuthorizationView({
           ) : null}
         </div>
         {!authorizationCodeSubmitted ? (
-          <Button
-            type="button"
-            size="small"
-            variant="secondary"
-            disabled={authorizationConsentPending || submittingAuthorizationCode}
-            onClick={onOpenAuthorization}
-          >
-            {authorizationConsentPending ? (
-              <Spinner size="small" />
-            ) : (
-              <ExternalLink {...stylex.props(catalog.icon)} />
-            )}
-            {authorization.requiresAuthorizationConsent
-              ? t('agents.authentication.authorizeAndOpen', 'Authorize and open page')
-              : t('agents.authentication.openAuthorization', 'Open authorization page')}
-          </Button>
+          <div {...stylex.props(styles.actions)}>
+            {onCopyAuthorizationUrl &&
+            isAllowedAcpAuthorizationUrl(authorization.authorizationUrl) ? (
+              <Button
+                type="button"
+                size="small"
+                variant="secondary"
+                disabled={authorizationConsentPending || submittingAuthorizationCode}
+                onClick={onCopyAuthorizationUrl}
+              >
+                {authorizationUrlCopied ? (
+                  <Check {...stylex.props(catalog.icon)} />
+                ) : (
+                  <Copy {...stylex.props(catalog.icon)} />
+                )}
+                {authorizationUrlCopied
+                  ? t('agents.authentication.linkCopied', 'Copied link')
+                  : authorization.requiresAuthorizationConsent
+                    ? t('agents.authentication.authorizeAndCopyLink', 'Authorize and copy link')
+                    : t('agents.authentication.copyLink', 'Copy link')}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="small"
+              variant="secondary"
+              disabled={authorizationConsentPending || submittingAuthorizationCode}
+              onClick={onOpenAuthorization}
+            >
+              {authorizationConsentPending ? (
+                <Spinner size="small" />
+              ) : (
+                <ExternalLink {...stylex.props(catalog.icon)} />
+              )}
+              {authorization.requiresAuthorizationConsent
+                ? t('agents.authentication.authorizeAndOpen', 'Authorize and open page')
+                : t('agents.authentication.openAuthorization', 'Open authorization page')}
+            </Button>
+          </div>
         ) : null}
       </div>
+
+      {isolatedBrowserHint &&
+      !authorizationCodeSubmitted &&
+      (authorization.message || isManualReturn) ? (
+        <p {...stylex.props(styles.hint)}>{isolatedBrowserHint}</p>
+      ) : null}
 
       {authorization.requiresAuthorizationConsent ? (
         <code {...stylex.props(styles.url)}>{authorization.authorizationUrl}</code>

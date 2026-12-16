@@ -5,9 +5,8 @@ import {
 } from './builtins/catalog';
 import { usePlatform } from '@lody/platform/react';
 import { useStore } from 'jotai';
-import { userAtom } from '../atoms';
-import { getMachineMetaMapAtom } from '../atoms/machines';
 import { writeProjectConfig } from './project-config-write';
+import { canManagePlaintextPluginMachine } from '../hooks/use-machine-access';
 import { type MachineId } from '@lody/shared';
 import { uploadWorkspaceCatalog } from '../lib/workspace-catalog-write';
 import { getWorkspaceFlockDocId, getMachineFlockRateLimits } from '@lody/shared';
@@ -136,8 +135,12 @@ export function PluginCatalogSubscriber() {
           store.get(activeWorkspaceRuntimeAtom) !== runtime ||
           (encrypted
             ? runtime.accountId !== account || runtime.protectedCodeCollabRole?.get() !== 'write'
-            : store.get(userAtom)?.id !== account ||
-              store.get(getMachineMetaMapAtom).get(machine as MachineId)?.ownerUserId !== account)
+            : !canManagePlaintextPluginMachine({
+                store,
+                runtime,
+                machineId: machine as MachineId,
+                currentUserId: account,
+              }))
         )
           throw Error('Project configuration forbidden');
       };
@@ -299,6 +302,7 @@ export function PluginCatalogSubscriber() {
         const path = resolveSessionWorkspacePath({
           sessionId: s.id,
           isWorktree: true,
+          project: s.project,
           localProjectRootPath: root,
           repoFullName: s.repoFullName,
           dotlodyPath: resolveMachineDotlodyPath(flock[owner.workspaceId]?.[s.machineId] ?? {}),

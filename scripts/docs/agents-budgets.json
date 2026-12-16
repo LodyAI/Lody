@@ -3,17 +3,17 @@
   "files": {
     "AGENTS.md": 1320,
     ".agents/notes/AGENTS.md": 1400,
-    "apps/cli/src/lib/AGENTS.md": 1450,
+    "apps/cli/src/lib/AGENTS.md": 1500,
     "apps/cli/src/lib/e2ee/AGENTS.md": 1660,
     "apps/mobile-capacitor/AGENTS.md": 1240,
     "packages/components/src/providers/AGENTS.md": 1310,
     "packages/ui/AGENTS.md": 1380,
-    "apps/mobile/ios/packages/LodyKit/Sources/LodyKit/Sessions/AGENTS.md": 1400,
+    "apps/mobile/ios/packages/LodyKit/Sources/LodyKit/Sessions/AGENTS.md": 1450,
     "apps/cli/src/session/AGENTS.md": 1500,
     "apps/cli/src/session/worktree/AGENTS.md": 1300,
     "apps/cli/src/orchestration/AGENTS.md": 1335,
     "apps/cli/src/mcp/AGENTS.md": 1470,
-    "apps/cli/src/commands/AGENTS.md": 1335,
+    "apps/cli/src/commands/AGENTS.md": 1405,
     "packages/components/src/hooks/AGENTS.md": 1360,
     "packages/e2ee-client/AGENTS.md": 1400,
     "apps/electron/src/main/AGENTS.md": 1350,
@@ -22,7 +22,7 @@
     "apps/electron/AGENTS.md": 1250,
     "apps/electron/src/AGENTS.md": 1260,
     ".github/AGENTS.md": 1250,
-    "packages/components/src/lib/AGENTS.md": 1240,
+    "packages/components/src/lib/AGENTS.md": 1400,
     "packages/components/src/components/AGENTS.md": 1300,
     "packages/components/src/components/mobile/AGENTS.md": 1225,
     "packages/components/AGENTS.md": 1260,
@@ -36,6 +36,6 @@
     "packages/components/src/components/ai-gui/AGENTS.md": 1245,
     "packages/components/src/components/sessions/AGENTS.md": 1350,
     "packages/shared/src/node/AGENTS.md": 1880,
-    "packages/components/src/components/settings/AGENTS.md": 1350
+    "packages/components/src/components/settings/AGENTS.md": 1400
   }
 }

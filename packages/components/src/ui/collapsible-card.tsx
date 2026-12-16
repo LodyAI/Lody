@@ -2,7 +2,7 @@
 
 import React, { useLayoutEffect, useRef } from 'react';
 import { Fade } from '@/ui/blur-fade/blur-fade';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 
 import { ChevronDown } from 'lucide-react';
 import * as Collapsible from '@radix-ui/react-collapsible';

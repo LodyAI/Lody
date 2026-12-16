@@ -103,11 +103,13 @@ An authenticated ordinary/legacy descriptor can open the current runtime even if
 
 Desktop main selects the offline E2EE account from one local record that binds a session token hash to the user ID it resolved (`makeOfflineAuthIdentityCache` in `apps/electron/src/main/auth-storage.ts`). It is directory selection only, never a credential. Better Auth stores the session cookie signed as `token.signature`, while session responses and the renderer bearer carry the raw token, so the record is keyed by the raw token and a signed cookie matches it by the part before its last `.`; a record written earlier under the signed form still matches that cookie. The bearer a window binds through `e2ee.account` stays the remembered token: the embedded CLI's bootstrap may receive the cookie token, but an unconfirmed cookie never replaces it, and a verification that cannot reach the network does not drop it. Without those rules an offline cold start lost its identity once the CLI started and later E2EE calls failed with `e2ee_account_unavailable`. When main masks a non-public failure as `e2ee_host_operation_failed`, it logs one `[E2EE] masked failure` warning carrying only the short code (the error's `code`, its `e2ee_*` message suffix, or `_tag`/`name`), never message text.
 
+Web and the mobile WebView select that account from the retained login instead: a stored session token plus the account snapshot written with it (`lody:auth-bootstrap`, valid for seven days after its last use). While the server has not answered, the platform session stays `loading` with that `localAccountId`; another tab signing out or storing another account's login ends it, also while offline: this tab forgets its in-memory session, ignores late answers for it, closes the workspace and moves account pages to the login page without touching the stored login; public pages stay where they are. The signing-in tab stores the account snapshot before its token, so a new token under the same account's snapshot is a refresh and changes nothing on screen. A sign-out in this tab forgets the in-memory session too; otherwise the app would store that login again when the sign-out request fails offline. It selects local encrypted data only, under the [offline open rules](../../packages/client-e2ee/README.md#offline-open). A device that cannot open the workspace by itself gets an in-place offline message with Retry, and initialization retries when the same account signs in. After an offline open, that same sign-in edge subscribes to ledger hints and repeats a failed refresh, so a revocation or removal made meanwhile applies even without a browser `online` event. The `online` event retries mode classification only for provisionally opened ordinary workspaces; it never retires an admitted encrypted runtime.
+
 An account owner closed because the identity became unavailable, switched or changed login takes its window readers with it, and `e2ee.status`, content and dispatch calls from those windows then fail as the masked `not_open`. Main snapshots the readers of such an owner and, once the cached identity names that account again, sends each still-current window (same reload epoch) `e2ee.accessLost` with `reason: 'reader-dropped'`. The runtime provider answers with one `open` of its workspace (concurrent hints join it), adopts the new reader owner for its later close, and handles an access-loss refusal of that open as a removal. Removals, resets, logout and quit close owners without this hint, and `not_open` stays non-public.
 
 ## Live ledger updates
 
-An open console can subscribe to the optional cloud ledger-head hint. It ignores
+An open Encryption or Members settings page can subscribe to the optional cloud ledger-head hint. It ignores
 unchanged heads, coalesces pending notifications and reads only suffixes from its
 current host position. The existing reader verifies and publishes those records;
 notification values never become trusted checkpoints. Successful admission also
@@ -188,32 +190,32 @@ The native member controls sign ordinary `SetRole` and capability-1 `RemoveMembe
 
 Native hosts with automatic pairing start a current-workspace request when an unapproved device opens that workspace. The new device shows the existing 128-bit pairing code (28 characters, and a QR code on a computer). An existing same-account personal device asks for that code, typed, pasted or scanned, and labels the requester's device name as unverified; it signs only a request its host verified under the code, for the workspaces left ticked. A wrong code ends nothing. Later retains a Device requests count in desktop and mobile chrome and resumes the same request. The dialog initially focuses its container, never the authorization button; another open dialog defers presentation. Manual invitation and recovery remain under help. Approval does not bypass the existing reader, ledger or current-key installation.
 
+An approved computer can also add a phone in the reverse direction: **Add a phone** shows a one-time QR code, the phone scans it from its home screen or waiting page inside Lody, and the person allows it on the computer. Scanning signs nothing, and closing the computer's dialog drops the code. See [the decision and phone sequence](../notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#adding-a-phone-from-a-computer-2026-12-10).
+
 The relay announcement is discovery only and never carries the code; the code moves only out of band, so the account pairing MACs keep their 128-bit authentication. See [the coordinator and limits](../../packages/e2ee-client/README.md#automatic-pairing-by-code). Deploy the private discovery relay before clients and update an approving app too. A running background desktop shows a deduplicated generic OS notification and focuses only after its click. This path adds no APNs/FCM wakeup for suspended mobile apps.
 
 ## Authorized device labels
 
 The [member display directory decision](../notes/implemented/feature/2026-10-26-e2ee-member-profile-directory.md) keeps account/device labels separate from verified ledger authority.
 
-The Devices tab joins each host-verified device's crypto user ID to the optional account
-profile directory and its original signing public key to a display profile. It shows owner avatar/name,
-device name/model, client kind, OS/version and available Lody version; the full public key
-and machine ID remain expandable details. Unknown owners and legacy profiles keep explicit
-fallbacks. Browser compatibility UA versions never establish a real OS version or hardware
-model. Native iPhone identifiers use an explicit known-model lookup; unknown identifiers
-remain unchanged. These self-reported labels grant no authority.
+Device names come from the workspace's encrypted [device notes](../../specs/e2ee/device-notes.md),
+keyed by the ledger deviceId. The Spec owns the format, precedence and approval paths. The
+Devices tab, change log and revoke confirmation show the note and its approval time beside
+the device ID. Without a note, this device's own row uses what this host collects, a machine
+row uses its name and OS from the workspace machine directory (matched by ledger machine ID),
+and any other row shows its ledger type and ID. The account directory supplies only owner
+names and avatars. Browser compatibility UA versions never establish a real OS version or
+hardware model; native iPhone identifiers use an explicit known-model lookup.
 
-Updated personal clients report only their current admitted device when the encrypted
-workspace security state opens, including after native app info arrives. Daemons report their
-own hostname, kernel platform/version and CLI version through the existing cloud adapter.
-The hosted device projection stores the bounded optional display fields, separately from
-ledger originals and Flock metadata. Reopening backfills old records without re-pairing.
-Failed or older endpoints preserve ledger reads and original revoke behavior; an endpoint
-without the report mutation is logged once and not retried until the profile or scope changes.
+Approval surfaces call `rememberE2eeDeviceApproval` with the label they showed. The writer
+mounted with the workspace turns waiting approvals into notes once the verified ledger has
+the device, and adds this device's own name once. The standalone console page has no open
+workspace, so it shows IDs.
 
-The row marked as this device always shows the profile this host collects locally, so it does
-not wait for a report round trip. A machine row without a stored profile uses that machine's
-name, OS and CLI version from the workspace machine directory, matched by its ledger machine ID.
-No other row borrows local or machine data. A row with nothing to show keeps the owner and device
-kind as its title; "details unavailable" and a missing OS version appear only in its expanded
-details. This component
+Clients and daemons still report a display profile to the hosted device projection for older
+clients. It is not read as a device name. Failed or older endpoints preserve ledger reads and
+original revoke behavior; an endpoint without the report mutation is logged once and not
+retried until the profile or scope changes.
+
+This component
 coverage does not establish native hardware/plugin, installed app or deployed backend acceptance.

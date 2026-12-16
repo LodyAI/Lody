@@ -37,10 +37,8 @@ import {
 import { AlertDialog } from '@/ui/dialog';
 import { withClassName } from '@/lib/stylex';
 import {
-  cmdCreateAgentConfigAtom,
-  cmdCreateProviderSetupAtom,
   cmdRetryProviderSetupAtom,
-  cmdUpdateAgentConfigAtom,
+  cmdSubmitAgentConfigAtom,
   deleteAgentConfigAtom,
   deleteProviderSetupAtom,
   getAllAgentConfigAtom,
@@ -49,6 +47,7 @@ import {
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
+import { lodyAgentFeatureEnabledAtom } from '@/atoms/settings';
 import type { DesktopOnboardingProviderSelection } from '@/atoms/onboarding';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -67,6 +66,8 @@ import {
   type AgentConfigDialogMode,
   type AgentConfigSubmitPayload,
 } from '@/components/settings/agent-config-dialog';
+import { useAgentEditor } from '@/components/settings/use-agent-editor';
+import { machineAgentErrorMessage } from '@/lib/machine-agent-control';
 import { labelForAgent } from '@/components/settings/provider-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { ProviderSetupRow } from '@/components/settings/provider-setup-row';
@@ -264,7 +265,7 @@ function presetShowcase(presetId: string, label: string, brandId: AgentBrandId):
  * {@link REGISTRY_ACP_AGENTS} entry or a preset, so the icon and the quick-add
  * prefill share one source of truth.
  */
-const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
+const BASE_FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   builtinShowcase('antigravity', 'Antigravity'),
   builtinShowcase('kimi', 'Kimi'),
   builtinShowcase('grok', 'Grok'),
@@ -272,7 +273,6 @@ const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   registryShowcase('amp-acp', 'Amp'),
   registryShowcase('cursor', 'Cursor'),
   registryShowcase('opencode', 'OpenCode'),
-  registryShowcase('devin', 'Devin'),
   registryShowcase('dimcode', 'DimCode'),
   registryShowcase('pi-acp', 'Pi'),
   registryShowcase('factory-droid', 'Factory Droid'),
@@ -280,8 +280,13 @@ const FEATURED_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   builtinShowcase('deepseek', 'DeepSeek'),
 ];
 
+const FEATURED_SHOWCASE_AGENTS_WITH_LODY_AGENT: ShowcaseAgent[] = [
+  builtinShowcase('sorbet', 'Lody Agent'),
+  ...BASE_FEATURED_SHOWCASE_AGENTS,
+];
+
 const FEATURED_SHOWCASE_REGISTRY_IDS = new Set(
-  FEATURED_SHOWCASE_AGENTS.flatMap((a) => (a.pick.kind === 'registry' ? [a.pick.id] : []))
+  BASE_FEATURED_SHOWCASE_AGENTS.flatMap((a) => (a.pick.kind === 'registry' ? [a.pick.id] : []))
 );
 
 /**
@@ -298,6 +303,7 @@ const MORE_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   ...REGISTRY_ACP_AGENTS.filter(
     (a) =>
       a.id !== 'claude-p' &&
+      a.id !== 'devin' &&
       a.id !== 'kimi' &&
       a.id !== 'kimi-code' &&
       !FEATURED_SHOWCASE_REGISTRY_IDS.has(a.id) &&
@@ -316,12 +322,13 @@ export interface ProvidersScreenViewProps {
   testActivities?: Record<string, ProviderTestActivity>;
   /** Latest failed probe detail, kept available after its toast disappears. */
   failureReasons?: Record<string, string>;
-  /**
-   * Readiness of the managed built-in runtimes the background prefetch warms.
+  /** Readiness of the managed built-in runtimes the background prefetch warms.
    * Passed in rather than read from a runtime atom so this half stays
    * presentational and story-renderable.
    */
   runtimeReadiness?: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
+  /** Whether the Lody Agent beta surface is enabled. */
+  lodyAgentEnabled?: boolean;
   selectedProviderId?: string | null;
   /** True when the local machine record has not yet arrived. */
   noLocalMachine: boolean;
@@ -355,6 +362,7 @@ export function ProvidersScreenView({
   testActivities = {},
   failureReasons = {},
   runtimeReadiness = {},
+  lodyAgentEnabled = false,
   selectedProviderId,
   noLocalMachine,
   localMachineId = null,
@@ -603,9 +611,26 @@ export function ProvidersScreenView({
           </div>
         ) : null}
 
+        {lodyAgentEnabled && configs.length + setups.length === 0 ? (
+          <Button
+            type="button"
+            variant="primary"
+            size="large"
+            disabled={noLocalMachine}
+            onClick={() => onAdd({ kind: 'builtin', agentType: 'sorbet' })}
+          >
+            <AgentIcon
+              cliType="builtin"
+              agentType="sorbet"
+              className={stylex.props(surface.icon16).className}
+            />
+            {t('onboarding.providers.setupLodyAgent', 'Set up Lody Agent')}
+          </Button>
+        ) : null}
+
         <Button
           type="button"
-          variant="secondary"
+          variant={lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'}
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -629,6 +654,7 @@ export function ProvidersScreenView({
           disabled={noLocalMachine}
           onPick={onAdd}
           runtimeReadiness={runtimeReadiness}
+          lodyAgentEnabled={lodyAgentEnabled}
         />
       </div>
     </OnboardingShell>
@@ -691,17 +717,20 @@ function AgentShowcase({
   disabled,
   onPick,
   runtimeReadiness,
+  lodyAgentEnabled = false,
 }: {
   disabled: boolean;
   onPick: (pick: ShowcasePick) => void;
   runtimeReadiness: Partial<Record<ManagedBuiltinAgentType, AgentRuntimeReadiness>>;
+  lodyAgentEnabled?: boolean;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const moreCount = MORE_SHOWCASE_AGENTS.length;
-  const visible = expanded
-    ? [...FEATURED_SHOWCASE_AGENTS, ...MORE_SHOWCASE_AGENTS]
-    : FEATURED_SHOWCASE_AGENTS;
+  const featured = lodyAgentEnabled
+    ? FEATURED_SHOWCASE_AGENTS_WITH_LODY_AGENT
+    : BASE_FEATURED_SHOWCASE_AGENTS;
+  const visible = expanded ? [...featured, ...MORE_SHOWCASE_AGENTS] : featured;
 
   return (
     <div {...stylex.props(styles.showcase)}>
@@ -777,10 +806,8 @@ export function ProvidersScreen({
   useMachineFlockAgentConfigsForMachineIds(localMachineIdsForAgentConfigs);
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const allSetups = useAtomValue(getAllProviderSetupsAtom);
-  const createConfig = useSetAtom(cmdCreateAgentConfigAtom);
-  const createSetup = useSetAtom(cmdCreateProviderSetupAtom);
+  const submitConfig = useSetAtom(cmdSubmitAgentConfigAtom);
   const retrySetup = useSetAtom(cmdRetryProviderSetupAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
   const deleteConfig = useSetAtom(deleteAgentConfigAtom);
   const deleteSetup = useSetAtom(deleteProviderSetupAtom);
 
@@ -808,6 +835,11 @@ export function ProvidersScreen({
 
   const [dialogMode, setDialogMode] = useState<AgentConfigDialogMode | null>(null);
   const dialogOpen = dialogMode !== null;
+  const showEditDialog = useCallback(
+    (_machine: MachineViewMeta, mode: AgentConfigDialogMode) => setDialogMode(mode),
+    []
+  );
+  const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
 
   const [testStatuses, setTestStatuses] = useState<Record<string, ProviderTestStatus>>({});
   const [testActivities, setTestActivities] = useState<Record<string, ProviderTestActivity>>({});
@@ -1124,7 +1156,8 @@ export function ProvidersScreen({
 
   const handleDialogSubmit = useCallback(
     async (payload: AgentConfigSubmitPayload) => {
-      if (!localMachineId || !dialogMode) return;
+      if (!localMachineId || !dialogMode) return undefined;
+      let revision: number | undefined;
       const operation =
         dialogMode.kind === 'edit'
           ? 'agent_config_update'
@@ -1149,28 +1182,33 @@ export function ProvidersScreen({
             brandId: payload.brandId,
             machineId: localMachineId,
           };
-          if (payload.backgroundSetup) {
-            await createSetup(config);
-          } else {
-            await createConfig(config);
-          }
+          revision = await submitConfig({
+            config,
+            isNew: true,
+            setup: payload.backgroundSetup,
+            edit: payload.edit,
+          });
           setSelectedProviderId(config.id);
         } else {
           invalidateTestRun(dialogMode.config.id);
-          await updateConfig({
-            id: dialogMode.config.id,
-            machineId: dialogMode.config.machineId,
-            name: payload.name,
-            description: payload.description,
-            cliType: payload.cliType,
-            agentType: payload.agentType,
-            customAcp: payload.customAcp,
-            runtimeOverrides: payload.runtimeOverrides,
-            env: payload.env,
-            prompt: payload.prompt,
-            titleGeneration: payload.titleGeneration,
-            brandId: payload.brandId,
-            sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
+          revision = await submitConfig({
+            isNew: false,
+            edit: payload.edit,
+            config: {
+              id: dialogMode.config.id,
+              machineId: dialogMode.config.machineId,
+              name: payload.name,
+              description: payload.description,
+              cliType: payload.cliType,
+              agentType: payload.agentType,
+              customAcp: payload.customAcp,
+              runtimeOverrides: payload.runtimeOverrides,
+              env: payload.env,
+              prompt: payload.prompt,
+              titleGeneration: payload.titleGeneration,
+              brandId: payload.brandId,
+              sessionDefaults: payload.sessionDefaults ?? dialogMode.config.sessionDefaults,
+            },
           });
           // Editing can change credentials or the launch command; keep Test as
           // an explicit optional action instead of treating save as verification.
@@ -1182,6 +1220,7 @@ export function ProvidersScreen({
           operation,
           duration_ms: analytics.durationSince(startedAtMs),
         });
+        return revision;
       } catch (error) {
         console.error('[onboarding] Failed to save Agent configuration:', error);
         analytics.capture('onboarding/operation_failed', {
@@ -1194,22 +1233,13 @@ export function ProvidersScreen({
         toast.error(
           dialogMode.kind === 'create'
             ? t('agents.createConfigError', 'Failed to create configuration')
-            : t('agents.updateConfigError', 'Failed to update configuration')
+            : t('agents.updateConfigError', 'Failed to update configuration'),
+          { description: machineAgentErrorMessage(error, t) }
         );
         throw error;
       }
     },
-    [
-      analytics,
-      clearFailureReason,
-      createConfig,
-      createSetup,
-      dialogMode,
-      invalidateTestRun,
-      localMachineId,
-      t,
-      updateConfig,
-    ]
+    [analytics, clearFailureReason, dialogMode, invalidateTestRun, localMachineId, t, submitConfig]
   );
 
   const handleRetrySetup = useCallback(
@@ -1327,11 +1357,12 @@ export function ProvidersScreen({
         testActivities={testActivities}
         failureReasons={failureReasons}
         runtimeReadiness={runtimeReadiness}
+        lodyAgentEnabled={useAtomValue(lodyAgentFeatureEnabledAtom)}
         selectedProviderId={selectedProviderId}
         noLocalMachine={!localMachine}
         localMachineId={localMachineId}
         localMachine={localMachine}
-        onEdit={(config) => setDialogMode({ kind: 'edit', config })}
+        onEdit={(config) => localMachine && void openEditor(localMachine, config)}
         onSelect={(config) => setSelectedProviderId(config.id)}
         onTest={handleTest}
         onAuthenticated={(config) => {
@@ -1380,6 +1411,7 @@ export function ProvidersScreen({
         onNext={onNext}
       />
 
+      {reviewDialog}
       {dialogMode && localMachine ? (
         <AgentConfigDialog
           open={dialogOpen}

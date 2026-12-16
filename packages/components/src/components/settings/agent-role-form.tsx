@@ -391,6 +391,7 @@ export function AgentRoleForm({
                     ariaLabel={t('settings.agentRoles.form.model')}
                     value={open.modelId}
                     options={selectorOptions.modelOptions}
+                    searchText={(option) => [option.description]}
                     onChange={(modelId) => updateTarget({ modelId })}
                     {...modelSearch}
                   />

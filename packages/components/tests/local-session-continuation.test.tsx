@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { createStore, getDefaultStore, Provider } from 'jotai';
 import { getMachineMetaByIdAtomFamily } from '../src/atoms/machines';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MachineId } from '@lody/shared';
 
 import { useLocalSessionContinuation } from '../src/components/sessions/use-local-session-continuation';
+import { sessionContinuationTarget } from '../src/components/sessions/session-continuation-target';
 
 vi.mock('../src/atoms/machines', async () => {
   const { atom } = await import('jotai');
@@ -287,5 +289,66 @@ describe('local Session continuation', () => {
       { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
     ]);
     expect(container.textContent).toBe('{"fixCi":true,"resolveConflicts":true,"merge":true}');
+  });
+});
+
+describe('Session continuation target', () => {
+  type WorkspaceRuntime = import('../src/atoms/runtime').WorkspaceRuntime;
+  const runtime = (mode: 'plaintext' | 'e2ee' = 'plaintext') =>
+    ({ workspaceId: 'workspace', contentMode: mode }) as WorkspaceRuntime;
+  const base = {
+    runtime: runtime(),
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    sessionId: 'session',
+    localMachineId: null,
+    lastKnownLocalMachineId: null,
+    requesterUserId: 'user',
+    hasAutomationProofIssuer: true,
+  };
+  it('talks to the desktop CLI over local IPC for its own machine', () => {
+    expect(
+      sessionContinuationTarget({
+        ...base,
+        runtime: runtime('e2ee'),
+        localMachineId: 'machine',
+        hasAutomationProofIssuer: false,
+        requesterUserId: null,
+      })
+    ).toEqual({ workspaceId: 'workspace', machineId: 'machine', sessionId: 'session' });
+  });
+  it('controls another machine remotely, including from a web client with no local machine', () => {
+    const clients: Array<{ local: MachineId | null; lastKnown: MachineId | null }> = [
+      { local: null, lastKnown: null },
+      { local: 'desktop-machine' as MachineId, lastKnown: 'desktop-machine' as MachineId },
+    ];
+    for (const client of clients) {
+      const target = sessionContinuationTarget({
+        ...base,
+        localMachineId: client.local,
+        lastKnownLocalMachineId: client.lastKnown,
+      });
+      expect(target).toMatchObject({
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        sessionId: 'session',
+        remote: { requesterUserId: 'user' },
+      });
+    }
+  });
+  it('keeps the desktop machine on local IPC during a CLI outage instead of calling it remote', () => {
+    expect(
+      sessionContinuationTarget({
+        ...base,
+        localMachineId: null,
+        lastKnownLocalMachineId: 'machine',
+      })
+    ).toBeNull();
+  });
+  it('withholds remote control without a cloud proof issuer, a requester, or plaintext RPC', () => {
+    expect(sessionContinuationTarget({ ...base, hasAutomationProofIssuer: false })).toBeNull();
+    expect(sessionContinuationTarget({ ...base, requesterUserId: null })).toBeNull();
+    expect(sessionContinuationTarget({ ...base, requesterUserId: '' })).toBeNull();
+    expect(sessionContinuationTarget({ ...base, runtime: runtime('e2ee') })).toBeNull();
   });
 });

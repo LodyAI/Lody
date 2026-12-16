@@ -1046,7 +1046,7 @@ describe('history import persistence', () => {
         ...provider,
         agentConfigId: 'config-1',
         magpieGatewayUrl: undefined,
-        codexProfile: undefined,
+        managedProfile: undefined,
         customAcp: undefined,
         runtimeOverrides: { codexPath: '/opt/codex' },
         env: { CODEX_HOME: '/profiles/work' },

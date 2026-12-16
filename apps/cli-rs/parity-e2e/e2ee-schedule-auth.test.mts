@@ -275,7 +275,6 @@ test(
         process.env.LODY_SCRIPTED_ACP_BIN ?? '/tmp/cli-rs-target/debug/lody-scripted-acp'
       );
 
-      // Isolated owner + intruder custody (synthetic AES-GCM wrapper, no OS keyring touched).
       const openCustody = async (dir: string) => {
         const scope = Scope.makeUnsafe();
         sandbox.own(() => Effect.runPromise(Scope.close(scope, Exit.void)));
@@ -449,7 +448,6 @@ test(
       });
       const run = daemon.runInfo;
 
-      // Pair daemon via real DesktopLocalPairing.
       const desktop = makeDesktopLocalPairing({
         db,
         workspaceId,
@@ -529,7 +527,6 @@ test(
         'Rust daemon unlocked'
       );
 
-      // Register local project + scripted-acp config + machine ownerUserId in Meta.
       const repoDir = createGitFixtureRepo(sandbox.root);
       const projRes = await udsRequest(run, '/project-control', {
         method: 'POST',
@@ -781,7 +778,6 @@ test(
       const lastPos = records.length - 1;
       const srRows: Array<[string[], any]> = [];
 
-      // N1: Unsigned / legacy declaration (no e2eeIntent)
       const sUnsigned = `sched_unsigned_${rng.hex(3)}`;
       const docN1: ScheduleDocument = {
         definition: baseDef(sUnsigned),
@@ -790,11 +786,10 @@ test(
       };
       await publishEncryptedScheduleDoc(sUnsigned, (d) => {
         writeScheduleDocumentIntoLoroDoc(d, docN1);
-        recordScheduleAuthorization(d, docN1); // NO e2eeIntent!
+        recordScheduleAuthorization(d, docN1);
       });
       srRows.push([scheduleRegistryKeys.schedule(sUnsigned), buildScheduleRegistryRow(docN1)]);
 
-      // N2: Wrong signer device (intruder device not in ledger / different signer)
       const sBadSigner = `sched_badsigner_${rng.hex(3)}`;
       const docN2: ScheduleDocument = {
         definition: baseDef(sBadSigner),
@@ -816,7 +811,6 @@ test(
       });
       srRows.push([scheduleRegistryKeys.schedule(sBadSigner), buildScheduleRegistryRow(docN2)]);
 
-      // N3: Post-signing prompt mutation (old valid signature over unmutated prompt, :sr points to mutated fp)
       const sMutated = `sched_mutated_${rng.hex(3)}`;
       const docN3Orig: ScheduleDocument = {
         definition: baseDef(sMutated),
@@ -848,7 +842,6 @@ test(
         buildScheduleRegistryRow(docN3Mutated),
       ]);
 
-      // N4: Disabled manual run WITHOUT 'manual' declaration (valid 'definition' only)
       const sManualUnsigned = `sched_man_unsigned_${rng.hex(3)}`;
       const manBadReqId = `mreq_bad_${rng.hex(4)}`;
       const docN4: ScheduleDocument = {
@@ -887,7 +880,6 @@ test(
         },
       ]);
 
-      // P1: Positive due execution (`enabled: true`, signed `definition`)
       const sValidDue = `sched_due_ok_${rng.hex(3)}`;
       const dueReply = `E2EE_DUE_OK_${rng.hex(4)}_${canaries.promptText}`;
       const docP1: ScheduleDocument = {
@@ -911,7 +903,6 @@ test(
       });
       srRows.push([scheduleRegistryKeys.schedule(sValidDue), buildScheduleRegistryRow(docP1)]);
 
-      // P2: Positive disabled manual run (`enabled: false`, signed `definition` + signed `manual`)
       const sValidMan = `sched_man_ok_${rng.hex(3)}`;
       const manOkReqId = `mreq_ok_${rng.hex(4)}`;
       const manOkKey = manualScheduleRunKey(sValidMan, manOkReqId);
@@ -961,14 +952,12 @@ test(
         },
       ]);
 
-      // Publish all schedule registry entries atomically into encrypted `{ws}:sr`.
       await publishEncryptedSrFlock((flock) => {
         for (const [k, v] of srRows) {
           flock.set(k, v);
         }
       });
 
-      // Verify positive due session (P1) and positive manual session (P2) both execute & finish.
       const dueSessionId = scheduleOwnSessionId(sValidDue, 1);
       const manSessionId = scheduleOwnSessionId(sValidMan, 1);
       const dpVerify = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
@@ -1039,8 +1028,6 @@ test(
         assert.equal(p2Outcome.userTurn.scheduleRun?.definitionFingerprint, fpMan);
         assert.equal(p2Outcome.userTurn.scheduleRun?.manualRunKey, manOkKey);
 
-        // Wait until every negative schedule has been evaluated & blocked in schedule_runs SQLite ledger,
-        // and confirm none of their destination sessions ever received any turns.
         const ledgerDbPath = join(daemonDataDir, 'schedules.sqlite');
         await waitFor(
           async () => {
@@ -1119,7 +1106,6 @@ test(
         await dpVerify.close();
       }
 
-      // Assert zero plaintext / canary leaks on wire and disk.
       assert.equal(cloud.getViolations().length, 0, JSON.stringify(cloud.getViolations()));
       for (const dir of [join(sandbox.root, 'riverrun'), fakeCloudDir]) {
         const hits = await scanDirectoryForCanaries(dir, canaries);

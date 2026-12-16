@@ -84,7 +84,7 @@ The JSON `providers` array contains each target's `agentConfigId` and `status`:
 Check setup progress on Lody's **Providers** page. Once ready, select that provider on the server when creating a session.
 A successful import does not prove that upstream inference works. Send a message to verify it.
 
-`synced: false` means the configuration is saved locally but workspace synchronization is unconfirmed. Restore connectivity and rerun the import.
+The configuration is saved by the Lody daemon on this machine, so the daemon must be running during the import.
 
 Repeated imports preserve existing configurations and retry failed setups with their original configuration.
 If Pi is unsupported, update Lody on the server and restart its daemon, or exclude `pi` with `--targets`.

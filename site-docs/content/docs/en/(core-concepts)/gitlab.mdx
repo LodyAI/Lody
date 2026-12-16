@@ -1,0 +1,156 @@
+---
+title: GitLab & Self-Hosted Git
+description: Connect gitlab.com and self-hosted GitLab instances to Lody per machine for automatic Merge Request tracking, pipeline status, and local-first credential security.
+---
+
+# GitLab & Self-Hosted Git
+
+Lody provides first-class, machine-scoped support for **gitlab.com** and **self-hosted GitLab**
+instances — including private corporate domains, custom ports, relative subpaths (`/gitlab`),
+nested subgroups, SSH host aliases, and enterprise CA certificates.
+
+Unlike the hosted [GitHub App integration](/docs/github), GitLab hosts are configured per machine
+and communicate directly from your machine's Lody CLI daemon to your GitLab server. This means
+internal GitLab servers behind a VPN or corporate firewall work out of the box, and GitLab also
+works in open-source local-only builds without a cloud backend.
+
+<Callout type="info" title="Credentials stay on the machine">
+  Personal access tokens are stored locally in `~/.lody/git-host-credentials.json` with `0600`
+  permissions. Tokens never enter Loro workspace documents, are never synced to the cloud, and are
+  blocked from file previews.
+</Callout>
+
+## Setup in Settings
+
+<Steps>
+  <Step>
+    ### Open Git integrations
+
+    Open **Settings → Git integrations** and switch to the **GitLab** tab. If your workspace has
+    multiple machines, select the target machine at the top of the panel.
+  </Step>
+  <Step>
+    ### Auto-discover self-hosted hosts
+
+    Lody scans the selected machine for GitLab candidates from four local sources:
+
+    - Git remotes of registered [Local Projects](/docs/local-project)
+    - Existing `glab` CLI configuration (`glab-cli/config.yml`)
+    - SSH host aliases in `~/.ssh/config`
+    - The `GITLAB_HOST` environment variable
+
+    **GitLab instances** lists configured and discovered instances together, with connected accounts first. Select a disconnected instance to use available credentials or enter a personal access token. Open **…** beside an instance to see details, test the connection or change settings. The refresh button rescans the machine and tests connections.
+  </Step>
+  <Step>
+    ### Add or customize a host manually
+
+    Click **Add instance** (or **Configure** for an existing instance) to configure:
+
+    - **Base URL**: e.g. `https://gitlab.com`, `https://git.corp.internal:8443`, or
+      `https://corp.example.com/gitlab`
+    - **SSH hosts / aliases**: extra SSH hostnames or `~/.ssh/config` `Host` aliases that map to
+      the same GitLab instance
+    - **Authentication mode**: `auto` (default), `pat`, `env`, or `cli`
+    - **Custom environment variable**: optional variable name when using `env` or `auto`
+    - **TLS options**: path to a corporate root/intermediate CA PEM bundle, or per-instance TLS
+      verification skip for internal development servers
+
+    Use **Test connection** at any time to verify connectivity, account identity, GitLab version, and API mode.
+  </Step>
+  <Step>
+    ### Select projects for new chats
+
+    Under **GitLab projects**, search or page through the selected instance and turn on the projects you want. Select another connected instance to switch project lists. Your choices are saved on this device separately for each workspace and machine.
+
+    In a new chat, choose the same machine, select a project by its full group path, then choose a branch. **Add a GitLab project** in the project picker or **Settings → Projects → Add project** returns to these switches. Turning a project off removes it from the picker and leaves the GitLab repository intact.
+  </Step>
+</Steps>
+
+## Credential Resolution
+
+When **Authentication mode** is set to `auto` (the default), the machine resolves credentials in the
+following order:
+
+1. Stored Personal Access Token saved for that host in `~/.lody/git-host-credentials.json`
+2. Configured custom environment variable, or standard `GITLAB_TOKEN` / `GL_TOKEN` (when `GITLAB_HOST` matches)
+3. Existing credentials from the `glab` CLI configuration for that host
+
+For a Personal Access Token:
+
+- `read_api` is sufficient for automatic Merge Request tracking, pipeline status, and read-only MR review.
+- `api` (plus `write_repository` for managed Git worktree push) enables in-app MR comments, replies, discussion resolution, approvals, ready-for-review, merge/squash/rebase, close/reopen, and zero-manual-clone GitLab worktrees.
+
+## Configure from the CLI
+
+You can also discover, add, test, and remove GitLab hosts directly from a terminal (including on
+headless servers over SSH):
+
+```bash
+# Scan this machine for self-hosted GitLab candidates
+lody git-host discover
+
+# Add a self-hosted instance (reads token safely from stdin, never argv)
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+
+# Verify connectivity and detected API mode
+lody git-host test https://git.corp.internal/gitlab
+
+# List configured hosts and live status
+lody git-host list --probe
+```
+
+See [CLI Commands → Git Host Commands](/docs/cli#git-host-commands) for the full flag reference.
+
+## Merge Request Review & Managed Worktrees
+
+Once a GitLab host is configured on a machine, both registered [Local Projects](/docs/local-project)
+whose Git remote matches that host and GitLab repositories selected directly in **New Chat** receive
+full GitLab parity:
+
+- **In-app MR Review Tab**: click any MR badge (`!iid`), linked MR, or GitLab MR link in chat to
+  inspect **Summary**, **Commits**, **Changes / Diff**, live **CI pipeline jobs**, and threaded
+  **Discussions** directly inside Lody (falling back to external browser links if the machine is
+  offline).
+- **Review & Merge Actions**: comment, reply to discussions, resolve/unresolve threads, **Approve /
+  Unapprove**, mark **Ready for review**, **Merge / Squash / Rebase**, **Close / Reopen**, and
+  delete the source branch from the MR tab or session Info Bar.
+- **Zero-manual-clone Managed Worktrees**: pick any accessible GitLab repository and base branch
+  directly in the New Chat project picker. Lody clones a shared bare repo on that machine and creates
+  an isolated worktree per session — injecting host-scoped credentials and custom CA certificates per
+  Git invocation without writing tokens into `.git/config`.
+- **Automatic branch discovery & badges**: GitLab-branded Open, Draft, Merged, and Closed MR badges
+  stay synced across the sidebar, session header, and project lists.
+- **Older self-hosted compatibility**: Lody uses GitLab GraphQL by default and automatically falls
+  back to REST API v4 when talking to older GitLab versions or restricted endpoints.
+
+## FAQ
+
+### Does Lody's cloud server need network access to my self-hosted GitLab?
+
+No. All GitLab API requests run directly on your own machine through the local Lody CLI daemon.
+Internal corporate GitLab instances behind a VPN or private network work without exposing them to
+the internet.
+
+### Where are my GitLab tokens stored?
+
+Tokens are stored only on the machine where the host is configured, inside
+`~/.lody/git-host-credentials.json` (`0600` file permissions). They are never written to workspace
+Loro documents and never uploaded to Lody Cloud. When you configure a remote machine from Desktop or
+Mobile settings, the token is sent over a sealed machine RPC channel and redacted from logs.
+
+### My Git remote uses an SSH alias from `~/.ssh/config`. Will Lody match it?
+
+Yes. Auto-discovery reads `~/.ssh/config` `Host` and `HostName` mappings automatically, and you can
+also add any custom alias under **SSH hosts** (or `--ssh-host` in the CLI) so remotes like
+`git@corp-gitlab:platform/team/app.git` resolve to your configured GitLab base URL.
+
+### What if my self-hosted GitLab uses a private corporate CA certificate?
+
+Provide the path to your PEM certificate bundle in the host's **CA certificate file** field (or pass
+`--ca-file /path/to/ca.pem` in `lody git-host add`). That CA bundle is applied cleanly to requests
+for that GitLab instance without disabling TLS verification globally.

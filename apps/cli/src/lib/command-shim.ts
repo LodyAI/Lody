@@ -295,3 +295,168 @@ export async function installCommandShim(
     : await writePath(bin, { env, home, platform, shell }, effectivePorts);
   return { status: 'installed', path: shimPath, binDir: bin, pathOnPath, pathModified };
 }
+
+export type CommandShimRemoval = {
+  /** `other-install`: a Lody shim that launches a different data directory's service. */
+  shim: { path: string; status: 'removed' | 'absent' | 'preserved' | 'other-install' };
+  /** Profile files (or the Windows user PATH) from which the installer's exact lines were removed. */
+  pathRemoved: string[];
+  /** PATH lines left in place because other commands still live in the directory. */
+  pathKept: { binDir: string; files: string[] } | null;
+};
+
+export type CommandShimRemovalPorts = {
+  removeWindowsPath: (directory: string) => Promise<boolean>;
+};
+
+const defaultRemovalPorts: CommandShimRemovalPorts = {
+  removeWindowsPath: async (directory) => {
+    const script = `
+$ErrorActionPreference = 'Stop'
+$directory = ${ps(directory)}
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if ($null -eq $key) { '0'; exit 0 }
+try {
+  $value = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  $paths = if ($value) { [string]$value -split ';' | Where-Object { $_ } } else { @() }
+  $kept = @($paths | Where-Object { -not [StringComparer]::OrdinalIgnoreCase.Equals($_, $directory) })
+  if ($kept.Count -ne @($paths).Count) {
+    $key.SetValue('Path', ($kept -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    '1'
+  } else { '0' }
+} finally {
+  $key.Dispose()
+}
+[Environment]::SetEnvironmentVariable('LODY_PATH_REFRESH', $null, 'User')
+`;
+    const result = await runCommandTextLegacy(
+      {
+        command: getWindowsPowerShellExecutable(),
+        args: [
+          '-NoProfile',
+          '-NonInteractive',
+          '-EncodedCommand',
+          Buffer.from(script, 'utf16le').toString('base64'),
+        ],
+        check: 'exit-0',
+        timeout: 15_000,
+      },
+      toShared()
+    );
+    return result.stdout.trim().startsWith('1');
+  },
+};
+
+const readOptional = async (file: string): Promise<string | null> => {
+  try {
+    return await fs.readFile(file, 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+};
+
+/** Where `installCommandShim` puts the shim for these options. */
+export function commandShimLocation(options: CommandShimOptions = {}): {
+  binDir: string;
+  path: string;
+} {
+  const env = options.env ?? process.env;
+  const home = options.home ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const binDir = env.XDG_BIN_HOME || path.join(home, '.local', 'bin');
+  return {
+    binDir,
+    path: platform === 'win32' ? path.win32.join(binDir, 'lody.cmd') : path.join(binDir, 'lody'),
+  };
+}
+
+/**
+ * Undo `installCommandShim`: remove this profile's shim and only the exact PATH lines the
+ * installer wrote. Ownership is the exact shim text for this service and data directory
+ * (as resolved, as spelled in LODY_DATA_DIR, or without a data line for the default
+ * profile); another profile's shim or an unmarked file stays. When other
+ * commands still live in the shim directory, its PATH lines stay too, so they keep working.
+ * The Windows user PATH entry is removed only when the installer recorded adding it.
+ */
+export async function removeCommandShim(
+  options: CommandShimOptions & {
+    /** This profile's fixed service entry; only a shim launching it is removed. */
+    service: string;
+    /** This profile's resolved data directory. */
+    dataDir: string;
+    /** True when this profile uses the default data directory (no LODY_DATA_DIR override). */
+    defaultDataDir: boolean;
+    windowsPathAdded?: boolean;
+  },
+  ports: Partial<CommandShimRemovalPorts> = {}
+): Promise<CommandShimRemoval> {
+  const env = options.env ?? process.env;
+  const home = options.home ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const effectivePorts = { ...defaultRemovalPorts, ...ports };
+  const { binDir, path: shimPath } = commandShimLocation(options);
+  const owned = new Set(
+    [
+      ...(options.defaultDataDir ? [undefined] : []),
+      options.dataDir,
+      ...(env.LODY_DATA_DIR ? [env.LODY_DATA_DIR] : []),
+    ].map((dataDir) => shimContents(options.service, platform, dataDir))
+  );
+  let status: CommandShimRemoval['shim']['status'] = 'absent';
+  const existing = await readOptional(shimPath).catch(() => '');
+  if (existing !== null && owned.has(existing)) {
+    await fs.rm(shimPath, { force: true });
+    status = 'removed';
+  } else if (existing !== null)
+    status = existing.includes(SHIM_MARKER) ? 'other-install' : 'preserved';
+
+  const candidates =
+    platform === 'win32'
+      ? []
+      : [
+          ...['.profile', '.bashrc', '.zshrc'].map((name) => ({
+            file: path.join(home, name),
+            lines: `${profileBlock(binDir, home)}\n`,
+            dropEmptyFile: false,
+          })),
+          {
+            file: path.join(home, '.config', 'fish', 'conf.d', 'lody.fish'),
+            lines: `${PATH_MARKER}\nfish_add_path -g ${shellQuote(binDir)}\n`,
+            dropEmptyFile: true,
+          },
+        ];
+  const edits: Array<{ file: string; content: string; next: string; dropEmptyFile: boolean }> = [];
+  for (const candidate of candidates) {
+    const content = await readOptional(candidate.file);
+    if (content === null) continue;
+    const exact = content.includes(candidate.lines) ? candidate.lines : candidate.lines.trimEnd();
+    if (!content.includes(exact)) continue;
+    edits.push({ ...candidate, content, next: content.replace(exact, '') });
+  }
+  const windowsPath = platform === 'win32' && options.windowsPathAdded === true;
+  if (edits.length === 0 && !windowsPath)
+    return { shim: { path: shimPath, status }, pathRemoved: [], pathKept: null };
+
+  const remaining = await fs.readdir(binDir).catch(() => []);
+  if (remaining.length > 0)
+    return {
+      shim: { path: shimPath, status },
+      pathRemoved: [],
+      pathKept: {
+        binDir,
+        files: windowsPath
+          ? ['user PATH', ...edits.map((edit) => edit.file)]
+          : edits.map((edit) => edit.file),
+      },
+    };
+  const pathRemoved: string[] = [];
+  for (const edit of edits) {
+    if (edit.dropEmptyFile && edit.next.trim() === '') await fs.rm(edit.file, { force: true });
+    else await fs.writeFile(edit.file, edit.next);
+    pathRemoved.push(edit.file);
+  }
+  if (windowsPath && (await effectivePorts.removeWindowsPath(binDir)))
+    pathRemoved.push('user PATH');
+  return { shim: { path: shimPath, status }, pathRemoved, pathKept: null };
+}

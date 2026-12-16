@@ -1,6 +1,7 @@
 import { parseDocument, stringify } from 'yaml';
 import { z } from 'zod';
 import { zipSync, strToU8 } from 'fflate';
+import { digest, originKey, type RecipeOrigin } from './model';
 const text = z.string().trim().min(1);
 const recommended = z
   .object({
@@ -61,17 +62,24 @@ export type Resource = {
   prompt: string;
   rolePath?: string;
 };
-export type Recipe = { title: string; source: string; fingerprint: string; resources: Resource[] };
-export function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, item: unknown) => {
-    if (item && typeof item === 'object' && !Array.isArray(item))
-      return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
-    return item;
-  });
-}
-export async function digest(value: unknown): Promise<string> {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical(value)));
-  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+export type Recipe = {
+  title: string;
+  /** The selected folder. Display only: it is not an identity. */
+  source: string;
+  /** What makes this the same shared workflow across revisions. */
+  origin: RecipeOrigin;
+  originKey: string;
+  description: string;
+  authors: string[];
+  /** Fingerprint of the exact resource set below. */
+  revision: string;
+  resources: Resource[];
+};
+
+/** Strip what a download URL varies by (case, trailing slash) and nothing else. */
+function normalizeSourceUrl(value: string): string {
+  const url = new URL(value);
+  return `${url.origin.toLowerCase()}${url.pathname.replace(/\/+$/, '')}`;
 }
 function resolve(base: string, relative: string): string {
   if (/^(\/|[a-z]+:)/i.test(relative) || relative.includes('\\'))
@@ -114,7 +122,7 @@ export async function parseRecipe(
     }
   });
   const unique = (values: string[]) => new Set(values).size === values.length;
-  const meta = z
+  const metaSchema = z
     .object({
       title: text,
       description: text,
@@ -136,8 +144,18 @@ export async function parseRecipe(
       license: text.optional(),
       resources: z.array(text).min(1).refine(unique).optional(),
     })
-    .strict()
-    .parse(yaml(frontmatter[1] ?? ''));
+    .strict();
+  let meta: z.infer<typeof metaSchema>;
+  try {
+    meta = metaSchema.parse(yaml(frontmatter[1] ?? ''));
+  } catch (error) {
+    const issue = error instanceof z.ZodError ? error.issues[0] : undefined;
+    throw Error(
+      issue
+        ? `Invalid recipe README: ${issue.path.join('.') || 'metadata'} ${issue.message}`
+        : 'Invalid recipe README'
+    );
+  }
   if (!meta.resources) throw Error('This instructional recipe has no importable resources');
   const resources: Resource[] = [];
   const promptSlugs = new Set<string>();
@@ -172,7 +190,24 @@ export async function parseRecipe(
       !resources.some((other) => other.path === r.rolePath && other.definition.kind === 'role')
     )
       throw Error('Schedule Role must be included in recipe');
-  return { title: meta.title, source, resources, fingerprint: await digest(resources) };
+  const origin: RecipeOrigin = meta.source
+    ? { kind: 'declared-source', url: normalizeSourceUrl(meta.source) }
+    : {
+        kind: 'folder-entry',
+        folder: source,
+        title: meta.title,
+        authors: meta.authors.map((author) => author.name).sort((a, b) => a.localeCompare(b)),
+      };
+  return {
+    title: meta.title,
+    source,
+    description: meta.description,
+    authors: meta.authors.map((author) => author.name),
+    origin,
+    originKey: await originKey(origin),
+    resources,
+    revision: await digest(resources),
+  };
 }
 export function recipeZip(title: string, author: string, resources: Resource[]): Uint8Array {
   if (!title.trim() || !author.trim() || resources.length === 0)

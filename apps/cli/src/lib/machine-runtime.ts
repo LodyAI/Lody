@@ -1,6 +1,6 @@
 import { isPluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import { daemonLossProbeEnabled } from './e2ee/client-loss-observer';
-import { e2eeFeatureTarget, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
+import { e2eeFeatureTarget, e2eeRpcPolicy, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
 import { ENCRYPTED_ORDINARY_HANDLER_WRITES } from '@lody/loro-streams-rpc';
 import type { EncryptedFeatureContext } from './e2ee/feature-rpc';
 import {
@@ -56,10 +56,17 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
-    // Sorbet's credential and Provider stores are the owner's: every method,
-    // read or write, needs the verified signer context.
-    if (request.method.startsWith('sorbet/') && !context)
+    // Sorbet's credential/Provider stores and machine Git host stores are the
+    // owner's: every method, read or write, needs the verified signer context.
+    if (
+      (request.method.startsWith('sorbet/') || request.method === 'machine/git-host-control') &&
+      !context
+    )
       throw new Error('e2ee_feature_unavailable');
+    // Owner-only policy entries must execute as this machine's own membership. The
+    // receiver already refuses members fast; this is the last gate before side effects.
+    if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
+      throw new Error('Verified machine owner required');
     const config = this.options.handlerConfig;
     if (
       !config.encryptedWorkspace ||
@@ -158,6 +165,11 @@ export class MachineRuntime {
       if (!context?.authority || context.authority.signal.aborted || !context.authority.isCurrent())
         throw new Error('e2ee_feature_unavailable');
       return this.requireHandler().handleEncryptedAcpInteraction(request, context);
+    }
+    if (request.method === 'machine/agent-config') {
+      if (!context?.authority || context.authority.signal.aborted || !context.authority.isCurrent())
+        throw new Error('e2ee_feature_unavailable');
+      return this.requireHandler().handleEncryptedAgentConfig(request, context);
     }
     // This ingress ends in the local dispatcher but arrives from another
     // device, so account memory providers stay with the local channel.
@@ -258,13 +270,10 @@ export class MachineRuntime {
     await traceAsync(this.options.logger, 'startup.dispatch_watcher', undefined, async () =>
       this.handler!.startSessionDispatchWatcher()
     );
-    // Run stale-status reset AFTER bootstrapOwnedSessions (inside startSessionDispatchWatcher)
-    // has loaded session docs into the sessions map. Running before that point reads an empty
-    // list and resets nothing.
+    // Must run after bootstrapOwnedSessions loaded the sessions map; before it the reset sees an empty list.
     void this.handler.resetMachineDisconnectedSessionsToIdle();
-    // Recover desktop local-transport backfill tasks dropped by a prior CLI
-    // restart (blobs still on disk = pending). Non-blocking; must not stall init.
-    // No-ops until the remote bridge enables backfill (local-first gating).
+    // Recover backfill tasks dropped by a prior CLI restart (blobs still on disk = pending).
+    // Non-blocking; no-ops until the remote bridge enables backfill (local-first gating).
     void this.handler.scanAndBackfillLocalSessionFiles();
     this.options.logger.debug('Machine runtime initialized');
 
@@ -324,21 +333,16 @@ export class MachineRuntime {
   }
 
   private async attachRemoteBridgeInner(): Promise<void> {
-    // The fleet re-runs attachAllowedRuntimes on every workspace-list tick;
-    // once attached, skip the work instead of repeating it per tick. Checked
-    // inside the queued body so it observes every earlier transition.
+    // The fleet re-runs this on every workspace-list tick; checked inside the queued body so it observes every earlier transition.
     if (this.remoteBridgeAttached) {
       return;
     }
     const handler = this.requireHandler();
     this.activateRemoteServices(handler);
-    // Dual-author: the CLI only uploads its own authored ops, so attach does
-    // not gate on a full meta catch-up — background room recovery converges.
+    // Dual-author: the CLI only uploads its own ops, so no meta catch-up gate — room recovery converges.
     await this.options.workspaceDocument.attachRemoteStreamsTransport();
     this.remoteBridgeAttached = true;
-    // Backfill enable flips its authorization flag synchronously (inside this
-    // queued body); the scan itself is background work driven by cloud
-    // reachability, decoupled from the attach transition.
+    // The enable flag flips synchronously here; the scan is background work driven by cloud reachability.
     void handler.enableRemoteBackfillAndScan().catch((error: unknown) => {
       this.options.logger.debug(
         `Remote backfill scan failed after bridge attach: ${
@@ -366,9 +370,7 @@ export class MachineRuntime {
   }
 
   async handleRemoteAccessRevoked(): Promise<void> {
-    // Serialized behind any in-flight attach; disableRemoteBackfill bumps the
-    // backfill authorization generation, so uploads started by a preceding
-    // attach abort instead of adopting revoked output (S5 撤权不上传).
+    // Serialized behind any in-flight attach; disableRemoteBackfill bumps the authorization generation, so uploads started by a preceding attach abort instead of adopting revoked output (S5 撤权不上传).
     await this.runBridgeTransition(async () => {
       this.remoteBridgeAttached = false;
       const handler = this.requireHandler();
@@ -569,7 +571,6 @@ export class MachineRuntime {
       gcManager.evictIdleForWasmPressure()
     );
 
-    // Wire up memory pressure eviction now that GC manager is ready
     handler.setEvictForMemoryPressure(async (excludeSessionId) => {
       if (this.gcManager) {
         return await this.gcManager.evictForMemoryPressure(excludeSessionId);

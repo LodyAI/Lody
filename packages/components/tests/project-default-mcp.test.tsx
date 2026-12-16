@@ -20,6 +20,7 @@ import {
   machineFlockKeys,
   resolveSessionConversationConfig,
   workspaceFlockKeys,
+  type AgentConfigMeta,
   type LocalProjectId,
   type MachineId,
   type McpServerId,
@@ -246,6 +247,7 @@ function appendMcpTurn(
 /** Renders the composer hook and records the selection of EVERY render. */
 function renderSelection(props: {
   persistedIds?: readonly McpServerId[];
+  agent?: Pick<AgentConfigMeta, 'cliType' | 'agentType'>;
   existingSession?: boolean;
   scopeKey?: string;
   defaultsTarget?: SessionMcpDefaultsTarget;
@@ -257,6 +259,7 @@ function renderSelection(props: {
   function Probe(current: typeof props) {
     latest = useSessionMcpSelection(current.persistedIds, {
       existingSession: current.existingSession,
+      agent: current.agent,
       scopeKey: current.scopeKey,
       defaultsTarget: current.defaultsTarget,
     });
@@ -297,6 +300,49 @@ function renderSelection(props: {
 }
 
 describe('composer MCP selection', () => {
+  it('lets Antigravity clear workspace MCPs for one conversation and keeps project defaults intact', async () => {
+    const workspace = createWorkspace('workspace-1', [
+      ...catalogRows(),
+      [workspaceFlockKeys.projectMcpDefault(keyOf(projectA)), { ids: ['files', 'search'] }],
+    ]);
+    store.set(runtimeAtom, workspace.runtime);
+    workspace.open();
+    const defaultsTarget = { project: projectA, machineId: 'machine-1' };
+    const agent = { cliType: 'builtin', agentType: 'antigravity' } as const;
+    const view = renderSelection({ agent, scopeKey: 'draft', defaultsTarget });
+    await settle();
+    expect(view.current().selectedIds).toEqual(['files', 'search']);
+    expect(view.current().menu?.disableAll?.active).toBe(false);
+    act(() => view.current().menu!.disableAll!.onSelect());
+    const dispatch = vi.fn(async (_ids: readonly McpServerId[]) => true);
+    await act(async () => {
+      await view.current().send('new-session', undefined, dispatch, vi.fn());
+    });
+    expect(dispatch).toHaveBeenCalledWith([]);
+    expect(view.current().menu?.disableAll?.active).toBe(true);
+    expect(workspace.rowOf(workspaceFlockKeys.projectMcpDefault(keyOf(projectA)))).toEqual({
+      ids: ['files', 'search'],
+    });
+    view.render({ agent, defaultsTarget, scopeKey: 'other' });
+    expect(view.current().selectedIds).toEqual(['files', 'search']);
+    const existing = {
+      defaultsTarget,
+      scopeKey: 'existing',
+      existingSession: true,
+      persistedIds: ['db' as McpServerId],
+    };
+    view.render({ ...existing, agent: { cliType: 'builtin', agentType: 'codex' } });
+    expect(view.current().menu?.disableAll).toBeUndefined();
+    view.render({ ...existing, agent: { cliType: 'custom', agentType: 'antigravity' } });
+    expect(view.current().menu?.disableAll).toBeUndefined();
+    view.render({ ...existing, agent });
+    expect(view.current().selectedIds).toEqual(['db']);
+    act(() => view.current().menu!.disableAll!.onSelect());
+    expect(view.current().selectedIds).toEqual([]);
+    act(() => view.current().menu!.onSelectedIdsChange(['files' as McpServerId]));
+    expect(view.current().selectedIds).toEqual(['files']);
+  });
+
   it.each([false, true])('local mode waits only for its document (empty=%s)', async (empty) => {
     const workspace = createWorkspace('workspace-1', empty ? [] : catalogRows());
     store.set(runtimeAtom, workspace.runtime);
@@ -686,6 +732,7 @@ describe('project Default MCP tab', () => {
     kind: 'local',
     currentUserId: 'user-1',
     machineOwnerUserId: 'user-1',
+    workspaceMode: 'plaintext',
   };
 
   const renderTab = (
@@ -885,6 +932,7 @@ describe('per-machine default MCP selection', () => {
       kind: 'local',
       currentUserId: 'user-1',
       machineOwnerUserId: 'user-1',
+      workspaceMode: 'plaintext',
     };
     act(() =>
       root.render(

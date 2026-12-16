@@ -6,7 +6,7 @@
  */
 
 import http from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
@@ -29,7 +29,7 @@ import {
   rootSessionScope,
   setRootWireSession,
 } from '@lody/shared/agent-domain';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
   MCP_HTTP_MACHINE_ID_HEADER,
@@ -45,7 +45,16 @@ import {
   type AgentClientOptions,
   type NativeAgentWork,
 } from '../../agent-client';
-import { getSubmissionOutcomeFromError } from '../../runtime/session-runtime';
+import {
+  AgentPromptRejectedBeforeInsertError,
+  getSubmissionOutcomeFromError,
+} from '../../runtime/session-runtime';
+import {
+  getACPErrorUserMessage,
+  mapACPErrorToFailureReason,
+  parseACPError,
+} from '../../../session/acp-error-classification';
+import { formatErrorMessage } from '../../../utils/format-error';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
@@ -58,9 +67,19 @@ import {
 import { assembleV2SessionPorts } from './v2-driver';
 import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
+  V2_LEGACY_DIFFS_META_KEY,
   projectEntityTransitionsToLegacyNotifications,
   toLegacyRequestPermission,
 } from './v2-legacy-compat';
+import { composeTestSessionDoc } from '../../../../tests/session-doc-fixture';
+import { handleACPUpdateMessage, type AcpAgentEditEvidence } from '../../../lib/acp/history';
+import {
+  mergePendingDiffStoreEvents,
+  pendingEventsFromAgentEditEvidenceBatch,
+} from '../../../lib/code-collab/code-collab-v2-diff-evidence';
+import { CodeCollabV2DiffStore } from '../../../lib/code-collab/code-collab-v2-diff-store';
+import { SessionDocument } from '../../../lib/loro/doc';
+import { createSessionBackend } from '../../../session/session-backend';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -319,6 +338,182 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       }
     );
   });
+
+  it.each([
+    [1, 'startup'],
+    [2, 'startup'],
+    [1, 'empty'],
+    [2, 'empty'],
+    [1, 'omitted'],
+    [2, 'omitted'],
+    [1, 'switch'],
+    [2, 'switch'],
+  ] as const)(
+    'fences queued ACP v%s %s config notifications against newer RPC results without blocking',
+    async (version, step) => {
+      const sessionId = 'queued-config';
+      const option = (currentValue: string) => ({
+        type: 'select' as const,
+        name: 'Thought level',
+        currentValue,
+        options: ['low', 'high', 'xhigh'].map((value) => ({ name: value, value })),
+      });
+      const wireOptions = (level: string) => [
+        version === 1
+          ? { id: 'thought_level', ...option(level) }
+          : { configId: 'thought_level', ...option(level) },
+      ];
+      const sendUpdate = async (
+        client: v1.AgentConnection['client'] | v2.AgentConnection['client'],
+        update: Record<string, unknown>
+      ) => {
+        if (version === 1) {
+          await (client as v1.AgentConnection['client']).notify(v1.methods.client.session.update, {
+            sessionId,
+            update: update as v1.SessionUpdate,
+          });
+        } else {
+          await (client as v2.AgentConnection['client']).notify(v2.methods.client.session.update, {
+            sessionId,
+            update: update as v2.SessionUpdate,
+          });
+        }
+      };
+      const sendQueuedStale = async (
+        client: v1.AgentConnection['client'] | v2.AgentConnection['client']
+      ) => {
+        await sendUpdate(client, {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [],
+        });
+        await sendUpdate(client, {
+          sessionUpdate: 'config_option_update',
+          configOptions: wireOptions('high'),
+        });
+      };
+      const newResponse = () =>
+        step === 'omitted'
+          ? { sessionId }
+          : {
+              sessionId,
+              configOptions:
+                step === 'empty' ? [] : wireOptions(step === 'startup' ? 'xhigh' : 'high'),
+            };
+      const agent =
+        version === 1
+          ? v1
+              .agent({ name: 'test' })
+              .onRequest(v1.methods.agent.initialize, async () => ({
+                protocolVersion: 1,
+                agentCapabilities: {},
+              }))
+              .onRequest(v1.methods.agent.session.new, async ({ client }) => {
+                if (step !== 'switch') await sendQueuedStale(client);
+                return newResponse() as v1.NewSessionResponse;
+              })
+              .onRequest(v1.methods.agent.session.setConfigOption, async ({ client }) => {
+                await sendQueuedStale(client);
+                return { configOptions: wireOptions('xhigh') } as v1.SetSessionConfigOptionResponse;
+              })
+          : v2
+              .agent({ name: 'test' })
+              .onRequest(v2.methods.agent.initialize, async () => ({
+                protocolVersion: 2,
+                info: { name: 'test', version: '2' },
+                capabilities: { session: {} },
+              }))
+              .onRequest(v2.methods.agent.session.new, async ({ client }) => {
+                if (step !== 'switch') await sendQueuedStale(client);
+                return newResponse() as v2.NewSessionResponse;
+              })
+              .onRequest(v2.methods.agent.session.setConfigOption, async ({ client }) => {
+                await sendQueuedStale(client);
+                return { configOptions: wireOptions('xhigh') } as v2.SetSessionConfigOptionResponse;
+              });
+
+      const observedLevels: string[] = [];
+      let sentinelSeen = createDeferred();
+      await withTestClient<v1.AgentConnection | v2.AgentConnection>(
+        agent,
+        {
+          sessionId: 'test-queued' as SessionId,
+          onUpdateMessage: (msg) => {
+            if (msg.update.sessionUpdate === 'config_option_update') {
+              const thought = msg.update.configOptions.find((item) => item.id === 'thought_level');
+              if (thought?.type === 'select') observedLevels.push(thought.currentValue);
+            }
+            if (
+              msg.update.sessionUpdate === 'available_commands_update' &&
+              msg.update.availableCommands.some((cmd) => cmd.name === 'sentinel')
+            ) {
+              sentinelSeen.resolve();
+            }
+          },
+        },
+        async ({ client, clientStream, agentConn }) => {
+          const sendSentinel = async () => {
+            sentinelSeen = createDeferred();
+            await sendUpdate(agentConn.client, {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [
+                version === 1
+                  ? { name: 'sentinel', description: 'sentinel' }
+                  : { type: 'command', name: 'sentinel', description: 'sentinel' },
+              ],
+            });
+            await sentinelSeen.promise;
+          };
+
+          const start = () => client.startSession(clientStream, '/workspace');
+          if (step === 'switch') await start();
+
+          const gate = createDeferred();
+          vi.spyOn(client['sessionRuntime'], 'awaitSteerBarrier').mockImplementationOnce(
+            () => gate.promise
+          );
+
+          if (step === 'switch') {
+            await client.setSessionConfigOption(
+              sessionId as ACPSessionId,
+              'thought_level',
+              'xhigh'
+            );
+          } else {
+            await start();
+          }
+          expect(client.getProtocolVersion()).toBe(version);
+          if (step === 'empty') expect(client.getConfigOptions()).toEqual([]);
+          else if (step !== 'omitted') {
+            expect(client.getConfigOptions()[0]?.currentValue).toBe('xhigh');
+          }
+
+          gate.resolve();
+          await sendSentinel();
+
+          if (step === 'empty') {
+            expect(client.getConfigOptions()).toEqual([]);
+            expect(observedLevels).toEqual([]);
+          } else if (step === 'omitted') {
+            expect(client.getConfigOptions()[0]?.currentValue).toBe('high');
+            expect(observedLevels).toEqual(['high']);
+          } else {
+            expect(client.getConfigOptions()[0]?.currentValue).toBe('xhigh');
+            expect(observedLevels).toEqual([]);
+          }
+
+          if (step === 'switch') {
+            await sendUpdate(agentConn.client, {
+              sessionUpdate: 'config_option_update',
+              configOptions: wireOptions('low'),
+            });
+            await sendSentinel();
+            expect(client.getConfigOptions()[0]?.currentValue).toBe('low');
+            expect(observedLevels).toEqual(['low']);
+          }
+        }
+      );
+    }
+  );
 
   it('downgrades to V1 in 1 RTT against v1.agent(), preserves V1 fs capabilities, and caches V1 for subsequent connects', async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'acp-v1-downgrade-'));
@@ -778,6 +973,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
     const nativeWorkLog: NativeAgentWork[] = [];
+    const subagentRunningObserved = createDeferred<void>();
     await withTestClient(
       v2StreamingAgent,
       {
@@ -789,7 +985,10 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         },
         onNativeWorkChanged: (w) => {
           nativeWorkLog.push(w);
-          if (w === 'running') runningObserved.resolve();
+          if (w === 'running') {
+            if (nativeWorkLog.length === 1) runningObserved.resolve();
+            else subagentRunningObserved.resolve();
+          }
           if (w === null) idleClearedObserved.resolve();
         },
         onRequestPermission: async () => {
@@ -847,10 +1046,24 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(client.getNativeWork()).toBe('background');
         await agentConn.client.notify(v2.methods.client.session.update, {
           sessionId: 'v2-live',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [
+              { type: 'terminal', terminalId: 'bg-term-1' },
+              { type: 'subagent', sessionId: 'child-sess-1' },
+            ],
+          },
+        });
+        await subagentRunningObserved.promise;
+        expect(client.getNativeWork()).toBe('running');
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-live',
           update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
         });
         await idleClearedObserved.promise;
-        expect(nativeWorkLog).toEqual(['running', 'background', null]);
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', null]);
 
         /** Pre-insertion auth refusal (`-32000`) raises `AcpAuthenticationRequiredError` with verdict. */
         promptErrorMode = 'require_auth';
@@ -869,6 +1082,78 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         expect(authOutcomes).toEqual([
           expect.objectContaining({ status: 'rejected_before_insert', code: -32000 }),
         ]);
+
+        promptErrorMode = 'refuse_steer';
+        const caughtInvalidRequest = await client
+          .prompt('v2-live' as ACPSessionId, [{ type: 'text', text: 'overlapped prompt' }])
+          .catch((e: unknown) => e);
+        expect(caughtInvalidRequest).toBeInstanceOf(AgentPromptRejectedBeforeInsertError);
+        const parsedInvalidRequest = parseACPError(caughtInvalidRequest);
+        expect(parsedInvalidRequest).toMatchObject({
+          code: -32600,
+          message: 'Turn just closed before steer arrived',
+        });
+        expect(getACPErrorUserMessage(parsedInvalidRequest!)).toBe(
+          'Turn just closed before steer arrived'
+        );
+        expect(mapACPErrorToFailureReason(parsedInvalidRequest!)).toBe('acp_invalid_request');
+        expect(formatErrorMessage(caughtInvalidRequest)).toBe(
+          'Turn just closed before steer arrived'
+        );
+      }
+    );
+  });
+
+  it('settles V2 prompt and updates getNativeWork even when onNativeWorkChanged throws on root state_update', async () => {
+    const turnInserted = createDeferred<void>();
+    const agent = v2
+      .agent({ name: 'v2-callback-throw', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-callback-throw', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-throw-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-throw-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'lody-v2-callback-throw' as SessionId,
+        onNativeWorkChanged: (work) => {
+          if (work === 'background') {
+            throw new Error('native work listener failure');
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const promptPromise = client.prompt(
+          'v2-throw-sess' as ACPSessionId,
+          [{ type: 'text', text: 'run' }],
+          {
+            onSubmissionOutcome: (outcome) => {
+              if (outcome.status === 'inserted') turnInserted.resolve();
+            },
+          }
+        );
+        await turnInserted.promise;
+
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-throw-sess',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'bg-1' }],
+          },
+        });
+
+        const result = await promptPromise;
+        expect(result?.stopReason).toBe('end_turn');
+        expect(client.getNativeWork()).toBe('background');
       }
     );
   });
@@ -1216,7 +1501,64 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     setRootWireSession(store, asAgentWireSessionId('v2-unit-1'));
     const transitions = domainDiffEvents.map((ev) => applyDomainEventToEntityStore(store, ev));
     const legacyProjected = projectEntityTransitionsToLegacyNotifications(transitions, 'v2-unit-1');
-    expect(legacyProjected).toEqual([
+    // A patch has no full file text: the legacy projection must not turn it (or
+    // the empty change placeholders) into a whole-file diff. The completed tool
+    // result's exact details.oldText/newText is the only safe source.
+    expect(legacyProjected).toHaveLength(1);
+    expect(legacyProjected[0]?.update).toMatchObject({
+      sessionUpdate: 'tool_call',
+      _meta: {
+        [V2_LEGACY_DIFFS_META_KEY]: [
+          {
+            kind: 'git_patch',
+            patch: 'diff --git a/src/a.ts b/src/a.ts',
+            changes: [
+              { type: 'create', path: 'src/a.ts', newText: '' },
+              { type: 'modify', path: 'src/b.ts', oldText: '', newText: '' },
+            ],
+          },
+        ],
+      },
+    });
+    expect(legacyProjected[0]?.update).not.toHaveProperty('content');
+  });
+
+  it('projects exact edit details to a legacy diff instead of the v2 git patch', () => {
+    const scope = rootSessionScope(asAgentWireSessionId('v2-unit-exact-diff'));
+    const update: v2.UpdateSessionNotification = {
+      sessionId: 'v2-unit-exact-diff',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-exact-diff',
+        title: 'Edit src/a.ts',
+        content: [
+          {
+            type: 'diff',
+            changes: [{ operation: 'modify', path: 'src/a.ts' }],
+            patch: { format: 'git', text: 'diff --git a/src/a.ts b/src/a.ts' },
+          },
+        ],
+        rawOutput: {
+          details: {
+            path: 'src/a.ts',
+            absolutePath: 'src/a.ts',
+            oldText: 'before\n',
+            newText: 'after\n',
+          },
+        },
+      },
+    };
+
+    const events = mapV2SessionNotification(update, () => scope);
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId('v2-unit-exact-diff'));
+    const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
+    const projected = projectEntityTransitionsToLegacyNotifications(
+      transitions,
+      'v2-unit-exact-diff'
+    );
+
+    expect(projected).toEqual([
       expect.objectContaining({
         update: expect.objectContaining({
           sessionUpdate: 'tool_call',
@@ -1224,14 +1566,65 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
             {
               type: 'diff',
               path: 'src/a.ts',
-              oldText: null,
-              newText: 'diff --git a/src/a.ts b/src/a.ts',
+              oldText: 'before\n',
+              newText: 'after\n',
             },
+          ],
+        }),
+      }),
+    ]);
+    expect(
+      (projected[0]?.update as { _meta?: Record<string, unknown> })?._meta?.[
+        V2_LEGACY_DIFFS_META_KEY
+      ]
+    ).toBeUndefined();
+  });
+
+  it('projects exact write details with a null pre-image as a create diff', () => {
+    const scope = rootSessionScope(asAgentWireSessionId('v2-unit-exact-create'));
+    const update: v2.UpdateSessionNotification = {
+      sessionId: 'v2-unit-exact-create',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-exact-create',
+        title: 'Write src/new.ts',
+        content: [
+          {
+            type: 'diff',
+            changes: [{ operation: 'add', path: 'src/new.ts' }],
+            patch: { format: 'git', text: 'diff --git a/src/new.ts b/src/new.ts' },
+          },
+        ],
+        rawOutput: {
+          details: {
+            path: 'src/new.ts',
+            absolutePath: 'src/new.ts',
+            oldText: null,
+            newText: 'export const value = 1;\n',
+          },
+        },
+      },
+    };
+
+    const events = mapV2SessionNotification(update, () => scope);
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId('v2-unit-exact-create'));
+    const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
+    const projected = projectEntityTransitionsToLegacyNotifications(
+      transitions,
+      'v2-unit-exact-create'
+    );
+
+    expect(projected).toEqual([
+      expect.objectContaining({
+        update: expect.objectContaining({
+          sessionUpdate: 'tool_call',
+          content: [
             {
               type: 'diff',
-              path: 'src/b.ts',
-              oldText: '',
-              newText: '',
+              path: 'src/new.ts',
+              oldText: null,
+              newText: 'export const value = 1;\n',
             },
           ],
         }),
@@ -1809,10 +2202,11 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     );
   });
 
-  it('preserves V2 request_permission toolCall content, locations, and tool name in legacy projection', () => {
+  it('preserves V2 request_permission locations, description, and tool name without fabricating file text from a patch', () => {
     const legacy = toLegacyRequestPermission('req-perm-1', {
       sessionId: 'v2-sess',
       title: 'Edit file',
+      description: 'Apply schema migration outside workspace root',
       subject: {
         type: 'tool_call',
         toolCall: {
@@ -1839,18 +2233,513 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       title: 'Edit file',
       kind: 'edit',
       locations: [{ path: '/repo/src/app.ts', line: 42 }],
-      content: [
-        {
-          type: 'diff',
-          path: '/repo/src/app.ts',
-          oldText: '',
-          newText: '@@ -1 +1 @@\n-old\n+new\n',
-        },
-      ],
       _meta: {
         'ai.lody/tool_name': 'Edit',
         lody: { toolName: 'Edit' },
       },
     });
+    // The patch has no full before/after text, so it cannot become a legacy
+    // diff block; the permission card keeps locations and reason instead.
+    expect(legacy.toolCall).not.toHaveProperty('content');
+    expect(legacy._meta).toEqual({
+      permission: { description: 'Apply schema migration outside workspace root' },
+    });
+  });
+
+  it('suppresses duplicate message_snapshot transitions when message_upserted repeats streamed delta text', () => {
+    const store = createAcpEntityStore();
+    const wireId = asAgentWireSessionId('v2-sess-dedup');
+    setRootWireSession(store, wireId);
+    const scope = resolveEntitySessionScope(store, wireId);
+
+    const first = applyDomainEventToEntityStore(store, {
+      kind: 'message_chunk',
+      scope,
+      role: 'assistant',
+      phase: 'message',
+      messageId: 'msg-1',
+      block: { type: 'text', text: 'Hello ' },
+    });
+    const second = applyDomainEventToEntityStore(store, {
+      kind: 'message_chunk',
+      scope,
+      role: 'assistant',
+      phase: 'message',
+      messageId: 'msg-1',
+      block: { type: 'text', text: 'world' },
+    });
+    const duplicateUpsert = applyDomainEventToEntityStore(store, {
+      kind: 'message_upserted',
+      scope,
+      messageId: 'msg-1',
+      role: 'assistant',
+      phase: 'message',
+      content: [{ type: 'text', text: 'Hello world' }],
+    });
+
+    const notifications = projectEntityTransitionsToLegacyNotifications(
+      [first, second, duplicateUpsert],
+      'v2-sess-dedup'
+    );
+    const history = applyNotificationOnHistory([], notifications);
+    expect(duplicateUpsert).toEqual({ kind: 'none' });
+    expect(history).toMatchObject([
+      {
+        role: 'assistant',
+        items: [{ type: 'text', text: 'Hello world' }],
+      },
+    ]);
+  });
+
+  it('treats an idle background subagent that only retains a background terminal as background native work, while keeping running nested subagents as running', async () => {
+    const v2Agent = v2
+      .agent({ name: 'v2-subagent-bg', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-subagent-bg', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({
+        sessionId: 'v2-root',
+      }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'u-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    const nativeWorkLog: NativeAgentWork[] = [];
+    const waiters: Array<{
+      expected: NativeAgentWork;
+      deferred: ReturnType<typeof createDeferred<void>>;
+    }> = [];
+    const waitForWork = (expected: NativeAgentWork) => {
+      const deferred = createDeferred<void>();
+      waiters.push({ expected, deferred });
+      return deferred.promise;
+    };
+
+    await withTestClient(
+      v2Agent,
+      {
+        sessionId: 'lody-v2-subagent-bg' as SessionId,
+        onNativeWorkChanged: (work) => {
+          nativeWorkLog.push(work);
+          const next = waiters[0];
+          if (next && next.expected === work) {
+            waiters.shift();
+            next.deferred.resolve();
+          }
+        },
+      },
+      async ({ client, clientStream, agentConn }) => {
+        await client.startSession(clientStream, '/workspace');
+
+        const childRunning = waitForWork('running');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'child-1',
+            title: 'Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [{ type: 'subagent', sessionId: 'child-1' }],
+          },
+        });
+        await childRunning;
+        expect(client.getNativeWork()).toBe('running');
+
+        const childIdleWithTerminal = waitForWork('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            background: [{ type: 'terminal', terminalId: 'dev-server-1' }],
+          },
+        });
+        await childIdleWithTerminal;
+        expect(client.getNativeWork()).toBe('background');
+
+        const grandchildRunning = waitForWork('running');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'grandchild-1',
+            title: 'Nested Worker',
+            state: { state: 'running', background: [] },
+          },
+        });
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            background: [{ type: 'subagent', sessionId: 'grandchild-1' }],
+          },
+        });
+        await grandchildRunning;
+        expect(client.getNativeWork()).toBe('running');
+
+        const grandchildIdleWithTerminal = waitForWork('background');
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'child-1',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'grandchild-1',
+            state: {
+              state: 'idle',
+              stopReason: 'end_turn',
+              background: [{ type: 'terminal', terminalId: 'dev-server-2' }],
+            },
+          },
+        });
+        await grandchildIdleWithTerminal;
+        expect(client.getNativeWork()).toBe('background');
+
+        const cleared = waitForWork(null);
+        await agentConn.client.notify(v2.methods.client.session.update, {
+          sessionId: 'v2-root',
+          update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
+        });
+        await cleared;
+        expect(nativeWorkLog).toEqual(['running', 'background', 'running', 'background', null]);
+      }
+    );
+  });
+
+  it('E2E: persists accurate per-turn diffs from ACP v2 git_patch (Codex, Claude Write, subagent) over duplex streams into LoroDoc + CodeCollabV2DiffStore with zero history leakage', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'lody-v2-git-patch-e2e-'));
+    const workspaceRoot = path.join(tmpDir, 'workspace');
+    const dbPath = path.join(tmpDir, 'diff-store.sqlite3');
+    const diffStore = new CodeCollabV2DiffStore('ws-v2-git-patch-e2e', { dbPath });
+    try {
+      await mkdir(workspaceRoot, { recursive: true });
+      const notesFile = path.join(workspaceRoot, 'notes.md');
+      const createdFile = path.join(workspaceRoot, 'created.ts');
+      const deletedFile = path.join(workspaceRoot, 'obsolete.ts');
+      const oldRenamedFile = path.join(workspaceRoot, 'old-name.ts');
+      const newRenamedFile = path.join(workspaceRoot, 'new-name.ts');
+      const claudeFile = path.join(workspaceRoot, 'claude-write.ts');
+      const subFile = path.join(workspaceRoot, 'sub.ts');
+
+      const finalNotesText = [
+        '# Title',
+        'line 2 updated',
+        'line 3',
+        'line 4',
+        'line 5',
+        'line 6',
+        'line 7 updated',
+        'line 8',
+        '',
+      ].join('\n');
+      await writeFile(notesFile, finalNotesText, 'utf8');
+      await writeFile(createdFile, 'export const created = true;\n', 'utf8');
+      await writeFile(newRenamedFile, 'export const renamed = 1;\n', 'utf8');
+      await writeFile(claudeFile, 'export const claude = 2;\n', 'utf8');
+      await writeFile(subFile, 'export const fromSub = 2;\n', 'utf8');
+
+      const multiHunkPatch = [
+        `diff --git ${notesFile} ${notesFile}`,
+        `--- ${notesFile}`,
+        `+++ ${notesFile}`,
+        '@@ -1,3 +1,3 @@',
+        ' # Title',
+        '-line 2 original',
+        '+line 2 updated',
+        ' line 3',
+        '@@ -6,3 +6,3 @@',
+        ' line 6',
+        '-line 7 original',
+        '+line 7 updated',
+        ' line 8',
+        '',
+      ].join('\n');
+      const addPatch = [
+        `diff --git ${createdFile} ${createdFile}`,
+        'new file mode 100644',
+        '--- /dev/null',
+        `+++ ${createdFile}`,
+        '@@ -0,0 +1 @@',
+        '+export const created = true;',
+        '',
+      ].join('\n');
+      const deletePatch = [
+        `diff --git ${deletedFile} ${deletedFile}`,
+        'deleted file mode 100644',
+        `--- ${deletedFile}`,
+        '+++ /dev/null',
+        '@@ -1,2 +0,0 @@',
+        '-const oldOne = 1;',
+        '-const oldTwo = 2;',
+        '',
+      ].join('\n');
+      const renamePatch = [
+        `diff --git ${oldRenamedFile} ${newRenamedFile}`,
+        'similarity index 100%',
+        `rename from ${oldRenamedFile}`,
+        `rename to ${newRenamedFile}`,
+        '',
+      ].join('\n');
+      const claudeWritePatch = [
+        `diff --git ${claudeFile} ${claudeFile}`,
+        `--- ${claudeFile}`,
+        `+++ ${claudeFile}`,
+        '@@ -1 +1 @@',
+        '-export const claude = 1;',
+        '+export const claude = 2;',
+        '',
+      ].join('\n');
+      const subPatch = [
+        `diff --git ${subFile} ${subFile}`,
+        `--- ${subFile}`,
+        `+++ ${subFile}`,
+        '@@ -1 +1 @@',
+        '-export const fromSub = 1;',
+        '+export const fromSub = 2;',
+        '',
+      ].join('\n');
+
+      const sessionDoc = new SessionDocument({} as never, 'sess-v2-e2e' as SessionId);
+      const loroDoc = composeTestSessionDoc(sessionDoc);
+      const backend = await createSessionBackend(sessionDoc, { historyBackend: 'loro' });
+
+      const collectedEdits: AcpAgentEditEvidence[] = [];
+      const subagentOwners: Array<string | undefined> = [];
+      let historyQueue = Promise.resolve();
+
+      const agent = v2
+        .agent({ name: 'v2-diff-agent', version: '1.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'v2-diff-agent', version: '1.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-diff-sess' }))
+        .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+          queueMicrotask(() => {
+            void (async () => {
+              // 1. Codex-style multi-file git_patch (in_progress -> bare completed)
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'codex-fc-1',
+                  title: 'Editing files',
+                  kind: 'edit',
+                  status: 'in_progress',
+                  content: [
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'modify', path: notesFile }],
+                      patch: { format: 'git_patch', text: multiHunkPatch },
+                    },
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'add', path: createdFile }],
+                      patch: { format: 'git_patch', text: addPatch },
+                    },
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'delete', path: deletedFile }],
+                      patch: { format: 'git_patch', text: deletePatch },
+                    },
+                    {
+                      type: 'diff',
+                      changes: [
+                        { operation: 'move', oldPath: oldRenamedFile, path: newRenamedFile },
+                      ],
+                      patch: { format: 'git_patch', text: renamePatch },
+                    },
+                  ],
+                  locations: [
+                    { path: notesFile },
+                    { path: createdFile },
+                    { path: deletedFile },
+                    { path: oldRenamedFile },
+                    { path: newRenamedFile },
+                  ],
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'codex-fc-1',
+                  status: 'completed',
+                },
+              });
+
+              // 2. Claude-style Write with string rawOutput
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'claude-write-1',
+                  title: 'Write claude-write.ts',
+                  kind: 'edit',
+                  status: 'pending',
+                  locations: [{ path: claudeFile }],
+                  rawInput: { file_path: claudeFile, content: 'export const claude = 2;\n' },
+                  content: [
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'modify', path: claudeFile }],
+                      patch: { format: 'git_patch', text: claudeWritePatch },
+                    },
+                  ],
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'claude-write-1',
+                  status: 'completed',
+                  rawOutput: `The file ${claudeFile} has been updated successfully.`,
+                },
+              });
+
+              // 3. Subagent child session edit
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'subagent_update',
+                  sessionId: 'v2-child-1',
+                  title: 'Worker',
+                  state: { state: 'running' },
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: 'v2-child-1',
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'child-edit-1',
+                  title: 'Editing files',
+                  kind: 'edit',
+                  status: 'in_progress',
+                  content: [
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'modify', path: subFile }],
+                      patch: { format: 'git_patch', text: subPatch },
+                    },
+                  ],
+                  locations: [{ path: subFile }],
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: 'v2-child-1',
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'child-edit-1',
+                  status: 'completed',
+                },
+              });
+
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+              });
+            })();
+          });
+          return { messageId: 'msg-1' };
+        })
+        .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+      await withTestClient(
+        agent,
+        {
+          sessionId: 'sess-v2-e2e' as SessionId,
+          onUpdateMessage: (notification) => {
+            historyQueue = historyQueue.then(() =>
+              handleACPUpdateMessage(sessionDoc, notification, {
+                targetAssistantEntryId: 'turn-1',
+                backend,
+                editCallback: (edits, entryId) => {
+                  collectedEdits.push(...edits);
+                  if (edits.some((e) => e.path === subFile)) {
+                    subagentOwners.push(entryId);
+                  }
+                },
+              })
+            );
+          },
+        },
+        async ({ client, clientStream }) => {
+          const started = await client.startSession(clientStream, workspaceRoot);
+          await client.prompt(started.sessionId, [{ type: 'text', text: 'apply changes' }]);
+          await historyQueue;
+        }
+      );
+
+      expect(subagentOwners).toEqual(['turn-1']);
+
+      const batchResult = await pendingEventsFromAgentEditEvidenceBatch({
+        workspaceRoot,
+        edits: collectedEdits,
+        getLatestText: (relativePath) =>
+          diffStore.getLatestText({
+            ownerSessionId: 'sess-v2-e2e' as SessionId,
+            path: relativePath,
+          }),
+      });
+      expect(batchResult.ok).toBe(true);
+      if (!batchResult.ok) return;
+
+      const fileDiffs = await diffStore.recordTurnDiffs({
+        workspaceRoot,
+        ownerSessionId: 'sess-v2-e2e' as SessionId,
+        turnId: 'turn-1',
+        events: mergePendingDiffStoreEvents(batchResult.events),
+      });
+
+      expect(fileDiffs).toEqual(
+        expect.arrayContaining([
+          { filePath: 'notes.md', add: 2, del: 2 },
+          { filePath: 'created.ts', add: 1, del: 0 },
+          { filePath: 'obsolete.ts', add: 0, del: 2 },
+          { filePath: 'old-name.ts', add: 0, del: 1 },
+          { filePath: 'new-name.ts', add: 1, del: 0 },
+          { filePath: 'claude-write.ts', add: 1, del: 1 },
+          { filePath: 'sub.ts', add: 1, del: 1 },
+        ])
+      );
+
+      const notesSnapshot = await diffStore.getTurnDiffSnapshot({
+        ownerSessionId: 'sess-v2-e2e' as SessionId,
+        turnId: 'turn-1',
+        path: 'notes.md',
+      });
+      expect(notesSnapshot).toEqual({
+        status: 'ready',
+        oldText: [
+          '# Title',
+          'line 2 original',
+          'line 3',
+          'line 4',
+          'line 5',
+          'line 6',
+          'line 7 original',
+          'line 8',
+          '',
+        ].join('\n'),
+        newText: finalNotesText,
+      });
+
+      const persistedLoroJson = JSON.stringify(loroDoc.toJSON());
+      expect(persistedLoroJson).not.toContain('diff --git');
+      expect(persistedLoroJson).not.toContain(V2_LEGACY_DIFFS_META_KEY);
+    } finally {
+      await diffStore.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

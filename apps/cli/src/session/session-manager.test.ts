@@ -34,6 +34,7 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentProfiles from '../agent/agent-profile-store';
 import * as agentSetting from '../agent/setting';
 import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
 import { useTestDataDirectory } from '../../tests/temporary-installation';
@@ -676,8 +677,8 @@ describe('SessionManager Codex provider binding', () => {
       );
       const freezeProfile = async (config: SessionConfig) =>
         await (
-          manager as unknown as { freezeCodexProfile(config: SessionConfig): Promise<void> }
-        ).freezeCodexProfile(config);
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
       const restoredConfig = () =>
         createSessionConfig({
           sessionId: 'codex-restore' as SessionId,
@@ -698,9 +699,12 @@ describe('SessionManager Codex provider binding', () => {
       getProvider.mockResolvedValue(provider);
       const validConfig = restoredConfig();
       await freezeProfile(validConfig);
-      expect(validConfig.codexProfile).toMatchObject({
-        configId: provider.id,
-        profile: provider.codexAuth,
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'codex-api-key',
+        profile: {
+          configId: provider.id,
+          profile: provider.codexAuth,
+        },
       });
       const profileFile = path.join(root, readyProfile.profile.profileId, 'profile.json');
       const original = readFileSync(profileFile, 'utf8');
@@ -720,6 +724,81 @@ describe('SessionManager Codex provider binding', () => {
       await expect(freezeProfile(restoredConfig())).rejects.toThrow('metadata could not be read');
       writeFileSync(profileFile, original);
       await expect(freezeProfile(restoredConfig())).resolves.toBeUndefined();
+    } finally {
+      storeSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('freezes managed non-Codex agent profiles and fails closed when the account reference is missing', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'lody-agent-freeze-test-'));
+    const store = new agentProfiles.AgentProfileStore(root, async () => {});
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const provider: AgentConfigMeta = {
+        id: 'claude-provider' as AgentConfigId,
+        machineId: 'machine-1' as MachineId,
+        name: 'Work Claude',
+        description: undefined,
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '31f7f0f4-7491-4582-b8b8-4382ef379619',
+        },
+        profileSharedAssets: true,
+      };
+      const readyProfile = await store.resolve('workspace-1', provider, true);
+      if (!readyProfile) throw new Error('Expected a managed agent profile');
+      await store.markReady(readyProfile);
+
+      const workspaceDocument = createWorkspaceDocument(new Map());
+      const getProvider = vi.mocked(workspaceDocument.getAgentConfigById);
+      const manager = new SessionManager(
+        createLogger(),
+        'test-token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      const freezeProfile = async (config: SessionConfig) =>
+        await (
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
+      const restoredConfig = () =>
+        createSessionConfig({
+          sessionId: 'claude-restore' as SessionId,
+          agentCliType: 'builtin',
+          agentType: 'claude',
+          agentConfigId: provider.id,
+          accountProfile: provider.accountProfile,
+        });
+
+      getProvider.mockResolvedValue(provider);
+      const validConfig = restoredConfig();
+      await freezeProfile(validConfig);
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'agent-oauth',
+        profile: {
+          configId: provider.id,
+          agentType: 'claude',
+          profile: provider.accountProfile,
+          shareHostAssets: true,
+        },
+      });
+
+      getProvider.mockResolvedValue({ ...provider, accountProfile: undefined });
+      await expect(
+        freezeProfile({ ...restoredConfig(), accountProfile: undefined })
+      ).rejects.toThrow('This provider account reference is missing');
+      await expect(freezeProfile(restoredConfig())).rejects.toThrow(
+        'This provider account is no longer available'
+      );
     } finally {
       storeSpy.mockRestore();
       rmSync(root, { recursive: true, force: true });
@@ -876,7 +955,10 @@ describe('SessionManager child session workdir resolution', () => {
       const createSpy = vi
         .spyOn(worktrees, 'createWorktree')
         .mockImplementation(async (...args) => {
-          if (args[4] !== auth) throw new Error('requester auth was lost at the creation boundary');
+          const gitAuth = args[4];
+          if (gitAuth?.kind !== 'github-broker' || gitAuth.broker !== auth) {
+            throw new Error('requester auth was lost at the creation boundary');
+          }
           return realCreate(...args);
         });
       try {
@@ -1268,8 +1350,8 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
-    const warnings: string[] = [];
-    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning.message));
+    const warnings: Array<{ message: string; source?: string; branch?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
 
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
@@ -1277,7 +1359,11 @@ describe('SessionManager worktree setup', () => {
     expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
     expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
     expect(warnings).toEqual([
-      'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+      {
+        message: 'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        source: 'localWorktreeBaseFromRemote',
+        branch: 'refs/remotes/origin/main',
+      },
     ]);
     docs.get(sessionId)!.setBaseBranch.mockClear();
     runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);

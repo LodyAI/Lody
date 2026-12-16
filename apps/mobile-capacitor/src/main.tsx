@@ -11,6 +11,7 @@ import {
   initI18n,
   readStoredLanguagePreference,
 } from '@lody/components/i18n';
+import { currentE2eeDeviceLabel } from '@lody/components/lib/e2ee-device-profile';
 import { e2eeRecoveryVaultFeatureEnabledAtom } from '@lody/components/atoms/settings';
 import { Provider } from 'jotai';
 import { isNativePlatform } from 'better-auth-capacitor/client';
@@ -104,6 +105,7 @@ try {
   const snapshotOrigin = normalizeSnapshotOrigin(import.meta.env.VITE_CONVEX_SITE_URL);
   const encryptedHost = window.__LODY_NATIVE__
     ? mobilePersonalHost(convexClient, Effect.runPromise, undefined, {
+        deviceLabel: currentE2eeDeviceLabel,
         ...(snapshotOrigin
           ? {
               snapshotRoutes: {

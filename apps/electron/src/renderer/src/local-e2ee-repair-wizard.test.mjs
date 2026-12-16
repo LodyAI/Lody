@@ -127,7 +127,6 @@ void test('reconcileRepairWizardWithCliState triggers wizard cleanly, suppresses
   })
   assert.equal(staysDismissed.step, 'closed')
 
-  // Waiting-keys auto-advances to done once daemon reports unlocked.
   const waitingState = {
     step: 'waiting_keys',
     workspace: { workspaceId: 'ws-legacy', source: 'daemon_state' },
@@ -154,7 +153,6 @@ void test('reconcileRepairWizardWithCliState triggers wizard cleanly, suppresses
   })
   assert.equal(completed.step, 'done')
 
-  // Disabling local agent clears any open prompt.
   const disabled = reconcileRepairWizardWithCliState(detected, {
     cliState: makeCliState({ localAgentEnabled: false }),
     activeWorkspaceId: 'ws-legacy',
@@ -228,7 +226,6 @@ void test('runIncompatibleE2eeResetAndPrepare + runIncompatibleE2eeAdmit run ful
     ['cli.getState']
   ])
 
-  // Fallback path when desktop has no credential for this workspace yet.
   const cliOnlyCalls = []
   const fallbackOutcome = await runIncompatibleE2eeResetAndPrepare({
     workspaceId: 'ws-2',

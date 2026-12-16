@@ -641,7 +641,6 @@ test('Shell-3 three Rust startup SIGKILLs trip strict-mode fallback', async () =
     async ({ page, dataDir, observedPids, cloudUrl }) => {
       const { readDaemonInfo } = await loadHarness()
       for (let attempt = 1; attempt <= 3; attempt++) {
-        // The fixture holds each real daemon after daemon.json publication and before /healthz|/state.
         let nextPid: number | undefined
         await expect
           .poll(

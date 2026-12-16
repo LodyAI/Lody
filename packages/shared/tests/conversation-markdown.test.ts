@@ -6,6 +6,7 @@ import {
   CONVERSATION_MARKDOWN_MAX_CHARS,
   CONVERSATION_MARKDOWN_MAX_TOKENS,
 } from '../src/conversation-markdown';
+import { formatMessageQuote } from '../src/message-quote';
 import type { MessageContent } from '../src/ai';
 import type { SessionHistoryInput } from '../src/schema';
 
@@ -249,6 +250,85 @@ describe('share message token estimates', () => {
     expect(result[0]?.text).toBe('');
     expect(result[0]?.images?.map((image) => image.imageId)).toEqual(['img-only']);
     expect(result[1]?.images).toBeUndefined();
+  });
+
+  it('preserves and rebases valid message_quote and mention spans across joined text items', () => {
+    const quote = formatMessageQuote('**Bold** line\n\n- item');
+    const firstText = `${quote}\n\nWhy does @src/app.ts fail?`;
+    const fileStart = firstText.indexOf('@src/app.ts');
+    const secondText = 'Also check $review-diff';
+    const skillStart = secondText.indexOf('$review-diff');
+    const userTurn = entry('user', [
+      {
+        type: 'text',
+        text: firstText,
+        spans: [
+          {
+            start: 0,
+            end: quote.length,
+            kind: 'message_quote',
+            label: '[Bold line item]',
+            target: 'q-1',
+            quoteVersion: 1,
+          },
+          {
+            start: fileStart,
+            end: fileStart + '@src/app.ts'.length,
+            kind: 'file',
+            label: '@src/app.ts',
+            target: 'src/app.ts',
+          },
+        ],
+      },
+      {
+        type: 'text',
+        text: secondText,
+        spans: [
+          {
+            start: skillStart,
+            end: skillStart + '$review-diff'.length,
+            kind: 'skill',
+            label: '$review-diff',
+          },
+          {
+            start: 0,
+            end: 4,
+            kind: 'message_quote',
+            label: '[Bad]',
+            quoteVersion: 1,
+          },
+        ],
+      },
+    ]);
+
+    const [message] = collectConversationMessages([userTurn]);
+    expect(message?.text).toBe(`${firstText}\n\n${secondText}`);
+    expect(message?.spans).toEqual([
+      {
+        start: 0,
+        end: quote.length,
+        kind: 'message_quote',
+        label: '[Bold line item]',
+        target: 'q-1',
+        quoteVersion: 1,
+      },
+      {
+        start: fileStart,
+        end: fileStart + '@src/app.ts'.length,
+        kind: 'file',
+        label: '@src/app.ts',
+        target: 'src/app.ts',
+      },
+      {
+        start: firstText.length + 2 + skillStart,
+        end: firstText.length + 2 + skillStart + '$review-diff'.length,
+        kind: 'skill',
+        label: '$review-diff',
+      },
+    ]);
+
+    const [plain] = collectConversationMessages([entry('user', [textItem('No spans here')])]);
+    expect(plain?.spans).toBeUndefined();
   });
 });
 

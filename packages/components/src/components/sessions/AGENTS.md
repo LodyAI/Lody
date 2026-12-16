@@ -48,16 +48,12 @@ Read parent rules and linked context.
 
 ## [Browser and Managed Preview](../../../../../.agents/docs/sessions-browser.md)
 
-- Managed Preview accepts only the agent machine's LOOPBACK. All other addresses
-  require public-browser capability; no iframe/system-browser/CLI/gateway fallback.
-- Approval cannot authorize LAN previews. Agent-authored navigation
-  (`fromPageContent`) never opens private LAN; only the address bar may.
-- Preload one bounded frame after live confirmation; require atomic moves, no
-  polling, and cleanup safe after Browser takeover.
-- Static HTML uses policy-owned `srcdoc`; scripts follow `getExecutableHtmlPreviewSupport()` plus `scriptsOptedIn` via `useManagedPreviewFrame`, or consented desktop `local-html-preview.tsx` (see sessions-browser.md). Never render partial text; frames die with their tab.
-- Encrypted remote preview controls require the existing protected feature host
-  and verified write role; never fall back to ordinary preview proofs. Explain
-  that page bytes pass through the tunnel service as plaintext.
+- Managed Preview accepts only agent LOOPBACK; everything else uses public-browser capability without iframe/system-browser/CLI/gateway fallback.
+- Approval never authorizes LAN previews; `fromPageContent` refuses private LAN (address bar only).
+- Preload one bounded frame after live confirmation; require atomic moves, no polling, and safe cleanup after takeover.
+- Static HTML uses `srcdoc` (`useManagedPreviewFrame`) or consented `local-html-preview.tsx`; never render partial text, and destroy static frames with their tab.
+- `PublicBrowserSurface` uses `observeBlockingOverlay(..., { includeMenus: true })` so native `WebContentsView` never covers popovers or menus; external links use `openExternalUrl`.
+- Encrypted remote preview controls require the protected feature host and verified write role, never ordinary proofs, and disclose plaintext tunnel transit.
 - Preview comment writes go through `runtime.writer.mutatePreviewVisualComments`, never the store's `setState`.
 
 ## [Conversation surface](../../../../../.agents/docs/sessions-surface.md)

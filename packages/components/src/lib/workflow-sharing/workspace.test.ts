@@ -62,16 +62,14 @@ it('imports into the real Prompt runtime, exports current edits, and preserves e
       }
       originalWrite(key, value);
     };
-    await expect(service.install(recipe, binding)).rejects.toThrow(
-      'synthetic receipt interruption'
-    );
+    await expect(service.apply(recipe, binding)).rejects.toThrow('synthetic receipt interruption');
     expect(service.list()[0]?.rows[0]?.state).toBe('pending');
     expect(shortcuts.getSnapshot().entries).toHaveLength(1);
-    const receipt = await service.install(recipe, binding);
+    const receipt = await service.apply(recipe, binding);
     const entry = shortcuts.getSnapshot().entries.find((e) => e.slug === 'review');
     if (!entry) throw Error('Prompt not installed');
     expect((await shortcuts.read(entry)).prompt).toBe('Review these changes.');
-    await service.install(recipe, binding);
+    await service.apply(recipe, binding);
     expect(shortcuts.getSnapshot().entries).toHaveLength(2);
     await shortcuts.save({
       base: entry,
@@ -97,7 +95,7 @@ it('imports into the real Prompt runtime, exports current edits, and preserves e
     await service.remove(receipt.id);
     expect(service.list()[0]?.rows[0]?.state).toBe('preserved');
     expect(shortcuts.getSnapshot().entries).toHaveLength(1);
-    const mixed = await service.install(recipe, binding);
+    const mixed = await service.apply(recipe, binding);
     expect(mixed.rows.map((row) => row.state)).toEqual(['preserved', 'created']);
     const preserved = shortcuts.getSnapshot().entries.find((row) => row.id === entry.id);
     if (!preserved) throw Error('Edited Prompt missing');
@@ -110,19 +108,21 @@ it('imports into the real Prompt runtime, exports current edits, and preserves e
         name.endsWith('.yaml') ? text.replace('slug: review', 'slug: review-clean') : text,
       ])
     );
-    const clean = await service.install(await parseRecipe(cleanFiles, 'clean'), binding);
+    const clean = await service.apply(await parseRecipe(cleanFiles, 'clean'), binding);
     expect(shortcuts.getSnapshot().entries).toHaveLength(2);
     await service.remove(clean.id);
     expect(shortcuts.getSnapshot().entries).toHaveLength(1);
     expect(service.list().find((r) => r.id === clean.id)?.rows[0]?.state).toBe('removed');
     const cleanRecipe = await parseRecipe(cleanFiles, 'clean');
     const foreignBinding = { ...binding, machineId: 'other' };
-    const foreign = await service.install(cleanRecipe, foreignBinding);
-    await expect(service.install(cleanRecipe, binding)).rejects.toThrow(
-      'Prompt slug already exists'
-    );
+    const foreign = await service.apply(cleanRecipe, foreignBinding);
+    const adopted = await service.preview(cleanRecipe, binding);
+    expect(adopted.rows[0]?.action).toBe('adopt');
+    const adoptedReceipt = await service.apply(cleanRecipe, binding);
+    expect(adoptedReceipt.rows[0]?.state).toBe('adopted');
+    expect(shortcuts.getSnapshot().entries).toHaveLength(2);
     await service.remove(foreign.id);
-    const restored = await service.install(cleanRecipe, binding);
+    const restored = await service.apply(cleanRecipe, binding);
     expect(restored.rows[0]?.state).toBe('created');
     expect(shortcuts.getSnapshot().entries).toHaveLength(2);
   } finally {
@@ -213,12 +213,12 @@ it('imports Role recommendations into a paused Schedule and exports without dupl
       }
       await flush();
     };
-    await expect(service.install(recipe, binding)).rejects.toThrow('synthetic interruption');
+    await expect(service.apply(recipe, binding)).rejects.toThrow('synthetic interruption');
     expect(await new ScheduleRepository(repo, 'workflow-roles' as WorkspaceId).list()).toHaveLength(
       0
     );
     expect(service.list()[0]?.rows.find((r) => r.kind === 'schedule')?.state).toBe('pending');
-    const receipt = await service.install(recipe, binding);
+    const receipt = await service.apply(recipe, binding);
     const schedule = receipt.rows.find((r) => r.kind === 'schedule');
     if (!schedule) throw Error('Schedule missing');
     const document = await new ScheduleRepository(repo, 'workflow-roles' as WorkspaceId).read(
@@ -234,7 +234,7 @@ it('imports Role recommendations into a paused Schedule and exports without dupl
     await service.remove(receipt.id);
     expect(service.list()[0]?.rows.find((r) => r.kind === 'role')?.state).toBe('removed');
     expect(await new ScheduleRepository(repo, runtime.workspaceId).list()).toHaveLength(0);
-    const restored = await service.install(recipe, binding);
+    const restored = await service.apply(recipe, binding);
     const { getWorkspaceFlockDocId, workspaceFlockKeys } = await import('@lody/shared');
     const role = restored.rows.find((row) => row.kind === 'role');
     if (!role || !document) throw Error('Missing installed resources');
@@ -320,7 +320,7 @@ it('fences a switched workspace after preparing an import receipt but before aut
       'scope'
     );
     await expect(
-      service.install(recipe, { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' })
+      service.apply(recipe, { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' })
     ).rejects.toThrow('Workspace or account changed');
     expect(shortcuts.getSnapshot().entries).toHaveLength(0);
   } finally {
@@ -366,4 +366,152 @@ it('rejects distinct prompt files claiming the same incoming slug before install
       'fixture'
     )
   ).rejects.toThrow('Duplicate recipe prompt slug');
+});
+
+function reviewFiles(alpha: string, beta: string | null) {
+  const files = new Map([
+    [
+      'README.md',
+      `---\ntitle: Review\ndescription: Synthetic workflow fixture\nauthors: [{name: Example}]\nlanguages: [en]\nresources: [alpha.yaml${beta === null ? '' : ', beta.yaml'}]\n---\n`,
+    ],
+    [
+      'alpha.yaml',
+      'schemaVersion: 1\nkind: prompt\nname: Alpha\nslug: alpha\npromptFile: text.md\n',
+    ],
+    ['text.md', alpha],
+  ]);
+  if (beta !== null)
+    files.set(
+      'beta.yaml',
+      'schemaVersion: 1\nkind: prompt\nname: Beta\nslug: beta\npromptFile: beta.md\n'
+    );
+  if (beta !== null) files.set('beta.md', beta);
+  return files;
+}
+
+it('updates the same workflow in place, keeps edits, and never forks duplicate resources', async () => {
+  const repo = await LoroRepo.create({});
+  const shortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId: 'workflow-update', userId: 'owner' })
+  );
+  const runtime = {
+    workspaceId: 'workflow-update',
+    repo,
+    contentMode: 'plaintext',
+  } as unknown as WorkspaceRuntime;
+  const service = new WorkflowSharing(runtime, 'owner', shortcuts);
+  const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
+  const read = async (slug: string) => {
+    const entry = shortcuts.getSnapshot().entries.find((value) => value.slug === slug);
+    return entry ? (await shortcuts.read(entry)).prompt : undefined;
+  };
+  try {
+    const first = await service.apply(
+      await parseRecipe(reviewFiles('alpha one', 'beta one'), 'review'),
+      binding
+    );
+    const beta = shortcuts.getSnapshot().entries.find((value) => value.slug === 'beta');
+    if (!beta) throw Error('Prompt missing');
+    await shortcuts.save({
+      base: beta,
+      value: {
+        ...(await shortcuts.read(beta)),
+        prompt: 'My own instructions.',
+        revision: 'edited',
+        updatedAt: 9999999999999,
+      },
+    });
+
+    const next = await parseRecipe(reviewFiles('alpha two', 'beta two'), 'review');
+    const plan = await service.preview(next, binding);
+    expect(plan.mode).toBe('update');
+    expect(plan.rows.map((row) => row.action)).toEqual(['update', 'conflict']);
+
+    const updated = await service.apply(next, binding);
+    expect(updated.id).toBe(first.id);
+    expect(await read('alpha')).toBe('alpha two');
+    expect(await read('beta')).toBe('My own instructions.');
+
+    await service.apply(next, binding, { decisions: { 'beta.yaml': { takeUpstream: true } } });
+    expect(await read('beta')).toBe('beta two');
+
+    const same = await service.apply(next, { ...binding, timeZone: 'Europe/Berlin' });
+    expect(service.list()).toHaveLength(1);
+    expect(same.id).toBe(first.id);
+    expect(shortcuts.getSnapshot().entries).toHaveLength(2);
+
+    const withoutBeta = await parseRecipe(reviewFiles('alpha two', null), 'review');
+    const removal = await service.preview(withoutBeta, binding);
+    expect(removal.rows.find((row) => row.path === 'beta.yaml')?.action).toBe('upstream-removed');
+    await service.apply(withoutBeta, binding);
+    expect(await read('beta')).toBe('beta two');
+    await service.apply(withoutBeta, binding, { decisions: { 'beta.yaml': { remove: true } } });
+    expect(await read('beta')).toBeUndefined();
+  } finally {
+    await shortcuts.dispose();
+    await repo.destroy();
+  }
+});
+
+it('recognizes the same workflow after its folder was renamed, once the person says so', async () => {
+  const repo = await LoroRepo.create({});
+  const shortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId: 'workflow-rename', userId: 'owner' })
+  );
+  const runtime = {
+    workspaceId: 'workflow-rename',
+    repo,
+    contentMode: 'plaintext',
+  } as unknown as WorkspaceRuntime;
+  const service = new WorkflowSharing(runtime, 'owner', shortcuts);
+  const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
+  try {
+    const installed = await service.apply(
+      await parseRecipe(reviewFiles('alpha one', 'beta one'), 'review'),
+      binding
+    );
+    const renamed = await parseRecipe(reviewFiles('alpha two', 'beta one'), 'review-copy');
+    const plan = await service.preview(renamed, binding);
+    expect(plan.mode).toBe('install');
+    expect(plan.candidates.map((candidate) => candidate.id)).toEqual([installed.id]);
+    const adopted = await service.apply(renamed, binding, { receiptId: installed.id });
+    expect(adopted.id).toBe(installed.id);
+    expect(adopted.originKey).toBe(renamed.originKey);
+    expect(service.list()).toHaveLength(1);
+    expect(shortcuts.getSnapshot().entries).toHaveLength(2);
+  } finally {
+    await shortcuts.dispose();
+    await repo.destroy();
+  }
+});
+
+it('recognizes its own resources after the installation record was lost', async () => {
+  const repo = await LoroRepo.create({});
+  const shortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId: 'workflow-lost', userId: 'owner' })
+  );
+  const runtime = {
+    workspaceId: 'workflow-lost',
+    repo,
+    contentMode: 'plaintext',
+  } as unknown as WorkspaceRuntime;
+  const service = new WorkflowSharing(runtime, 'owner', shortcuts);
+  const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
+  const recipe = await parseRecipe(reviewFiles('alpha one', 'beta one'), 'review');
+  try {
+    await service.apply(recipe, binding);
+    localStorage.setItem(
+      `lody:workflow-sharing:${encodeURIComponent('workflow-lost')}:${encodeURIComponent('owner')}`,
+      '[]'
+    );
+    const plan = await service.preview(recipe, binding);
+    expect(plan.mode).toBe('install');
+    expect(plan.rows.map((row) => row.action)).toEqual(['adopt', 'adopt']);
+    const restored = await service.apply(recipe, binding);
+    expect(restored.rows.map((row) => row.state)).toEqual(['adopted', 'adopted']);
+    expect(shortcuts.getSnapshot().entries).toHaveLength(2);
+  } finally {
+    await shortcuts.dispose();
+    await repo.destroy();
+  }
 });

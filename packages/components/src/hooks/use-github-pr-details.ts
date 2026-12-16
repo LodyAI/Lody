@@ -82,28 +82,22 @@ export interface GitHubPrDetailsData {
 
 export type PrAutoMergeOutcome = 'auto-merge-enabled' | 'enqueued' | 'merged';
 
-export interface UseGitHubPrDetailsResult {
+export interface PrDetailsBaseResult {
   canWrite: boolean;
   state: GitHubPrDetailsState;
   data: GitHubPrDetailsData | null;
   error: Error | null;
-  checksPermissionError: boolean;
   /** True while any slice is being revalidated in the background. */
   isRevalidating: boolean;
-  /** Fetch every slice from GitHub while bypassing the browser HTTP cache. */
+  /** Fetch fresh PR/MR details from the host. */
   refresh: () => Promise<GitHubPrDetailsData | null>;
-  /** Fetch a fresh PR head + its check runs. Rejects instead of returning
-   * cached checks when either GitHub read fails. */
+  /** Fetch fresh PR/MR head + checks. Rejects instead of returning cached checks on failure. */
   refreshCheckRuns: () => Promise<GitHubPrDetailsData | null>;
   postComment: (body: string) => Promise<void>;
   isPostingComment: boolean;
-  /** Resolves true only when GitHub merged the PR. */
+  /** Resolves true when merged, 'enqueued' when added to a merge queue, or false if not merged. */
   mergePullRequest: (method: GitHubMergeMethod) => Promise<boolean | 'enqueued'>;
   isMerging: boolean;
-  enableAutoMerge: (method: GitHubMergeMethod) => Promise<PrAutoMergeOutcome | false>;
-  disableAutoMerge: () => Promise<boolean>;
-  dequeuePullRequest: () => Promise<boolean>;
-  isUpdatingMergeQueue: boolean;
   setPullRequestState: (state: 'open' | 'closed') => Promise<void>;
   isUpdatingState: boolean;
   /** Resolves true only when the ready-for-review transition landed. */
@@ -111,11 +105,16 @@ export interface UseGitHubPrDetailsResult {
   isMarkingReady: boolean;
   deleteBranch: () => Promise<void>;
   isDeletingBranch: boolean;
-  /** `null` while we haven't checked yet (or the check doesn't apply — PR
-   *  still open, etc.), `true` when the head ref is confirmed present on
-   *  GitHub, `false` when the branch is gone (never existed, already
-   *  deleted, or we just deleted it via `deleteBranch`). */
+  /** `null` while unchecked/inapplicable, `true` when confirmed present, `false` when gone. */
   branchExists: boolean | null;
+}
+
+export interface UseGitHubPrDetailsResult extends PrDetailsBaseResult {
+  checksPermissionError: boolean;
+  enableAutoMerge: (method: GitHubMergeMethod) => Promise<PrAutoMergeOutcome | false>;
+  disableAutoMerge: () => Promise<boolean>;
+  dequeuePullRequest: () => Promise<boolean>;
+  isUpdatingMergeQueue: boolean;
 }
 
 export interface UseGitHubPrDetailsInput {

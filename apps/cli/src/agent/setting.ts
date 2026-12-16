@@ -294,7 +294,7 @@ function resolveSorbetStdioEntry(): string {
     // Report the installation failure below; never download a substitute runtime.
   }
   throw new Error(
-    `Bundled Sorbet runtime is missing. Reinstall this Lody version to restore ${SORBET_ACP_PACKAGE_NAME}@${SORBET_ACP_VERSION}.`
+    `Bundled Lody Agent runtime is missing (${SORBET_ACP_PACKAGE_NAME}@${SORBET_ACP_VERSION}). Reinstall this Lody version to restore it.`
   );
 }
 

@@ -35,6 +35,7 @@ import {
 import {
   prepareVaultRestore,
   recoveryRestoreProgress,
+  retryDisplacedOriginal,
   scopedRecoveryVault,
   type PersonalHostRecoveryInput,
 } from './recovery-restore';
@@ -1127,14 +1128,16 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
                 }),
             });
             const workflow = yield* makeWorkspaceRecovery(plan.workflow);
-            return yield* workflow.restoreFromRecovery({
-              personal: {
-                ...identity.device,
-                encryptionPublicKey: identity.device.enc,
-                ledgerSigner: identity.ledgerSigner,
-              },
-              submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
-            });
+            return yield* retryDisplacedOriginal(
+              workflow.restoreFromRecovery({
+                personal: {
+                  ...identity.device,
+                  encryptionPublicKey: identity.device.enc,
+                  ledgerSigner: identity.ledgerSigner,
+                },
+                submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
+              })
+            );
           })
         );
         if (result.outcome !== 'Committed') return { outcome: result.outcome, offer };

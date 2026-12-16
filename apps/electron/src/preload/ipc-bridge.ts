@@ -6,6 +6,7 @@ import {
   isIpcSendChannel
 } from '@lody/shared/electron-ipc'
 import { isClientLossProbeChannel, isIpcInvokeChannel } from './ipc-invoke-policy'
+import { acquireBridgePortWithIpc, subscribeBridgePortReissue } from './app-server-bridge'
 
 const nativeWorkspaceMeta = process.argv.includes(NATIVE_WORKSPACE_META_IPC_ARGUMENT)
 
@@ -56,5 +57,11 @@ export const ipcBridge = {
       throw new Error(`Blocked IPC send: ${channel}`)
     }
     ipcRenderer.send(channel, payload)
+  },
+  acquireBridgePort: (nonce: string) => {
+    acquireBridgePortWithIpc(ipcRenderer, window, nonce)
+  },
+  subscribeBridgePortReissue: () => {
+    return subscribeBridgePortReissue(ipcRenderer, window)
   }
 }

@@ -1,6 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
+import { createStore, Provider } from 'jotai';
+import { localProbeResultAtom } from '@/atoms/local-probe';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
   getAcpCapabilityCacheKey,
@@ -18,6 +20,7 @@ import {
   MIMO_TOKEN_PLAN_CREDENTIAL_MODE_ID,
   MINIMAX_CLAUDE_PRESET_ID,
 } from '@/components/settings/agent-config-dialog';
+import type { MachineAgentEdit } from '@/lib/machine-agent-control';
 import { Dialog } from '@/ui/dialog';
 const storyLayoutStyles = stylex.create({
   frame: {
@@ -204,13 +207,19 @@ function NestedCreateWrapper() {
   );
 }
 
-function EditWrapper({ config = existingConfig }: { config?: AgentConfigMeta }) {
+function EditWrapper({
+  config = existingConfig,
+  edit,
+}: {
+  config?: AgentConfigMeta;
+  edit?: MachineAgentEdit;
+}) {
   const [open, setOpen] = useState(true);
   return (
     <AgentConfigDialog
       open={open}
       onOpenChange={setOpen}
-      mode={{ kind: 'edit', config }}
+      mode={{ kind: 'edit', config, edit }}
       machine={makeMachineWithClaudeCaps()}
       onSubmit={async () => {}}
       onRefreshCapabilities={refreshCapabilities}
@@ -609,6 +618,42 @@ export const Edit: Story = {
   render: () => <EditWrapper />,
 };
 
+function RuntimeUpdate({ phase }: { phase: 'available' | 'downloading' | 'failed' }) {
+  const [store] = useState(() => {
+    const store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    return store;
+  });
+  const [installed, setInstalled] = useState(false);
+  return (
+    <Provider store={store}>
+      <AgentConfigDialog
+        open
+        onOpenChange={() => {}}
+        mode={{ kind: 'edit', config: existingConfig }}
+        machine={{
+          ...makeMachineWithClaudeCaps(),
+          protocolCapabilities: { machineAgentConfig: 1, managedRuntimeUpdates: 1 },
+        }}
+        onCheckBinaryStatus={async () => ({
+          status: 'installed',
+          version: installed ? '2.1.1' : '2.1.0',
+          runtimeUpdate: installed
+            ? undefined
+            : { targetVersion: '2.1.1', phase, percent: phase === 'downloading' ? 42 : undefined },
+        })}
+        onInstallBinary={async () => setInstalled(true)}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </Provider>
+  );
+}
+
+export const UpdateAvailable: Story = { render: () => <RuntimeUpdate phase="available" /> };
+export const BackgroundDownload: Story = { render: () => <RuntimeUpdate phase="downloading" /> };
+export const UpdateFailed: Story = { render: () => <RuntimeUpdate phase="failed" /> };
+
 /**
  * Title-generation selectors against a provider-scale catalog (~108 models):
  * the option list is taller than the dialog, so the popup must stay anchored
@@ -621,6 +666,16 @@ export const EditLongOptionLists: Story = {
 /** Signing in again lives here, not on the provider list row. */
 export const EditEnvCredentialProvider: Story = {
   render: () => <EditWrapper config={envCredentialConfig} />,
+};
+
+/** Values stored on the machine are listed by name, never shown, and can be removed. */
+export const EditStoredValues: Story = {
+  render: () => (
+    <EditWrapper
+      config={{ ...envCredentialConfig, env: {} }}
+      edit={{ revision: 2, keepEnv: ['ANTHROPIC_AUTH_TOKEN', 'EXAMPLE_TEAM_ID'] }}
+    />
+  ),
 };
 
 export const DeepSeekHarness: Story = {

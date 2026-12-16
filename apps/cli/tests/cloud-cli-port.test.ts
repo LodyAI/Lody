@@ -106,7 +106,7 @@ it('preserves the client retry key and separate server ID through the real HTTP 
     sourceTurnId: 'turn',
     sessionIds: ['root'],
     purpose: 'Share for review',
-    deliveryPublicKey: 'a'.repeat(588),
+    deliveryXWingPublicKey: 'd'.repeat(2432),
   };
   const first = await port.request(input);
   expect(first).toEqual({

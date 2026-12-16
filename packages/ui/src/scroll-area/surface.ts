@@ -54,6 +54,7 @@ export const surface = stylex.create({
     minHeight: 0,
     borderRadius: 'inherit',
     outlineStyle: 'none',
+    isolation: 'isolate',
     boxShadow: {
       default: 'none',
       ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,

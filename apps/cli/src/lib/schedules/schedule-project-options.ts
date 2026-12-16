@@ -11,6 +11,13 @@ export const buildProjectOptions = (project: ProjectRef | undefined): Record<str
       ...(project.branch ? { branch: project.branch } : {}),
     };
   }
+  if (project.kind === 'gitlab') {
+    return {
+      gitlabRepo: project.remoteRepo.repoPath,
+      gitlabBaseUrl: project.remoteRepo.baseUrl,
+      ...(project.branch ? { branch: project.branch } : {}),
+    };
+  }
   return {
     localProject: project.localProjectId,
     ...(project.branch ? { branch: project.branch } : {}),

@@ -49,10 +49,16 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   Long-pressing or dragging any tab clear of the tab strip / outside the main window (or using its
   context menu) detaches it into an independent floating window (`DetachedPanelWindowPortal`, backed
   by Electron companion windows in `apps/electron/src/main/detached-panel-windows.ts` and live
-  `WebContentsView` reparenting in `public-browser-service.ts`). `PopupWindowShell` mirrors
-  stylesheets across both `head` and `body` (production `vite-boot-shell.ts` relocates entry
-  `<link rel="stylesheet">` tags into `<body>`) and waits for them to load before revealing Electron
-  detached windows. Detached windows support Pin (always on top), informative deduplicated OS/Dock
+  `WebContentsView` reparenting in `public-browser-service.ts`). `PopupWindowShell` (via
+  `attachPopupDocumentMirror`) mirrors stylesheets in cascade order across both `head` and `body`
+  (production `vite-boot-shell.ts` relocates entry `<link rel="stylesheet">` tags into `<body>`),
+  propagates dynamic `<style>.textContent` mutations, mirrors `adoptedStyleSheets` and non-boot
+  root `data-*` theme attributes, installs local `focus-modality`, `scrollbar-presence`, and
+  `ResizeObserver` loop-error suppression, cleans up mirrored nodes/sheets on dispose, and waits
+  for stylesheets to load before revealing Electron detached windows. `@pierre/diffs` is patched
+  (`patches/@pierre__diffs@1.6.1.patch`) so `<diffs-container>` auto-registers in foreign popup
+  windows and internal DOM checks / pointer listeners stay cross-realm safe; preserve those hunks
+  when upgrading `@pierre/diffs`. Detached windows support Pin (always on top), informative deduplicated OS/Dock
   titles (`formatDetachedPanelWindowTitle`), in-window drill-down (`detachedDrillStacks` with Back
   navigation when opening files or diffs from detached Files, All Changes, or Side Chat windows),
   and Dock Back to the sidebar. Dock Back and detached window close promote any dirty drilled file
@@ -60,6 +66,10 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   Side Chats and dirty file editors instead of discarding them. Keep `desktopPanelShell` free of
   trapping stacking contexts (`isolation: 'isolate'` at `z-index: auto`) so the `z-index: 20` tab
   bar stays above Electron's `z-index: 10` `WindowDragStrip`.
+  Each `PopupWindowShell` binds clipboard operations to its own window. This keeps asynchronous
+  copies tied to the initiating document when multiple panels are open. The file tree and viewer
+  menu supply the local writer when running actions built in `SessionDetail`. Markdown tables and
+  spreadsheet selections also construct their HTML and plain-text clipboard items in that window.
   Opening a viewer dedupes by viewer id and expands that panel. Every desktop viewer activation
   path goes through `selectSidePanelTab`, so fixed panels, side chats, and viewers remain mutually
   exclusive even when content opens the viewer without a tab-strip click.
@@ -150,7 +160,7 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   destroyed after 10min parked) so route/session switches preserve the page's browsing context.
   Shared `state-preserving-iframe-host.ts` drives `moveBefore` parking for both Managed Preview and
   device previews — a detach/attach pair rebuilds the browsing context, so on other engines parking
-  + re-hosting costs two reloads and the module deliberately falls back to a fresh iframe per mount.
+  and re-hosting costs two reloads and the module deliberately falls back to a fresh iframe per mount.
   Foreign-document hosts (`host.ownerDocument !== document`, i.e. detached floating windows) bypass
   the main-document parking lot (because `moveBefore` cannot cross `Document` boundaries), evict any
   parked main-document frame for that key, and mount an owned iframe directly in the detached window.

@@ -96,6 +96,40 @@ pre {
     color: HighlightText;
   }
 
+  ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.34);
+  }
+  ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.08);
+  }
+  .dark ::highlight(lody-quote-target) {
+    background-color: rgba(251, 191, 36, 0.28);
+  }
+  .dark ::highlight(lody-quote-target-fade) {
+    background-color: rgba(251, 191, 36, 0.06);
+  }
+  [data-quote-source-highlight='block'] {
+    border-radius: 6px;
+    background-color: rgba(251, 191, 36, 0.22);
+    transition: background-color 600ms ease-out;
+  }
+  [data-quote-source-highlight='block-fade'] {
+    border-radius: 6px;
+    background-color: transparent;
+    transition: background-color 600ms ease-out;
+  }
+  .dark [data-quote-source-highlight='block'] {
+    background-color: rgba(251, 191, 36, 0.18);
+  }
+  [data-share-quote-block] .markdown-renderer > :first-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :first-child {
+    margin-block-start: 0;
+  }
+  [data-share-quote-block] .markdown-renderer > :last-child,
+  [data-quote-fallback-snapshot] .markdown-renderer > :last-child {
+    margin-block-end: 0;
+  }
+
   /* A link rendered as a reference label (GitHub PR / issue): a link-blue
      tinted chip (no border) instead of the prose underline, so it reads as
      clickable at a glance. The hue is the prose link's (`.text-markdown-link`). Outranks the
@@ -1786,6 +1820,168 @@ pre {
 
 [data-sidebar-session-row][data-sidebar-title-swiping='true'] [data-sidebar-title-clip] {
   overflow: hidden;
+}
+
+/* The new-chat page's typed transition (`components/chat/home/morph.ts`); the design lives in
+   the home-week-tiles note. Overlay snapshots are siblings regardless of DOM nesting: the pill
+   must paint below the segments and the persistent labels above both. Segment snapshots hold
+   the changing summaries; clip them to their animated width without stretching their text. */
+html:active-view-transition-type(home-board)::view-transition-old(root),
+html:active-view-transition-type(home-board)::view-transition-new(root) {
+  animation: none;
+}
+
+html:active-view-transition-type(home-board)::view-transition-group(home-board),
+html:active-view-transition-type(home-board)::view-transition-group(home-pill),
+html:active-view-transition-type(home-board)::view-transition-group(home-now-segment),
+html:active-view-transition-type(home-board)::view-transition-group(home-week-segment),
+html:active-view-transition-type(home-board)::view-transition-group(home-now-label),
+html:active-view-transition-type(home-board)::view-transition-group(home-week-label),
+html:active-view-transition-type(home-board)::view-transition-group(home-fold),
+html:active-view-transition-type(home-board)::view-transition-group(home-heading) {
+  animation-duration: 240ms;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html:active-view-transition-type(home-board)::view-transition-group(home-pill) {
+  z-index: 1;
+}
+
+html:active-view-transition-type(home-board)::view-transition-group(home-now-segment),
+html:active-view-transition-type(home-board)::view-transition-group(home-week-segment) {
+  z-index: 2;
+  overflow: clip;
+}
+
+html:active-view-transition-type(home-board)::view-transition-group(home-now-label),
+html:active-view-transition-type(home-board)::view-transition-group(home-week-label),
+html:active-view-transition-type(home-board)::view-transition-group(home-fold) {
+  z-index: 3;
+}
+
+/* The label remains readable throughout: only its position moves, never its bitmap size. */
+html:active-view-transition-type(home-board)::view-transition-old(home-now-label),
+html:active-view-transition-type(home-board)::view-transition-old(home-week-label) {
+  animation: none;
+  opacity: 0;
+}
+
+html:active-view-transition-type(home-board)::view-transition-new(home-now-label),
+html:active-view-transition-type(home-board)::view-transition-new(home-week-label) {
+  animation: none;
+  width: auto;
+  height: auto;
+}
+
+html:active-view-transition-type(home-board)::view-transition-old(home-now-segment),
+html:active-view-transition-type(home-board)::view-transition-new(home-now-segment),
+html:active-view-transition-type(home-board)::view-transition-old(home-week-segment),
+html:active-view-transition-type(home-board)::view-transition-new(home-week-segment) {
+  width: auto;
+  height: auto;
+  animation-duration: 200ms;
+  animation-timing-function: linear;
+}
+
+html:active-view-transition-type(home-board)::view-transition-group(home-board) {
+  /* Switching drifts the old and new pictures beyond this box. Clipping the group shears the
+     leading card edge until the picture arrives, so the short drift must be allowed to paint. */
+  overflow: visible;
+}
+
+html:active-view-transition-type(home-board)::view-transition-old(home-board),
+html:active-view-transition-type(home-board)::view-transition-new(home-board) {
+  height: auto;
+  animation-duration: 200ms;
+  animation-timing-function: linear;
+}
+
+@keyframes home-board-out-start {
+  to {
+    opacity: 0;
+    transform: translateX(-20px);
+  }
+}
+
+@keyframes home-board-out-end {
+  to {
+    opacity: 0;
+    transform: translateX(20px);
+  }
+}
+
+@keyframes home-board-in-end {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+}
+
+@keyframes home-board-in-start {
+  from {
+    opacity: 0;
+    transform: translateX(-28px);
+  }
+}
+
+/* Unfolding and folding, the board rides with the re-centring line: `morph.ts` measures the
+   line's travel into `--home-line-travel`. The group is not clipped — the picture moves outside
+   its box. */
+@keyframes home-board-ride-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(-1 * var(--home-line-travel, 0px)));
+  }
+  60% {
+    opacity: 1;
+  }
+}
+
+@keyframes home-board-ride-out {
+  40% {
+    opacity: 0;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(var(--home-line-travel, 0px));
+  }
+}
+
+html:active-view-transition-type(home-board-next)::view-transition-old(home-board) {
+  /* Offset pictures must not add up where they overlap. */
+  mix-blend-mode: normal;
+  animation: home-board-out-start 160ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+html:active-view-transition-type(home-board-next)::view-transition-new(home-board) {
+  /* Offset pictures must not add up where they overlap. */
+  mix-blend-mode: normal;
+  animation: home-board-in-end 300ms cubic-bezier(0.2, 0, 0, 1) 40ms both;
+}
+
+html:active-view-transition-type(home-board-previous)::view-transition-old(home-board) {
+  /* Offset pictures must not add up where they overlap. */
+  mix-blend-mode: normal;
+  animation: home-board-out-end 160ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+html:active-view-transition-type(home-board-previous)::view-transition-new(home-board) {
+  /* Offset pictures must not add up where they overlap. */
+  mix-blend-mode: normal;
+  animation: home-board-in-start 300ms cubic-bezier(0.2, 0, 0, 1) 40ms both;
+}
+
+html:active-view-transition-type(home-board-unfold)::view-transition-group(home-board),
+html:active-view-transition-type(home-board-fold)::view-transition-group(home-board) {
+  overflow: visible;
+}
+
+html:active-view-transition-type(home-board-unfold)::view-transition-new(home-board) {
+  animation: home-board-ride-in 240ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+html:active-view-transition-type(home-board-fold)::view-transition-old(home-board) {
+  animation: home-board-ride-out 240ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
 /* One-shot entry for the new-chat landing heading: blur + fade in. */

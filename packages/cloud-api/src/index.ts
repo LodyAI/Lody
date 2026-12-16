@@ -15,11 +15,6 @@ import type {
   E2eeAutomaticPairingCommand,
 } from './e2ee-automatic-pairing';
 export type * from './e2ee-automatic-pairing';
-/**
- * The remote native engine switch. `disabled: true` sends every cloud desktop
- * back to the legacy path on its next start, over any local setting.
- */
-export type NativeEngineRemoteSwitch = { disabled: boolean };
 export type SubscriptionPaymentStatus = {
   billingInterval: BillingInterval;
   effectiveAt: number | null;
@@ -288,7 +283,12 @@ export type UsageTimeline = {
   startMs: number;
   endMs: number;
   bucketSizeMs: number;
-  totals: { tokens: number; costUSD: number; breakdown?: UsageTokenBreakdown };
+  totals: {
+    tokens: number;
+    costUSD: number;
+    unpricedModels?: string[];
+    breakdown?: UsageTokenBreakdown;
+  };
   users: Record<string, { name?: string; email?: string; image?: string | null }>;
   buckets: UsageTimelineBucket[];
 };
@@ -314,6 +314,7 @@ export type UsageDay = {
   totals: {
     tokens: number;
     costUSD: number;
+    unpricedModels?: string[];
     inputTokens: number;
     outputTokens: number;
     cacheReadInputTokens: number;
@@ -407,7 +408,15 @@ type GitHubProfile = {
   htmlUrl?: string;
 };
 
+export type MonthlyDiscount = {
+  startsAt: number;
+  pending: boolean;
+  standardMonthly: number;
+  exchangeOffer?: { id: string; monthly?: number; yearly?: number; endsAt: number };
+};
+
 type BillingOverview = {
+  monthlyDiscount?: MonthlyDiscount;
   billingAccountId: string | null;
   planTier: PlanTier;
   giftStackingSupported: boolean;
@@ -728,7 +737,7 @@ export type CloudApi = {
         shareRequestId: string;
         sourceSessionId: string;
         requesterUserId: string;
-        deliveryPublicKey: string;
+        deliveryXWingPublicKey: string;
       },
       SessionShareRequestResult
     >;
@@ -748,9 +757,6 @@ export type CloudApi = {
       SessionShareView
     >;
     revoke: Mutation<{ shareId: string; expectedRevision: number }, SessionShareView>;
-  };
-  nativeEngine: {
-    getSwitch: Query<Record<string, never>, NativeEngineRemoteSwitch>;
   };
   analytics: {
     getUsageSharing: Query<{ accountId?: string }, boolean>;
@@ -817,7 +823,12 @@ export type CloudApi = {
       { url: string }
     >;
     createCheckoutSession: Action<
-      CheckoutUrls & { workspaceId: string; interval: BillingInterval; referralCode?: string },
+      CheckoutUrls & {
+        workspaceId: string;
+        interval: BillingInterval;
+        referralCode?: string;
+        exchangeCampaign?: string;
+      },
       { url: string; checkoutKind?: 'subscription' | 'gift_setup' }
     >;
     createPaidWorkspaceCheckout: Action<
@@ -906,7 +917,7 @@ export type CloudApi = {
         remainingCredit: number;
         nextRenewalAt: number | null;
         promoApplied: boolean;
-        promoKind?: 'early_bird_forever' | 'campaign_once';
+        promoKind?: 'early_bird_forever' | 'campaign_once' | 'monthly_70';
         promoDiscountPercent?: number;
         promoName?: PromoCampaignName | null;
       } | null
@@ -916,7 +927,15 @@ export type CloudApi = {
       { status: 'pending' | 'expired' | 'paid' | 'none' }
     >;
     redeemStripePromotionCode: Action<
-      CheckoutUrls & { workspaceId: string; code: string },
+      CheckoutUrls & { workspaceId: string; code: string; confirmExchange?: string },
+      | { status: 'monthly_redeemed'; startsAt: number }
+      | {
+          status: 'confirm_exchange';
+          confirmation: string;
+          interval: BillingInterval;
+          amount: number;
+          durationMonths?: number;
+        }
       | { status: 'gift_redeemed'; endsAt: number; durationMonths: number }
       | { status: 'checkout_required'; url: string }
       | {
@@ -1112,8 +1131,11 @@ export type CloudApi = {
         status: 'awake' | 'waking';
         powerState: CloudMachinePowerState;
         machine: CloudMachineSummary;
+        wakeOperationId?: string;
+        wakeTelemetryReceipt?: string;
       }
     >;
+    reportWakeClientMilestone: Mutation<CloudWakeMilestoneInput, null>;
     updateSpec: Action<
       {
         workspaceId: string;
@@ -1175,6 +1197,15 @@ export type CloudApi = {
     setMachineSharedWithTeam: Mutation<
       { workspaceId: string; machineId: string; sharedWithTeam: boolean },
       { success: true; sharedWithTeam: boolean }
+    >;
+    /**
+     * `lody uninstall --remove-from-account`: the machine's own credential removes the
+     * machine from its owner's account (credential bindings revoked, registrations removed).
+     * The token authenticates the call and is itself revoked by it.
+     */
+    deregisterMachineFromCliToken: Mutation<
+      { machineId: string; cliToken: string },
+      { revokedCredentialCount: number; removedWorkspaceCount: number }
     >;
     upsertMachineRegistrationFromCliToken: Mutation<
       { machineName?: string; workspaceId: string; machineId: string; cliToken: string },
@@ -1776,3 +1807,13 @@ export type ShortcutTokenGrant = {
 export type ShortcutTokenReply =
   | { ok: true; grant: ShortcutTokenGrant }
   | { ok: false; failure: ShortcutTokenFailure };
+
+export type CloudWakeMilestoneInput = {
+  receipt: string;
+  milestone:
+    | 'ensure_awake_returned'
+    | 'daemon_online'
+    | 'turn_processing'
+    | 'first_assistant_content';
+  elapsedMs: number;
+};

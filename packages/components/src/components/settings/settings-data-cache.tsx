@@ -46,6 +46,7 @@ export type SettingsUsageTimelineData = {
   totals: {
     tokens: number;
     costUSD: number;
+    unpricedModels?: string[];
     /** Token-type split of the range. Absent when the deployment does not report it. */
     breakdown?: {
       inputTokens: number;
@@ -97,6 +98,7 @@ export type SettingsUsageDayData = {
   totals: {
     tokens: number;
     costUSD: number;
+    unpricedModels?: string[];
     inputTokens: number;
     outputTokens: number;
     cacheReadInputTokens: number;

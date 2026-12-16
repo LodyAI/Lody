@@ -202,6 +202,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       )
       return {
         ...status,
+        payload: encoded,
         command: `lody machine pair --offer ${encoded}`
       }
     })

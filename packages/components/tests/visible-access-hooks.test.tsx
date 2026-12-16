@@ -92,6 +92,10 @@ import {
 import { ENCRYPTED_SHARED_MACHINE_REFRESH_MS } from '../src/lib/encrypted-shared-machines';
 import { withoutEncryptedSharedMachines } from '../src/lib/visible-machine-index';
 import { availableLocalHistoryMachineIds } from '../src/lib/session-visibility';
+import {
+  SessionManagementDeniedError,
+  useSessionManagementGuard,
+} from '../src/hooks/use-session-management-guard';
 import { SessionHistoryAccessBoundary } from '../src/components/sessions/session-history-access-boundary';
 vi.mock('../src/components/sessions/session-history-reader', () => ({
   SessionHistoryReader: ({ sessionId }: { sessionId: string }) => (
@@ -774,6 +778,116 @@ describe('visible access hooks', () => {
       });
     });
   }
+
+  it('allows dispatching, editing, and viewing local-project sessions on a shared Cloud Machine without per-project Convex rows or legacy machine localProjects', async () => {
+    const workspaceId = 'ws-cloud-1' as WorkspaceId;
+    const cloudMachineId = 'cloud-machine-1' as MachineId;
+    const projectId = 'cloud-folder-1' as LocalProjectId;
+    const sessionId = 'cloud-session-1' as SessionId;
+    const sessionMeta: SessionMeta = {
+      ...createCachedSession('teammate-user'),
+      id: sessionId,
+      machineId: cloudMachineId,
+      project: { kind: 'local', localProjectId: projectId },
+    };
+    const cloudMachineMeta: MachineMeta = {
+      id: cloudMachineId,
+      name: 'Lody Cloud',
+      ownerUserId: `svc_ws_${workspaceId}`,
+      hostType: 'cloud',
+      cliVersion: '0.1.0',
+      os: 'linux',
+      sessions: [],
+    };
+    const { repo } = createSessionMetaRepo([sessionMeta]);
+    const runtime = {
+      workspaceId,
+      workspaceSlug: workspaceId,
+      contentMode: 'plaintext',
+      accountId: 'viewer-user',
+      repo,
+    } as unknown as WorkspaceRuntime;
+
+    queryMocks.machineRows = [
+      {
+        machineId: cloudMachineId,
+        ownerUserId: `svc_ws_${workspaceId}`,
+        sharedWithTeam: true,
+        updatedAt: 100,
+      },
+    ];
+    queryMocks.localProjectRows = [];
+    store.set(userAtom, { id: 'viewer-user', name: 'Viewer', email: 'viewer@example.test' });
+    store.set(runtimeAtom, runtime);
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(cloudMachineId)]: cloudMachineMeta });
+    store.set(sessionMetaCacheAtom, { [getSessionRoomId(sessionId)]: sessionMeta });
+
+    let guardFn: ReturnType<typeof useSessionManagementGuard> | undefined;
+    let visibleIds: string[] = [];
+    let readOnlyIds: string[] = [];
+    function CloudProbe() {
+      guardFn = useSessionManagementGuard(runtime);
+      const visible = useVisibleSessionMetas();
+      useEffect(() => {
+        visibleIds = visible.sessions.map((row) => row.id);
+        readOnlyIds = [...visible.historyOnlySessionIds];
+      }, [visible]);
+      return (
+        <SessionHistoryAccessBoundary sessionId={sessionId}>
+          <input aria-label="Cloud execution composer" />
+        </SessionHistoryAccessBoundary>
+      );
+    }
+
+    const authenticatedSession = {
+      status: 'authenticated' as const,
+      user: { id: 'viewer-user', name: 'Viewer', email: 'viewer@example.test' },
+    };
+    const authenticatedPlatform: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      identity: {
+        ...TEST_CLOUD_PLATFORM.identity,
+        session: {
+          get: () => authenticatedSession,
+          subscribe: () => () => {},
+        },
+      },
+    };
+
+    await mount(
+      workspaceId,
+      createElement(
+        PlatformContext.Provider,
+        { value: authenticatedPlatform },
+        createElement(CloudProbe)
+      )
+    );
+    expect(visibleIds).toEqual([sessionId]);
+    expect(readOnlyIds).toEqual([]);
+    expect(container.querySelector('input[aria-label="Cloud execution composer"]')).not.toBeNull();
+    expect(container.querySelector('article[aria-label="Read-only history"]')).toBeNull();
+    await expect(guardFn!([sessionId])).resolves.toBeUndefined();
+
+    // Fail closed if the service principal belongs to a different workspace.
+    queryMocks.machineRows = [
+      {
+        machineId: cloudMachineId,
+        ownerUserId: 'svc_ws_other-workspace',
+        sharedWithTeam: true,
+        updatedAt: 100,
+      },
+    ];
+    await mount(
+      workspaceId,
+      createElement(
+        PlatformContext.Provider,
+        { value: authenticatedPlatform },
+        createElement(CloudProbe)
+      )
+    );
+    expect(container.querySelector('input[aria-label="Cloud execution composer"]')).toBeNull();
+    await expect(guardFn!([sessionId])).rejects.toBeInstanceOf(SessionManagementDeniedError);
+  });
 });
 
 describe('encrypted shared machine visibility', () => {

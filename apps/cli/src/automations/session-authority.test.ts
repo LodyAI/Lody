@@ -434,8 +434,9 @@ describe('Automation Session authority', () => {
           'user',
           1
         );
-        ledger.updateWait(wait.id, 'waiting', { state: 'checking' }, 2);
-        const matched = ledger.finishWait(wait, { resumeText: 'Continue the task' }, 3);
+        const checking = ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 1 }, 2);
+        if (!checking) throw new Error('missing checking wait');
+        const matched = ledger.finishWait(checking, { resumeText: 'Continue the task' }, 3);
         const receipt = matched?.invocationId ? ledger.receipt(matched.invocationId) : undefined;
         if (!receipt) throw new Error('missing continuation receipt');
         const adapter = new AutomationSessionActionsLegacy({
@@ -473,6 +474,13 @@ describe('Automation Session authority', () => {
         const queued = await backend.getMessageQueue();
         expect(queued).toMatchObject([{ operationId: receipt.id, userTurnId: receipt.turnId }]);
         expect(queued[0]?.task).toContain('automation wake');
+        const facts: unknown = JSON.parse(queued[0]?.task.split('\n\n')[0] ?? '');
+        expect(facts).toMatchObject({
+          checks: 1,
+          matchedOnFirstCheck: true,
+          chainDepth: 1,
+          chainDepthLimit: 16,
+        });
         expect(queued[0]?.task.endsWith('Continue the task')).toBe(true);
         expect(queued).toHaveLength(1);
         expect(await adapter.reconcile(submitting)).toEqual({ state: 'queued' });

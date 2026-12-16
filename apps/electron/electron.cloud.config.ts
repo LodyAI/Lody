@@ -166,12 +166,18 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       resolve: {
         alias:
           releaseProfile.channel === 'nightly'
-            ? ['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
-                (find) => ({
-                  find,
-                  replacement: `${resolve(electronDir, 'resources/icon-nightly.png')}?asset`
-                })
-              )
+            ? [
+                ...['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
+                  (find) => ({
+                    find,
+                    replacement: `${resolve(electronDir, 'resources/icon-nightly.png')}?asset`
+                  })
+                ),
+                {
+                  find: '../../build/icon-win-transparent.png?asset',
+                  replacement: `${resolve(electronDir, 'resources/icon-nightly-tray.png')}?asset`
+                }
+              ]
             : []
       },
       envDir,
@@ -202,9 +208,13 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
           entry: fs.existsSync(resolve(electronDir, 'src/main/native-storage-smoke.mts'))
             ? {
                 index: resolve(electronDir, 'src/main/index.ts'),
-                'native-storage-smoke': resolve(electronDir, 'src/main/native-storage-smoke.mts')
+                'native-storage-smoke': resolve(electronDir, 'src/main/native-storage-smoke.mts'),
+                'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts')
               }
-            : resolve(electronDir, 'src/main/index.ts'),
+            : {
+                index: resolve(electronDir, 'src/main/index.ts'),
+                'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts')
+              },
           formats: ['cjs']
         },
         externalizeDeps: {

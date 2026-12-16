@@ -131,7 +131,6 @@ test('createDesktopAuthFetch preserves abort behavior and URL stringification', 
 })
 
 test('self-host Chromium trust requires a current, directly signed server certificate for this host', () => {
-  // Synthetic P-256 certificates only. No private keys or system trust changes.
   const ca = `-----BEGIN CERTIFICATE-----
 MIIBrDCCAVOgAwIBAgIUEEOSYTGV2Naf+rkqVr3HUIrvILYwCgYIKoZIzj0EAwIw
 JDEiMCAGA1UEAwwZRWxlY3Ryb24gU2VsZmhvc3QgVGVzdCBDQTAeFw0yNjEyMTYw

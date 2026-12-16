@@ -31,9 +31,10 @@ import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { Setup } from '../src/components/harness/setup';
 import { Settings } from '../src/components/harness/settings';
-import { ModelsPanel, ProvidersPanel } from '../src/components/harness/panels';
+import { ModelsPanel, PermissionsPanel, ProvidersPanel } from '../src/components/harness/panels';
 import {
   SorbetBridge,
+  sorbet,
   sorbetStoreAccess,
   supportsSorbetEndpointEdit,
   supportsSorbetHostSettings,
@@ -96,6 +97,7 @@ const mounted = vi.hoisted(() => ({
   selected: '',
   create: async (_config: unknown) => {},
   retry: async (_id: string) => {},
+  removeSetup: async (_id: string) => {},
   probe: async () => ({ success: true }),
   authTargets: [] as MachineAcpAuthenticationArgs[],
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
@@ -229,11 +231,11 @@ vi.mock('@/atoms/agents', async () => {
   return {
     getAgentConfigsByMachineAtomFamily: () => configs,
     getAllAgentConfigAtom: configs,
-    cmdUpdateAgentConfigAtom: atom(null),
+    cmdPatchAgentConfigAtom: atom(null),
     getAllProviderSetupsAtom: atom([]),
     cmdCreateProviderSetupAtom: atom(null, (_get, _set, config) => mounted.create(config)),
     cmdRetryProviderSetupAtom: atom(null, (_get, _set, id) => mounted.retry(id)),
-    deleteProviderSetupAtom: atom(null),
+    deleteProviderSetupAtom: atom(null, (_get, _set, id: string) => mounted.removeSetup(id)),
   };
 });
 
@@ -342,6 +344,32 @@ describe('an unreadable machine store', () => {
     }
   };
 
+  /** Mount one button that runs a bridge action and wait until that action settles. */
+  const renderAction = async (label: string, run: () => Promise<void>) => {
+    const finished = { current: false };
+    await render(
+      <SorbetBridge>
+        <button
+          type="button"
+          onClick={() => {
+            void run().finally(() => {
+              finished.current = true;
+            });
+          }}
+        >
+          {label}
+        </button>
+      </SorbetBridge>
+    );
+    await act(async () => {
+      container.querySelector('button')?.click();
+      for (let turn = 0; turn < 20 && !finished.current; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(finished.current).toBe(true);
+  };
+
   it('reports the workspace before reaching for RPC the machine does not answer', async () => {
     await render(
       <SorbetBridge>
@@ -393,6 +421,56 @@ describe('an unreadable machine store', () => {
       (button) => button.textContent?.trim() === 'Add endpoint'
     );
     expect(add?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('drops an explicit profile model pick when the endpoint that served it is removed', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    harness.setProfileDefault('mainModel', 'gateway/meridian');
+    const deleted: string[] = [];
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetProviders: async (
+        id: string,
+        request: { method: string; params?: { providerId?: string } }
+      ) => {
+        if (request.method === 'sorbet/providers-delete') {
+          deleted.push(request.params?.providerId ?? '');
+          return { type: 'sorbet/providers-delete' };
+        }
+        return runtime.requestLocalSorbetProviders(id, request);
+      },
+    } as never);
+
+    await renderAction('delete', () => sorbet.deleteEndpoint('gateway'));
+
+    expect(deleted).toEqual(['gateway']);
+    expect(getHarness().profile.mainModel).toBe('');
+    expect(getHarness().profileKeys ?? []).not.toContain('mainModel');
+  });
+
+  it('keeps an explicit profile model pick when the Provider is only disconnected', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    harness.setProfileDefault('mainModel', 'anthropic/claude-sonnet');
+    const loggedOut: string[] = [];
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async (
+        id: string,
+        request: { method: string; params?: { providerId?: string } }
+      ) => {
+        if (request.method === 'sorbet/credentials-logout') {
+          loggedOut.push(request.params?.providerId ?? '');
+          return { type: 'sorbet/credentials-logout' };
+        }
+        return runtime.requestLocalSorbetCredentials(id, request);
+      },
+    } as never);
+
+    await renderAction('disconnect', () => sorbet.disconnect('anthropic'));
+
+    expect(loggedOut).toEqual(['anthropic']);
+    expect(getHarness().profile.mainModel).toBe('anthropic/claude-sonnet');
+    expect(getHarness().profileKeys).toContain('mainModel');
   });
 
   it('does not ask for a provider before a model list it could not read', async () => {
@@ -789,6 +867,9 @@ describe('original provider onboarding', () => {
     });
     mounted.configs = [];
     mounted.authTargets = [];
+    mounted.create = async () => {};
+    mounted.retry = async () => {};
+    mounted.removeSetup = async () => {};
     mounted.probe = async () => ({ success: true });
     harness.reset();
     harness.select(machineId);
@@ -897,7 +978,8 @@ describe('original provider onboarding', () => {
         (button) => button.textContent?.trim() === 'Sign in'
       );
     await act(async () => signIn()?.click());
-    expect(container.textContent).toContain('Try again');
+    expect(container.textContent).toContain('MyMac');
+    expect(container.textContent).toContain('try again');
     expect(signIn()?.disabled).toBe(false);
     mounted.retry = async (id) => {
       retried.push(id);
@@ -908,6 +990,85 @@ describe('original provider onboarding', () => {
     expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([pending.id]);
   });
 
+  it('explains a runtime-unavailable failure on its machine and removes setup here', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'failed',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      failureCode: 'runtime-unavailable',
+    };
+    store.set(setupsAtom, [pending]);
+    const removed: string[] = [];
+    mounted.removeSetup = async (id) => {
+      removed.push(id);
+      store.set(setupsAtom, []);
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('Lody Agent on MyMac');
+    expect(container.textContent).toContain('bubblewrap');
+    expect(container.textContent?.split('bubblewrap').length).toBe(2);
+    expect(container.textContent).toContain('Failure code: runtime-unavailable');
+    expect(container.textContent).toContain('Retry after fixing MyMac');
+    const remove = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Remove setup'
+    );
+    expect(remove).toBeDefined();
+    await act(async () => remove?.click());
+    expect(removed).toEqual([pending.id]);
+    expect(container.textContent).not.toContain('bubblewrap');
+  });
+
+  it('lets rows retarget while setup is queued instead of spinning every row', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'queued',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    store.set(setupsAtom, [pending]);
+    let created = 0;
+    mounted.create = async () => {
+      created += 1;
+    };
+    mounted.retry = async () => {
+      throw new Error('must not retry a running setup');
+    };
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    expect(container.textContent).toContain('Lody Agent on MyMac');
+    expect(container.textContent).toContain('Waiting for the target machine');
+    const signIn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Sign in'
+      );
+    expect(signIn()?.disabled).toBe(false);
+    await act(async () => signIn()?.click());
+    expect(created).toBe(0);
+    await act(async () =>
+      store.set(setupsAtom, [{ ...pending, status: 'awaiting-auth', attempt: 2 }])
+    );
+    expect(mounted.authTargets.map(({ configId }) => configId)).toEqual([pending.id]);
+  });
   it('does not continue the old sign-in when preparation settles after a machine switch', async () => {
     let created: AgentConfigMeta | undefined;
     let finish!: () => void;
@@ -1511,6 +1672,65 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     ).toBe('true');
   });
 
+  it('draws the settings a host-settings write answered with, not the re-read after it', async () => {
+    const requests: Array<{ method: string; params?: unknown }> = [];
+    let reads = 0;
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-host-write',
+      requestLocalSorbetHostSettings: (
+        _id: string,
+        request: { method: string; params?: unknown }
+      ) => {
+        requests.push(request);
+        if (request.method === 'sorbet/host-settings-update') {
+          return Promise.resolve({
+            type: 'sorbet/host-settings-update',
+            settings: { sandboxMode: 'disabled' },
+          });
+        }
+        reads += 1;
+        // The read that follows a write is the recovery path. Leaving it
+        // unanswered proves the control moved on the write's own answer.
+        if (reads > 1) return new Promise(() => {});
+        return Promise.resolve({
+          type: 'sorbet/host-settings-get',
+          settings: { sandboxMode: 'workspace-write' },
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <SorbetBridge>
+            <PermissionsPanel scope="profile" />
+          </SorbetBridge>
+        </Provider>
+      );
+    });
+    for (let turn = 0; turn < 10 && getHarness().hostSettingsStatus !== 'ready'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(getHarness().hostSettings?.sandboxMode).toBe('workspace-write');
+
+    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]');
+    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+
+    const off = Array.from(fileAccess?.querySelectorAll('[role="radio"]') ?? []).find(
+      (button) => button.textContent?.trim() === 'Off'
+    );
+    await act(async () => off?.click());
+
+    const writes = requests.filter((request) => request.method === 'sorbet/host-settings-update');
+    expect(writes).toEqual([
+      { method: 'sorbet/host-settings-update', params: { patch: { sandboxMode: 'disabled' } } },
+    ]);
+    expect(getHarness().hostSettings?.sandboxMode).toBe('disabled');
+    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+  });
   it('keeps painted providers visible across SorbetBridge remounts while revalidating', async () => {
     let blockRevalidation = false;
     let releaseCatalog!: () => void;

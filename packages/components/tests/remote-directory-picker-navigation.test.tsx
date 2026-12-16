@@ -40,8 +40,7 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
     id: machineId,
     name: 'Machine',
     online: true,
-    ownerName: null,
-    canAddProjects: true,
+    ownership: { kind: 'own' },
     supportsCreateDirectory: true,
   };
   function setup(overrides: Partial<RemoteDirectoryOps> = {}, initialPath?: string) {
@@ -121,7 +120,7 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
     for (const patch of [
       { online: false },
       { supportsCreateDirectory: false },
-      { canAddProjects: false },
+      { ownership: { kind: 'teammate', ownerName: null } },
     ]) {
       await h.render([{ ...ownMachine, ...patch }]);
       await act(async () => controller!.createFolder());
@@ -259,8 +258,7 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
             id: machineId,
             name: 'Machine',
             online: true,
-            ownerName: null,
-            canAddProjects: true,
+            ownership: { kind: 'own' },
           },
         ],
         initialMachineId: machineId,

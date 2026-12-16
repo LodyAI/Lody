@@ -275,7 +275,7 @@ describe('desktop onboarding flow', () => {
     }
   );
 
-  it('keeps local projects and Back available when restored encrypted projects offer control/pairing', async () => {
+  it('keeps local projects and Back available when restored encrypted projects offer the encryption settings', async () => {
     store.set(workspaceContentModeAtom, {
       accountId: 'account',
       workspaceId,
@@ -331,8 +331,8 @@ describe('desktop onboarding flow', () => {
         }),
         createRoute({
           getParentRoute: () => base,
-          path: '/workspace/e2ee/$workspaceId',
-          component: () => <p>Control and pairing</p>,
+          path: '/$workspaceName/settings/encryption',
+          component: () => <p>Encryption settings</p>,
         }),
       ]),
     });
@@ -350,16 +350,16 @@ describe('desktop onboarding flow', () => {
     expect(findButton(container, 'Connect a GitHub repository').disabled).toBe(true);
     await act(async () => findButton(container, 'Back').click());
     expect(back).toHaveBeenCalledOnce();
-    const control = container.querySelector<HTMLAnchorElement>('a[href*="/workspace/e2ee/"]');
+    const control = container.querySelector<HTMLAnchorElement>('a[href*="/settings/encryption"]');
     expect(control).not.toBeNull();
     const pathname = window.location.pathname;
     await act(async () => {
       control!.click();
       await router.load();
     });
-    expect(router.state.location.pathname).toBe('/workspace/e2ee/workspace-1');
+    expect(router.state.location.pathname).toBe('/workspace-1/settings/encryption');
     expect(window.location.pathname).toBe(pathname);
-    expect(container.textContent).toContain('Control and pairing');
+    expect(container.textContent).toContain('Encryption settings');
   });
 
   it('guides missing personal GitHub authorization to settings before starting App installation', async () => {

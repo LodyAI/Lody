@@ -305,7 +305,6 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       return result;
     };
 
-    // 1. TS peer seeds a Today page (2026-12-14) with LoroText mention marks -> Rust resolves & redacts.
     const tsDate = '2026-12-14';
     const tsDocId = `today-${encodeURIComponent(userId)}-${tsDate}`;
     const tsStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${tsDate}`)}`;
@@ -389,7 +388,6 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
     });
     assert.equal(searchHidden.hits.length, 0);
 
-    // 2. Rust adds a Today page (2026-12-15) with links + fenced code block -> TS peer decodes exact marks.
     const rustDate = '2026-12-15';
     const rustStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${rustDate}`)}`;
     const fencedInput = [
@@ -431,7 +429,6 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       `Fenced link must stay literal: ${peerInitial.rawText}`
     );
 
-    // 3. Edit preservation: rendered expectText works, dropping/swapping mention fails without allowDropMentions.
     const readRust = await callToday('lody_today', 'read', { date: rustDate });
     const renderedBeforeEdit = String(readRust.nodes[0].text);
 
@@ -460,7 +457,6 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
     assert.equal(preservedEdit.sync, 'synced');
     assert.equal(preservedEdit.node.mentions.length, 2);
 
-    // 4. Same-process outage -> pending -> outage clears -> auto-replays to TS peer WITHOUT another edit.
     blockTodayWrites = true;
     const reconnectPendingEdit = await callToday('lody_today_edit', 'edit', {
       date: rustDate,
@@ -493,7 +489,6 @@ test('Today normal cloud sync, mention parsing/resolution/edit-preservation, and
       5_000
     );
 
-    // 5. Outage -> pending -> daemon restart/reconnect -> auto-replays to TS peer WITHOUT another edit.
     blockTodayWrites = true;
     const restartPendingEdit = await callToday('lody_today_edit', 'edit', {
       date: rustDate,
@@ -807,7 +802,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
     });
     const run = daemonProc.runInfo;
 
-    // Pair & activate Rust daemon into E2EE workspace via Electron Main pairing flow.
     const desktop = makeDesktopLocalPairing({
       db,
       workspaceId: wsId,
@@ -871,7 +865,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
     assert.equal(act.status, 200, act.raw);
     assert.equal(act.data?.ok, true, act.raw);
 
-    // Mint E2EE content token for the independent TS E2EE peer.
     const contentTokenRes = await convex('action', 'e2eeContent:contentStreamsToken', {
       workspaceId: wsId,
       credential: ownerCredential,
@@ -973,7 +966,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       return JSON.parse(res.data.result.content[0].text);
     };
 
-    // Wait until Rust daemon's E2EE mount has ingested the encrypted Meta update.
     await waitUntil(
       async () => {
         const res = await callToday('lody_today', 'list', {});
@@ -994,7 +986,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
     assert.equal(addRes.sync, 'synced');
     const nodeId = addRes.createdIds[0] as string;
 
-    // Verify Rust read resolves accessible session + member mention and redacts hiddenTitleCanary.
     const readRes = await callToday('lody_today', 'read', { date: rustDate });
     assert.equal(readRes.ok, true, JSON.stringify(readRes));
     const rendered = String(readRes.nodes[0].text);
@@ -1011,7 +1002,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
     );
     assert.ok(!rendered.includes(hiddenTitleCanary), 'Hidden session title must never leak');
 
-    // Independent TS E2EE peer decrypts the encrypted Today stream and checks exact LoroText marks.
     const todayStreamUrl = createLoroStreamUrl({
       baseUrl: gatewayBaseUrl,
       bucketId: 'lody-ec',
@@ -1042,7 +1032,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       { kind: 'session', id: hiddenSid },
     ]);
 
-    // Independent TS E2EE peer appends a second node with a member mention -> Rust pulls & decrypts.
     const peerTree = peerDoc.getTree('outline');
     const peerNode2 = peerTree.createNode();
     const peerText2 = peerNode2.data.setContainer('text', new LoroText());
@@ -1060,7 +1049,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       `From TS E2EE peer [@${collabUserId}](lody://member/${collabUserId})`
     );
 
-    // E2EE outage (503 on Today stream write) -> pending -> daemon restart -> auto-replays WITHOUT another edit -> TS E2EE peer decrypts.
     const pendingDate = '2026-12-16';
     const pendingDocId = `today-${encodeURIComponent(accountId)}-${pendingDate}`;
     const pendingStreamUrl = createLoroStreamUrl({
@@ -1069,7 +1057,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       streamId: getLoroStreamIdForDocId(wsId, pendingDocId),
     });
     const pendingPath = new URL(pendingStreamUrl).pathname;
-    // Fail initial push AND any immediate in-process retry before we stop the daemon for restart verification.
     cloud.failOnce(pendingPath, 503);
     cloud.failOnce(pendingPath, 503);
     const pendingAdd = await callToday('lody_today_edit', 'add', {
@@ -1084,7 +1071,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       'Dirty E2EE Today pending manifest must be persisted on failure'
     );
 
-    // Restart Rust daemon against the same sandbox (re-mounting E2EE workspace) and do NOT issue any follow-up edit.
     await daemonProc.restart();
 
     const pendingPeerDoc = new LoroDoc();
@@ -1124,7 +1110,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       await pendingPeerCrdt.close().catch(() => {});
     }
 
-    // E2EE in-process outage (single 503) -> pending -> auto-replays WITHOUT another edit -> TS E2EE peer decrypts.
     const reconnectDate = '2026-12-17';
     const reconnectDocId = `today-${encodeURIComponent(accountId)}-${reconnectDate}`;
     const reconnectStreamUrl = createLoroStreamUrl({
@@ -1173,7 +1158,6 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       await reconnectPeerCrdt.close().catch(() => {});
     }
 
-    // Zero plaintext leaks on the fake E2EE server!
     assert.deepEqual(
       cloud.getViolations(),
       [],

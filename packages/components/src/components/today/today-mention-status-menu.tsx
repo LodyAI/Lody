@@ -265,7 +265,8 @@ function useCanManageSessionStatus(sessionId: SessionId): boolean {
   const writable = useStatusViewWritable(useOrganization().role);
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const userId = useAtomValue(userAtom)?.id ?? null;
-  const { visibleMachineIds, ownedMachineIds } = useVisibleMachineIdSet();
+  const { visibleMachineIds, ownedMachineIds, openLocalProjectMachineIds } =
+    useVisibleMachineIdSet();
   const { visibleLocalProjectKeys } = useVisibleLocalProjectKeySet();
   if (!writable || !meta || meta.isArchived === true) return false;
   if (platform.kind === 'local') return true;
@@ -274,6 +275,7 @@ function useCanManageSessionStatus(sessionId: SessionId): boolean {
     visibleMachineIds,
     visibleLocalProjectKeys,
     userId,
-    ownedMachineIds
+    ownedMachineIds,
+    openLocalProjectMachineIds
   );
 }

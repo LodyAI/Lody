@@ -496,7 +496,7 @@ export function AppearanceSettingsView({
               <span {...stylex.props(styles.terminalPrompt)} aria-hidden="true">
                 $
               </span>
-              <span {...stylex.props(styles.terminalCommand)}>npx lody daemon start</span>
+              <span {...stylex.props(styles.terminalCommand)}>lody daemon start</span>
               <span {...stylex.props(styles.terminalCursor)} aria-hidden="true" />
             </div>
           </div>

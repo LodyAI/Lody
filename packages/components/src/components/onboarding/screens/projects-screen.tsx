@@ -157,7 +157,7 @@ export interface ProjectsScreenViewProps {
   localImportDisabledHint?: string;
   /** Whether the connect-GitHub action is enabled (workspace ready). */
   canConnectGitHub: boolean;
-  encryptedWorkspaceId?: string;
+  encryptedWorkspaceSlug?: string;
   /** True while the GitHub repository list is still loading. */
   loadingRepos: boolean;
   selectedProjectKey?: string | null;
@@ -179,7 +179,7 @@ export function ProjectsScreenView({
   localImportDisabledHint,
   canConnectGitHub,
   loadingRepos,
-  encryptedWorkspaceId,
+  encryptedWorkspaceSlug,
   selectedProjectKey,
   onSelectProject,
   onAddLocal,
@@ -294,8 +294,11 @@ export function ProjectsScreenView({
           />
         </div>
 
-        {encryptedWorkspaceId ? (
-          <Link to="/workspace/e2ee/$workspaceId" params={{ workspaceId: encryptedWorkspaceId }}>
+        {encryptedWorkspaceSlug ? (
+          <Link
+            to="/$workspaceName/settings/encryption"
+            params={{ workspaceName: encryptedWorkspaceSlug }}
+          >
             {t('e2ee.control.title')}
           </Link>
         ) : null}
@@ -577,7 +580,9 @@ export function ProjectsScreen({ onBack, onSkip, onComplete }: ProjectsScreenPro
       canImportLocal={canImportLocal}
       localImportDisabledHint={localImportDisabledHint}
       canConnectGitHub={canUseGitHub && workspaceId !== null && githubManageStatus === 'allowed'}
-      encryptedWorkspaceId={legacyStatus === 'blocked' && workspaceId ? workspaceId : undefined}
+      encryptedWorkspaceSlug={
+        legacyStatus === 'blocked' && workspaceSlug ? workspaceSlug : undefined
+      }
       loadingRepos={
         canUseGitHub && workspaceId !== null && legacyStatus !== 'blocked' && repos === undefined
       }

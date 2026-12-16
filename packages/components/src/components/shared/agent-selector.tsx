@@ -8,7 +8,7 @@ import {
   type MachineId,
   type MachineViewMeta,
 } from '@lody/shared';
-import { getAllAgentConfigAtom } from '@/atoms';
+import { getRunnableAgentConfigsAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { Bot } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -93,7 +93,7 @@ export function AgentSelector({
   getOptionIcon,
 }: AgentSelectorProps) {
   const { t } = useTranslation();
-  const executorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const machineList = useOnlineMachines(allowedMachineIds);
 
   const selectedValue = value ? `${value.agentId}:${value.machineId}` : undefined;

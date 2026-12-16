@@ -17,7 +17,7 @@ import {
   presetTimeFormatter,
   resolveCustomLaterTime,
 } from '../src/components/mobile/mobile-later-sheet';
-import { planStatusUndo } from '../src/components/mobile/use-mobile-status-actions';
+import { planStatusUndo, statusFieldsOf } from '../src/components/mobile/use-mobile-status-actions';
 import { toStatusViewSession } from '../src/components/mobile/mobile-status-view';
 import { initI18n } from '../src/i18n';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -91,7 +91,7 @@ function apply(host: Host, state: StatusViewState, command: StatusViewCommand): 
 type HarnessOptions = {
   writable?: boolean;
   preferable?: boolean;
-  groupBy?: 'status' | 'project';
+  groupBy?: 'status' | 'project' | 'date' | 'none';
   scopeHiddenCounts?: Record<string, number>;
 };
 
@@ -166,6 +166,13 @@ function Harness({
             })
           ),
         onArchive: () => {},
+        onSetParentConversation: async (id, parentId) =>
+          update((current) => ({
+            ...current,
+            chats: current.chats.map((chat) =>
+              chat.id === id ? { ...chat, openedByRowSessionId: parentId } : chat
+            ),
+          })),
       }}
     />
   );
@@ -259,13 +266,40 @@ describe('phone Status grouping', () => {
 
   it('shows Pinned, then Focus, with Later and Settled collapsed until opened', () => {
     render({ chats: tiers(), sections: [] });
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b']);
+    // Seven quiet days never settle a conversation: it stays in Focus, marked idle.
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet']);
     expect(text()).toContain('Later');
     act(() => heading('Later').click());
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'later']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet', 'later']);
     expect(rowElement('later').textContent).toContain('3h');
     act(() => heading('Settled').click());
-    expect(rowTitles().slice(-2).sort()).toEqual(['quiet', 'settled']);
+    expect(rowTitles().slice(-1)).toEqual(['settled']);
+  });
+
+  it('marks a Focus row quiet for seven days as idle, and nothing else', () => {
+    render({
+      chats: [
+        ...tiers(),
+        item({
+          id: 'quiet-working',
+          latestMessageAt: NOW - 9 * DAY,
+          lastMessageAt: NOW - 9 * DAY,
+          isWorking: true,
+        }),
+      ],
+      sections: [],
+    });
+    const idleRows = () =>
+      Array.from(container.querySelectorAll('[data-chat-row-id]'))
+        .filter((row) => row.querySelector('[data-idle-mark]'))
+        .map((row) => row.getAttribute('data-chat-row-id'));
+    expect(idleRows()).toEqual(['quiet']);
+    const mark = rowElement('quiet').querySelector('[data-idle-mark]')!;
+    expect(mark.getAttribute('aria-label')).toBe('Idle');
+    expect(mark.getAttribute('title')).toBe('Quiet for 7 days');
+
+    render({ chats: tiers(), sections: [] }, { groupBy: 'project' });
+    expect(idleRows()).toEqual(['quiet']);
   });
 
   it('folds Settled past 20 rows behind Show more', () => {
@@ -307,11 +341,11 @@ describe('phone Status grouping', () => {
     render({ chats: tiers(), sections: [], holdWrites: true });
     longPress('focus-a');
     clickSheet('Move down');
-    expect(rowTitles()).toEqual(['pinned', 'focus-b', 'focus-a']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-b', 'focus-a', 'quiet']);
     act(() => setHost((host) => ({ ...host, holdWrites: false })));
     longPress('focus-b');
     clickSheet('Move down');
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet']);
   });
 
   it('drops the held order when the write is refused', async () => {
@@ -319,7 +353,7 @@ describe('phone Status grouping', () => {
     longPress('focus-a');
     clickSheet('Move down');
     await act(async () => {});
-    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b']);
+    expect(rowTitles()).toEqual(['pinned', 'focus-a', 'focus-b', 'quiet']);
   });
 
   it('drags a Settled row into Focus', () => {
@@ -566,6 +600,162 @@ describe('phone Status grouping', () => {
   });
 });
 
+describe('Settled in every grouping', () => {
+  const projectChats = (): MobileConversationItem[] => [
+    item({
+      id: 'alpha-open',
+      projectKey: 'p1',
+      projectLabel: 'Alpha',
+      latestMessageAt: NOW - HOUR,
+    }),
+    item({
+      id: 'alpha-done',
+      projectKey: 'p1',
+      projectLabel: 'Alpha',
+      settledAt: NOW - 2 * HOUR,
+      latestMessageAt: NOW - 3 * HOUR,
+      lastMessageAt: NOW - 3 * HOUR,
+    }),
+    item({
+      id: 'beta-done',
+      projectKey: 'p2',
+      projectLabel: 'Beta',
+      settledAt: NOW - HOUR,
+      latestMessageAt: NOW - 4 * HOUR,
+      lastMessageAt: NOW - 4 * HOUR,
+    }),
+    item({
+      id: 'beta-quiet',
+      projectKey: 'p2',
+      projectLabel: 'Beta',
+      latestMessageAt: NOW - 8 * DAY,
+      lastMessageAt: NOW - 8 * DAY,
+    }),
+    item({ id: 'pinned-done', isPinned: true, settledAt: NOW }),
+  ];
+  const listed = () =>
+    Array.from(container.querySelectorAll('[data-chat-row-id]')).map(
+      (row) => row.getAttribute('data-chat-row-id') ?? ''
+    );
+
+  for (const groupBy of ['project', 'date', 'none'] as const) {
+    it(`gathers settled conversations at the end of the ${groupBy} list, collapsed`, () => {
+      render({ chats: projectChats(), sections: [] }, { groupBy });
+      expect(listed()).toEqual(expect.arrayContaining(['pinned-done', 'alpha-open', 'beta-quiet']));
+      expect(listed()).not.toContain('alpha-done');
+      expect(listed()).not.toContain('beta-done');
+      const toggle = heading('Settled');
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(toggle.textContent).toContain('Settled2');
+      act(() => toggle.click());
+      // Newest settle first, after every other section.
+      expect(listed().slice(-2)).toEqual(['beta-done', 'alpha-done']);
+      // The section mixes projects, so its rows name theirs (the in-project list has one).
+      if (groupBy !== 'none') expect(rowElement('beta-done').textContent).toContain('Beta');
+    });
+  }
+
+  it('offers the Status grouping Settled actions there', () => {
+    render({ chats: projectChats(), sections: [] }, { groupBy: 'project' });
+    act(() => heading('Settled').click());
+    const actions = Array.from(
+      rowElement('alpha-done').querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
+    ).map((button) => button.getAttribute('aria-label'));
+    expect(actions).toEqual(['Pin', 'Archive']);
+    longPress('alpha-done');
+    expect(sheetButtons()).toEqual(
+      expect.arrayContaining(['Move to Focus', 'Later', 'Pin Session', 'Archive Session'])
+    );
+    clickSheet('Move to Focus');
+    // Back in its project's section; Settled keeps only the other one.
+    expect(currentHost.chats.find((chat) => chat.id === 'alpha-done')?.focusRestoredAt).toBe(NOW);
+    expect(heading('Settled').textContent).toContain('Settled1');
+    expect(
+      container.querySelector('[data-chat-row-id="alpha-done"]:not([data-status-row-id])')
+    ).not.toBeNull();
+  });
+});
+
+describe('pinned rows, parents and nested drags', () => {
+  it('settles a pinned row from its menu, which unpins it', () => {
+    render({ chats: [item({ id: 'pin', isPinned: true }), item({ id: 'f' })], sections: [] });
+    longPress('pin');
+    clickSheet('Settle');
+    const pin = currentHost.chats.find((chat) => chat.id === 'pin')!;
+    expect(pin.isPinned).toBe(false);
+    expect(pin.settledAt).toBe(NOW);
+    act(() => heading('Settled').click());
+    expect(
+      container.querySelector('[data-status-area="settled"][data-status-row-id="pin"]')
+    ).not.toBeNull();
+  });
+
+  it('swipes Settle in a named pin section and Archive in the default one', () => {
+    render({
+      chats: [
+        item({ id: 'default-pin', isPinned: true }),
+        item({ id: 'named-pin', isPinned: true, pinSectionId: 'work', orderKey: '80' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    const actionsOf = (id: string) =>
+      Array.from(
+        rowElement(id).querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
+      ).map((button) => button.getAttribute('aria-label'));
+    expect(actionsOf('default-pin')).toEqual(['Unpin', 'Archive']);
+    expect(actionsOf('named-pin')).toEqual(['Unpin', 'Settle']);
+  });
+
+  it('sets, changes and detaches a parent from the row menu', () => {
+    render({
+      chats: [
+        item({ id: 'opener', orderKey: '80' }),
+        item({ id: 'child', openedBySessionId: 'opener', openedByRowSessionId: 'opener' }),
+      ],
+      sections: [],
+    });
+    longPress('opener');
+    expect(sheetButtons()).toContain('Set parent conversation…');
+    expect(sheetButtons()).not.toContain('Detach as standalone');
+    act(() => document.body.click());
+    render({
+      chats: [
+        item({ id: 'opener', orderKey: '80' }),
+        item({ id: 'child', openedBySessionId: 'opener', openedByRowSessionId: 'opener' }),
+      ],
+      sections: [],
+    });
+    longPress('child');
+    expect(sheetButtons()).toContain('Change parent conversation…');
+    clickSheet('Detach as standalone');
+    expect(rowElement('child').getAttribute('data-status-root-id')).toBe('child');
+  });
+
+  it('drags a nested conversation on its own, leaving its opener in place', () => {
+    render({
+      chats: [
+        item({ id: 'pin', isPinned: true }),
+        item({ id: 'opener', orderKey: '80' }),
+        item({ id: 'child', openedBySessionId: 'opener', openedByRowSessionId: 'opener' }),
+      ],
+      sections: [],
+    });
+    const target = rowElement('pin');
+    target.getBoundingClientRect = () => ({ top: 0, height: 40, bottom: 40 }) as DOMRect;
+    document.elementFromPoint = () => target;
+    const dragged = rowElement('child');
+    pointer('pointerdown', dragged, 10, 300);
+    act(() => vi.advanceTimersByTime(LIFT_DELAY_MS));
+    pointer('pointermove', dragged, 10, 100);
+    pointer('pointermove', dragged, 10, 30);
+    expect(container.querySelector('[data-status-drop-indicator]')).not.toBeNull();
+    pointer('pointerup', dragged, 10, 30);
+    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBe(true);
+    expect(currentHost.chats.find((chat) => chat.id === 'opener')?.isPinned).toBeUndefined();
+    expect(rowElement('child').getAttribute('data-status-area')).toBe('pinned');
+  });
+});
+
 describe('phone Later sheet and Undo', () => {
   it('mounts the list and picks a Later preset under zh_CN without Intl RangeError', () => {
     const zhI18n = createTestI18n({ language: 'zh_CN' });
@@ -615,5 +805,16 @@ describe('phone Later sheet and Undo', () => {
     expect(planStatusUndo(before, after)).toEqual([
       { sessionId: 'root', patch: before.get('root') },
     ]);
+  });
+
+  it('Undo of a settled pin pins it again in its section', () => {
+    const before = statusFieldsOf({ isPinned: true, pinSectionId: 'work', orderKey: '80' });
+    const after = statusFieldsOf({ settledAt: NOW, orderKey: '80' });
+    const [write] = planStatusUndo(new Map([['pin', before]]), new Map([['pin', after]]));
+    expect(write?.patch).toMatchObject({
+      isPinned: true,
+      pinSectionId: 'work',
+      settledAt: undefined,
+    });
   });
 });

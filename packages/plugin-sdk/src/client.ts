@@ -338,6 +338,15 @@ export interface ClientPluginRegistry {
       handler: (event: ClientHostEventMap[K]) => void | Promise<void>
     ): () => void;
   };
+  /**
+   * Calls one of this extension's machine mutations outside React render. Event
+   * handlers and background work are not render contexts, where `useMutation` runs.
+   */
+  mutate<S extends MachinePluginScope, TInput extends z.ZodType, TOutput extends z.ZodType>(
+    target: ScopeTarget<S>,
+    mutation: MutationDescriptor<S, TInput, TOutput>,
+    input: z.input<TInput>
+  ): Promise<z.infer<TOutput>>;
   readonly config: {
     get<
       TConfig extends Readonly<Record<string, ReadonlyJsonPrimitive>> = Readonly<

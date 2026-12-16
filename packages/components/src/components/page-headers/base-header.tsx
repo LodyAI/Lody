@@ -1,7 +1,7 @@
 import { E2eeDeviceRequestsButton } from '@/components/pages/e2ee-automatic-pairing';
 import type { CSSProperties, ReactNode } from 'react';
 import { Menu } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
 import { useIsMobile } from '../../hooks/use-mobile';

@@ -39,6 +39,7 @@ export type ShortcutCommandId =
   | 'session.cycleProvider'
   | 'session.cycleModel'
   | 'session.cycleThinkEffort'
+  | 'session.togglePlan'
   | 'mention.toggleSessionProjectScope';
 
 type CommandKeybindings = Array<string | KeyBinding>;
@@ -117,6 +118,11 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   'session.cycleProvider': [],
   'session.cycleModel': [],
   'session.cycleThinkEffort': [],
+  // ⌥⇧P toggles plan mode while the composer is focused: P for plan, and the
+  // plain Tab family is already spoken for (Tab accepts a suggestion or
+  // commits a mention, ⇧Tab cycles the agent mode, both mirrored in the
+  // mention menu contract). Not taken by any other binding.
+  'session.togglePlan': [whileComposerFocused('Alt+Shift+p')],
   'mention.toggleSessionProjectScope': [],
 };
 

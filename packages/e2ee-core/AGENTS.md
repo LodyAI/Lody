@@ -38,6 +38,14 @@ whitepaper, Specs, decisions and this package's docs. Contract:
   its revision. Client wrapping uses DAG-CBOR text AAD; never expand the ledger
   CBOR subset to encode it. Shared bytes are pinned by `test/client-custody-vector.json`.
 
+Device-local Node SQLite stores (installed keys, ledger pin, ledger feed, receive, repair and
+distribution journals, epoch candidates) are pinned by `test/previous-format/state/`, written by
+the previous release and opened by its test. Browser/IndexedDB custody is not covered by that
+fixture, only by the shared vectors. A change to a covered format either migrates that state, or
+regenerates it with `test/previous-format/generate.ts` together with an explicit
+compatibility-break note in the PR and owner approval; never edit the fixture or the test to make
+it pass silently.
+
 ## Documentation
 
 - Every public export, namespace export and service member has JSDoc;

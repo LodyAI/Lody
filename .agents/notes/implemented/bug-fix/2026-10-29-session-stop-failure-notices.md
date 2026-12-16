@@ -78,7 +78,7 @@ the real system-message row and checks visible title, guidance and full raw erro
 The cases live in
 [`session-execution-service.test.ts`](../../../../apps/cli/tests/session-execution-service.test.ts),
 [`message-handler-turn-history-gate.test.ts`](../../../../apps/cli/tests/message-handler-turn-history-gate.test.ts)
-and [`chat-failed-detail-dialog.test.tsx`](../../../../packages/components/tests/chat-failed-detail-dialog.test.tsx).
+and [`agent-warning-notice.test.tsx`](../../../../packages/components/tests/agent-warning-notice.test.tsx).
 The three states have real-component
 [Storybook examples](../../../../packages/components/src/stories/AgentWarningNotice.stories.tsx).
 

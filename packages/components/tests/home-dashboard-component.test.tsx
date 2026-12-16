@@ -21,11 +21,7 @@ import { initI18n } from '../src/i18n';
 import type { HomeBoard } from '../src/lib/home-board';
 import { buildHomeNow, type HomeNowRow } from '../src/lib/home-now';
 import { buildHomeWeek } from '../src/lib/home-week';
-import type {
-  HomeWeekForecast,
-  HomeWeekUsage,
-  HomeWeekUsageSource,
-} from '../src/lib/home-week-usage';
+import type { HomeWeekUsage, HomeWeekUsageSource } from '../src/lib/home-week-usage';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -128,7 +124,6 @@ describe('HomeDashboard', () => {
       usageSources?: HomeWeekUsageSource[];
       usageSourceId?: string | null;
       onUsageSourceChange?: (id: string) => void;
-      forecast?: HomeWeekForecast | null;
       onBoardChange?: (board: HomeBoard | null) => void;
       /** A landing stage of this many pixels, the rest of its group taking `rest`. */
       stage?: { height: number; rest: number };
@@ -354,35 +349,12 @@ describe('HomeDashboard', () => {
       expect(meters[1]).toContain('Resets in 4 days');
       expect(container.querySelectorAll('[data-usage-fill]')).toHaveLength(2);
       expect(byTestId('home-week-forecast')).toBeNull();
-      expect(byTestId('home-week-usage')?.getAttribute('data-column')).toBe('1 / span 2');
     });
 
     it('shows one meter when the provider reports one window', () => {
       render({ usage: { ...usage(), otherWindow: null } });
       expect(container.querySelectorAll('[data-usage-window]')).toHaveLength(1);
-      expect(byTestId('home-week-usage-other-window')).toBeNull();
       expect(text()).toContain('Plan usage');
-    });
-
-    it('keeps the week’s reset in a half tile as a countdown', () => {
-      render({
-        usage: usage(2, 20),
-        forecast: { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' },
-      });
-      // Beside the forecast the tile is half as wide: one meter, and the other window's reset in
-      // the head as a countdown rather than two columns of labels.
-      expect(container.querySelectorAll('[data-usage-window]')).toHaveLength(1);
-      expect(byTestId('home-week-usage-other-window')?.textContent).toBe('Weekly in 20h');
-    });
-
-    it('words a scheduled reset without a probability', () => {
-      render({
-        usage: usage(),
-        forecast: { title: 'Codex reset scheduled', chancePercent: null, when: 'Today 2:00 PM' },
-      });
-      expect(byTestId('home-week-forecast')?.textContent).toBe(
-        'Codex reset scheduledToday 2:00 PM'
-      );
     });
   });
 

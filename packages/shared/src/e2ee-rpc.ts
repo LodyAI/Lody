@@ -58,6 +58,11 @@ export type E2eeRpcPolicy = {
   readonly lane: 'read' | 'write';
   readonly scope: 'machine' | 'session-read' | 'session' | 'project';
   readonly remoteControl?: true;
+  /**
+   * Machine owner's own membership only — Sorbet stores and host settings are
+   * the owner's: a shared member never reads its credential catalog or rewrites
+   * its host defaults, whatever the lane.
+   */
   readonly ownerOnly?: true;
 };
 const machineRead = { lane: 'read', scope: 'machine' } as const;
@@ -108,16 +113,17 @@ export const E2EE_RPC_POLICIES = {
   'session/preview-revoke': { lane: 'write', scope: 'session' },
   'session/preview-status': { lane: 'write', scope: 'session' },
   'machine/acp-interaction': machineWrite,
-  'sorbet/credentials-list': machineWrite,
-  'sorbet/credentials-logout': machineWrite,
-  'sorbet/providers-list': machineWrite,
-  'sorbet/providers-create': machineWrite,
-  'sorbet/providers-update': machineWrite,
-  'sorbet/providers-delete': machineWrite,
-  'sorbet/providers-refresh': machineWrite,
-  'sorbet/models-list': machineWrite,
-  'sorbet/host-settings-get': machineWrite,
-  'sorbet/host-settings-update': machineWrite,
+  'machine/agent-config': machineWrite,
+  'sorbet/credentials-list': { ...machineWrite, ownerOnly: true },
+  'sorbet/credentials-logout': { ...machineWrite, ownerOnly: true },
+  'sorbet/providers-list': { ...machineWrite, ownerOnly: true },
+  'sorbet/providers-create': { ...machineWrite, ownerOnly: true },
+  'sorbet/providers-update': { ...machineWrite, ownerOnly: true },
+  'sorbet/providers-delete': { ...machineWrite, ownerOnly: true },
+  'sorbet/providers-refresh': { ...machineWrite, ownerOnly: true },
+  'sorbet/models-list': { ...machineWrite, ownerOnly: true },
+  'sorbet/host-settings-get': { ...machineWrite, ownerOnly: true },
+  'sorbet/host-settings-update': { ...machineWrite, ownerOnly: true },
   'code-collab/get-file-index': machineWrite,
   'code-collab/save-text': machineWrite,
   'code-collab/open-current-diff': machineWrite,
@@ -126,6 +132,7 @@ export const E2EE_RPC_POLICIES = {
   'code-collab/init-directory': machineWrite,
   'local-project/control': { ...machineWrite, remoteControl: true },
   'machine/memory': { ...machineWrite, remoteControl: true },
+  'machine/git-host-control': { ...machineWrite, remoteControl: true },
   'machine/pi-extensions': { ...machineWrite, remoteControl: true },
   'machine/acp-binary-install': { ...machineWrite, remoteControl: true },
   'machine/provider-rate-limits-refresh': { ...machineWrite, remoteControl: true },

@@ -3,7 +3,10 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import type { SessionFilePayload } from '@lody/shared';
 import type { SessionImageGalleryEntry } from '@/lib/session-image-gallery';
-import { ZoomableImageViewer } from '../shared/zoomable-image-viewer';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '../shared/zoomable-image-viewer';
 import { SessionFileCard } from '../ai-gui/session-file-card';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -103,6 +106,11 @@ export function SharedImage({
     () => [{ key: entry.key, src: url, fileName: entry.fileName }],
     [entry.key, entry.fileName, url]
   );
+  const handleContextMenu = useImageExportContextMenu({
+    src: url,
+    fileName: entry.fileName,
+    disabled: url === undefined,
+  });
   if (failed) return <SharedAttachmentUnavailable />;
   return (
     <>
@@ -110,6 +118,7 @@ export function SharedImage({
         type="button"
         disabled={url === undefined}
         onClick={() => setOpen(true)}
+        onContextMenu={handleContextMenu}
         {...stylex.props(styles.image)}
       >
         {url !== undefined ? (

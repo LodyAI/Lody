@@ -8,6 +8,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@/ui/spinner';
 import {
+  canAddProjectsToPickerMachine,
   describeCreateDirectoryError,
   type RemoteDirectoryPickerController,
 } from './use-remote-directory-picker';
@@ -38,7 +39,11 @@ export function RemoteDirectoryNewFolderAction({
   controller: RemoteDirectoryPickerController;
 }) {
   const { t } = useTranslation();
-  if (!c.selectedMachine?.canAddProjects || !c.selectedMachine.supportsCreateDirectory) return null;
+  if (
+    !canAddProjectsToPickerMachine(c.selectedMachine) ||
+    !c.selectedMachine?.supportsCreateDirectory
+  )
+    return null;
 
   const label = t('localProjects.add.newFolder', 'New folder');
   return (
@@ -66,7 +71,11 @@ export function RemoteDirectoryNewFolderControl({
 }) {
   const { t } = useTranslation();
   const errorId = useId();
-  if (!c.selectedMachine?.canAddProjects || !c.selectedMachine.supportsCreateDirectory) return null;
+  if (
+    !canAddProjectsToPickerMachine(c.selectedMachine) ||
+    !c.selectedMachine?.supportsCreateDirectory
+  )
+    return null;
   if (!c.newFolderOpen) return null;
 
   return (

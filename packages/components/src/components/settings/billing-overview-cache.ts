@@ -44,6 +44,21 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   giftStackingSupported: z.boolean().catch(false),
   billingDetailsPortalSupported: z.boolean().catch(false),
   referralRewardsSupported: z.boolean().catch(false),
+  monthlyDiscount: z
+    .object({
+      startsAt: z.number(),
+      pending: z.boolean(),
+      standardMonthly: z.number(),
+      exchangeOffer: z
+        .object({
+          id: z.string(),
+          monthly: z.number().optional(),
+          yearly: z.number().optional(),
+          endsAt: z.number(),
+        })
+        .optional(),
+    })
+    .optional(),
   effectivePlanTier: z.enum(['free', 'plus', 'enterprise']),
   entitlementSource: z.enum(['free', 'stripe', 'stripe_gift', 'enterprise']),
   offerKey: z.string().nullable(),
@@ -154,6 +169,7 @@ export function areBillingOverviewsEqual(
     left.giftStackingSupported === right.giftStackingSupported &&
     Boolean(left.billingDetailsPortalSupported) === Boolean(right.billingDetailsPortalSupported) &&
     Boolean(left.referralRewardsSupported) === Boolean(right.referralRewardsSupported) &&
+    JSON.stringify(left.monthlyDiscount) === JSON.stringify(right.monthlyDiscount) &&
     JSON.stringify(left.seatBilling) === JSON.stringify(right.seatBilling) &&
     left.effectivePlanTier === right.effectivePlanTier &&
     left.entitlementSource === right.entitlementSource &&

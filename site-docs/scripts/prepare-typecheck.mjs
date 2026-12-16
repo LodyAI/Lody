@@ -28,6 +28,7 @@ export const GENERATED_FILES = [
   'public/rss-ru.xml',
   'lib/blog-reading-time.generated.ts',
   'lib/docs-faq.generated.ts',
+  'lib/views-i18n.generated.ts',
   'src/routeTree.gen.ts',
 ];
 const generated = new Set(GENERATED_FILES);
@@ -43,6 +44,8 @@ const inputs = [
   'tsconfig.json',
   'vite.config.ts',
   'tsr.config.json',
+  '../packages/views/src',
+  '../locales',
 ];
 async function filesUnder(root, relative) {
   const info = await stat(path.join(root, relative));

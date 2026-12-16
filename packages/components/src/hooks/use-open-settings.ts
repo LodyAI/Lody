@@ -6,11 +6,13 @@ import type { MachineId } from '@lody/shared';
 import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
+  lodyAgentFeatureEnabledAtom,
   settingsActiveTabAtom,
   settingsActionIntentAtom,
   settingsDialogOpenAtom,
   nextSettingsActionIntent,
   settingsContextAtom,
+  type EncryptionSettingsSection,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
 import { useIsMobile } from './use-mobile';
@@ -21,6 +23,7 @@ type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   machineId?: MachineId;
   projectKey?: T extends 'projects' | 'github' ? string : never;
   machineOwnerUserId?: T extends 'machines' ? string : never;
+  encryptionSection?: T extends 'encryption' ? EncryptionSettingsSection : never;
   action?: Extract<SettingsLinkAction, { tab: T }>;
 };
 
@@ -38,6 +41,7 @@ export function useOpenSettings() {
   const isMobile = useIsMobile();
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
   const setContext = useSetAtom(settingsContextAtom);
@@ -47,7 +51,9 @@ export function useOpenSettings() {
     <T extends SettingsTabId>(tab?: T, options?: OpenSettingsOptions<T>) => {
       if (!workspaceSlug) return;
 
-      const resolvedTab = tab ?? SETTINGS_DEFAULT_TAB;
+      const requestedTab = tab ?? SETTINGS_DEFAULT_TAB;
+      const resolvedTab: SettingsTabId =
+        requestedTab === 'lody-agent' && !lodyAgentEnabled ? 'agents' : requestedTab;
       // Every call rewrites all settings context; absent values reset to null.
       // The machine defaults to the action's machine so deep links name one target.
       const action = options?.action;
@@ -58,6 +64,7 @@ export function useOpenSettings() {
         machineId: machineId ?? null,
         projectKey: options?.projectKey ?? null,
         machineOwnerUserId: options?.machineOwnerUserId ?? null,
+        encryptionSection: options?.encryptionSection ?? null,
       });
       if (options?.action) {
         setActionIntent(nextSettingsActionIntent(options.action));
@@ -84,6 +91,13 @@ export function useOpenSettings() {
           return;
         case 'people':
           void router.navigate({ to: '/$workspaceName/settings/people', params });
+          return;
+        case 'encryption':
+          void router.navigate({
+            to: '/$workspaceName/settings/encryption',
+            params,
+            search: { section: options?.encryptionSection },
+          });
           return;
         case 'ai-usage':
           void router.navigate({ to: '/$workspaceName/settings/ai-usage', params });
@@ -152,7 +166,16 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings', params });
       }
     },
-    [isMobile, router, setActionIntent, setActiveTab, setOpen, setContext, workspaceSlug]
+    [
+      isMobile,
+      lodyAgentEnabled,
+      router,
+      setActionIntent,
+      setActiveTab,
+      setOpen,
+      setContext,
+      workspaceSlug,
+    ]
   );
 
   const closeSettings = useCallback(() => {

@@ -46,7 +46,10 @@ import {
   AddLocalProjectDialog,
   type RemoteDirectoryOps,
 } from '../local-projects/add-local-project-dialog';
-import { getBrowseParentPath } from '../local-projects/use-remote-directory-picker';
+import {
+  canAddProjectsToPickerMachine,
+  getBrowseParentPath,
+} from '../local-projects/use-remote-directory-picker';
 import { useAddLocalProjectController } from '../local-projects/add-local-project-dialog-container';
 import { ProjectCreateWizard } from './project-create-wizard';
 import { ProjectGroupView } from './project-group-form';
@@ -225,7 +228,9 @@ export function ProjectGroupEditorDialog({
   );
   const folderController = useAddLocalProjectController(undefined, undefined, selectProject);
   // Any machine the user owns can be browsed over RPC, as Add folder does.
-  const folderMachines = folderController.machines.filter((machine) => machine.canAddProjects);
+  const folderMachines = folderController.machines.filter((machine) =>
+    canAddProjectsToPickerMachine(machine)
+  );
   inspectableMachines.current = new Set(
     folderMachines
       .filter((machine) => machine.supportsProjectFolderSelection)

@@ -193,21 +193,32 @@ jobs:
             git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
           fi
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
-
       - name: Ensure Android NDK
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
-            echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "$GITHUB_ENV"
-          elif [ -z "${ANDROID_NDK_HOME:-}" ]; then
-            ndk_version="27.2.12479018"
-            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk_version}" >/dev/null || \
-              "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk_version}"
-            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ndk_version}" >> "$GITHUB_ENV"
+          ndk_home="${ANDROID_NDK_HOME:-}"
+          if [[ -z "${ndk_home}" || ! -d "${ndk_home}" ]]; then
+            if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+              ndk_home="${ANDROID_NDK_LATEST_HOME}"
+            fi
           fi
+          if [[ -z "${ndk_home}" || ! -d "${ndk_home}" ]]; then
+            sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            if [[ -d "${sdk_root}/ndk" ]]; then
+              ndk_home="$(find "${sdk_root}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+            fi
+            if [[ -z "${ndk_home}" || ! -d "${ndk_home}" ]] && [[ -x "${sdk_root}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+              ndk_version="27.2.12479018"
+              yes | "${sdk_root}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk_version}" >/dev/null || \
+                "${sdk_root}/cmdline-tools/latest/bin/sdkmanager" "ndk;${ndk_version}"
+              ndk_home="${sdk_root}/ndk/${ndk_version}"
+            fi
+          fi
+          test -d "${ndk_home}"
+          llvm_strip="$(command -v llvm-strip || find "${ndk_home}/toolchains/llvm/prebuilt" -type f -name llvm-strip 2>/dev/null | head -n 1 || true)"
+          test -n "${llvm_strip}" && test -x "${llvm_strip}"
+          echo "ANDROID_NDK_HOME=${ndk_home}" >> "$GITHUB_ENV"
 
       - name: Set up Rust and cargo-ndk
         run: |

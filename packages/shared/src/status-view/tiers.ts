@@ -2,7 +2,9 @@
  * The Status view's tiers in display order:
  * - `focus`   (进行中): expanded by default, manually ordered via `orderKey`
  * - `later`   (稍后):   collapsed by default, snoozed until `snoozedUntil`, sorted by wake-up time ascending
- * - `settled` (已完成): collapsed by default, manually settled or inactive >= 7 days, sorted by recency descending
+ * - `settled` (已完成): collapsed by default, explicitly settled only, newest settle first
+ *
+ * Seven quiet days never settle a conversation; they only mark it idle (`statusViewIdle`).
  *
  * Pure: every time-dependent rule takes `nowMs` on the synced server clock.
  * Behavior: specs/sidebar-status-view.md.
@@ -11,8 +13,8 @@ export const STATUS_VIEW_TIERS = ['focus', 'later', 'settled'] as const;
 
 export type StatusViewTier = (typeof STATUS_VIEW_TIERS)[number];
 
-/** Inactivity window after which a quiet conversation automatically settles (7 days). */
-export const STATUS_VIEW_SETTLE_INACTIVITY_MS = 7 * 24 * 60 * 60 * 1000;
+/** Quiet window after which an active conversation reads as idle (7 days). Display only. */
+export const STATUS_VIEW_IDLE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Rows past this many top-level entries fold behind "Show all" in Settled. */
 export const STATUS_VIEW_SETTLED_FOLD_THRESHOLD = 20;
@@ -131,8 +133,8 @@ export function statusViewUnread(
 /**
  * Classify one non-pinned, non-archived conversation into Focus, Later or Settled.
  *
- * Snooze expiry and 7-day inactivity settling are derived, so no background
- * writer is needed across offline replicas.
+ * Snooze expiry is derived, so no background writer is needed across offline
+ * replicas. Only an explicit settle (`settledAt` with no newer activity) settles.
  */
 export function statusViewTier(input: StatusViewTierInput, nowMs: number): StatusViewTier {
   // Blocked permission approvals always surface in Focus so they are never hidden.
@@ -145,33 +147,42 @@ export function statusViewTier(input: StatusViewTierInput, nowMs: number): Statu
   const settledAt = finite(input.settledAt);
   if (settledAt !== null && settledAt > 0 && effectiveMessageMs <= settledAt) return 'settled';
 
-  const effectiveActivityMs = Math.max(effectiveMessageMs, finite(input.focusRestoredAt) ?? 0);
-  if (
-    !input.isWorking &&
-    effectiveActivityMs > 0 &&
-    nowMs - effectiveActivityMs >= STATUS_VIEW_SETTLE_INACTIVITY_MS
-  ) {
-    return 'settled';
-  }
   return 'focus';
 }
 
+/** Latest activity a quiet-time rule measures from: messages, an expired snooze or a restore to Focus. */
+function attentionAt(input: StatusViewTierInput, nowMs: number): number {
+  return Math.max(
+    statusViewActivityAt(input.activityAt, input.snoozedUntil, nowMs),
+    finite(input.focusRestoredAt) ?? 0
+  );
+}
+
 /**
- * The next instant after `nowMs` at which this row's tier or wake-up state can
- * change by time alone, or `null`.
+ * Display-only idle mark: a Focus (or pinned) conversation that has been quiet for
+ * `STATUS_VIEW_IDLE_AFTER_MS`, is not working and is not waiting for approval.
+ * Later and Settled rows are never idle. It changes no tier and writes nothing.
+ */
+export function statusViewIdle(input: StatusViewTierInput, nowMs: number): boolean {
+  if (input.isWaitingPermission || input.isWorking) return false;
+  if (statusViewTier(input, nowMs) !== 'focus') return false;
+  const at = attentionAt(input, nowMs);
+  return at > 0 && nowMs - at >= STATUS_VIEW_IDLE_AFTER_MS;
+}
+
+/**
+ * The next instant after `nowMs` at which this row's tier, wake-up or idle mark
+ * can change by time alone, or `null`.
  */
 export function statusViewTierChangeAt(input: StatusViewTierInput, nowMs: number): number | null {
   const snoozedUntil = finite(input.snoozedUntil);
   if (snoozedUntil !== null && snoozedUntil > nowMs) return snoozedUntil;
   if (input.isWaitingPermission || input.isWorking) return null;
   if (statusViewTier(input, nowMs) !== 'focus') return null;
-  const effectiveActivityMs = Math.max(
-    statusViewActivityAt(input.activityAt, snoozedUntil, nowMs),
-    finite(input.focusRestoredAt) ?? 0
-  );
-  if (effectiveActivityMs <= 0) return null;
-  const settlesAt = effectiveActivityMs + STATUS_VIEW_SETTLE_INACTIVITY_MS;
-  return settlesAt > nowMs ? settlesAt : null;
+  const at = attentionAt(input, nowMs);
+  if (at <= 0) return null;
+  const idleAt = at + STATUS_VIEW_IDLE_AFTER_MS;
+  return idleAt > nowMs ? idleAt : null;
 }
 
 /**

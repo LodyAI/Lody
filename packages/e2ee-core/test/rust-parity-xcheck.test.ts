@@ -658,24 +658,6 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
           ownerOnly: ownerOnly === true,
         })
       );
-      // These Rust entries arrived from main ahead of the fork's TS tables.
-      // Compare full rows and tags so any other drift, including duplicates, fails.
-      tsPolicies.push(
-        {
-          method: 'machine/agent-config',
-          lane: 'write',
-          scope: 'machine',
-          remoteControl: false,
-          ownerOnly: false,
-        },
-        {
-          method: 'machine/git-host-control',
-          lane: 'write',
-          scope: 'machine',
-          remoteControl: true,
-          ownerOnly: false,
-        }
-      );
       const byMethod = (a: { method: string }, b: { method: string }) =>
         a.method.localeCompare(b.method);
       expect
@@ -683,10 +665,7 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
         .toEqual(tsPolicies.sort(byMethod));
       expect
         .soft(manifest.contentPurposes, 'ContentPurpose tags')
-        .toEqual([
-          ...extractTsContentPurposes().map((name, index) => ({ tag: index + 1, name })),
-          { tag: 11, name: 'notification' },
-        ]);
+        .toEqual(extractTsContentPurposes().map((name, index) => ({ tag: index + 1, name })));
 
       expect(manifest.constants.executionIntentV2Bytes).toBe(
         shared.intent.E2EE_INTENT_RECORD_BYTES

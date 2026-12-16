@@ -34,8 +34,6 @@ export function resolveLocalTerminalSocketPath(
     if (published) {
       return published;
     }
-  } catch {
-    // Missing/unreadable run file or older Node run file without terminalSocketPath.
-  }
+  } catch {}
   return getLocalTerminalSocketPath(platform);
 }

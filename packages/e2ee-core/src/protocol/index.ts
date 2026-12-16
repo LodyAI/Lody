@@ -115,7 +115,21 @@ export {
   openRpcRequestContent,
   sealRpcResponseContent,
   openRpcResponseContent,
+  sealNotificationContent,
+  openNotificationContent,
 } from '../internal/content/realtime';
+export {
+  encodeNotificationBody,
+  decodeNotificationBody,
+  notificationBinding,
+  notificationScope,
+  deriveNotificationKey,
+  openNotificationContentWithKey,
+  NOTIFICATION_RESOURCE,
+  MAX_NOTIFICATION_TITLE_BYTES,
+  MAX_NOTIFICATION_BODY_BYTES,
+  type NotificationBody,
+} from '../internal/content/notification';
 
 // Machine sharing
 export {

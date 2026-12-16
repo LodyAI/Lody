@@ -11,8 +11,3 @@ export function isLegacyPiProvider(value: unknown): value is AgentConfigMeta {
     typeof config.machineId === 'string'
   );
 }
-
-/** Run inside flockRowUpdate against the live row; retries must not recreate a deleted provider. */
-export function migratePiProvider(value: unknown): AgentConfigMeta | undefined {
-  return isLegacyPiProvider(value) ? { ...value, cliType: 'builtin', agentType: 'pi' } : undefined;
-}

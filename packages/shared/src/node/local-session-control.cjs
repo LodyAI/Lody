@@ -282,11 +282,28 @@ function isProjectRef(value) {
     return typeof value.repoFullName === 'string' && typeof value.branch === 'string';
   }
 
+  if (value.kind === 'gitlab') {
+    return (
+      isObjectRecord(value.remoteRepo) &&
+      value.remoteRepo.provider === 'gitlab' &&
+      typeof value.remoteRepo.baseUrl === 'string' &&
+      typeof value.remoteRepo.repoPath === 'string' &&
+      typeof value.branch === 'string'
+    );
+  }
+
   if (value.kind === 'local') {
+    const remoteRepoValid =
+      value.remoteRepo === undefined ||
+      (isObjectRecord(value.remoteRepo) &&
+        (value.remoteRepo.provider === 'github' || value.remoteRepo.provider === 'gitlab') &&
+        typeof value.remoteRepo.baseUrl === 'string' &&
+        typeof value.remoteRepo.repoPath === 'string');
     return (
       typeof value.localProjectId === 'string' &&
       isOptionalString(value.branch) &&
       isOptionalString(value.githubRepoFullName) &&
+      remoteRepoValid &&
       (value.useWorktree === undefined || typeof value.useWorktree === 'boolean')
     );
   }
@@ -668,6 +685,8 @@ function isLocalSessionControlRequest(value) {
 
   if (value.type === 'machine/acp-binary-status' || value.type === 'machine/acp-binary-install') {
     return (
+      (value.includeRuntimeUpdate === undefined ||
+        (value.type === 'machine/acp-binary-status' && value.includeRuntimeUpdate === true)) &&
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.agentType === 'string' &&
@@ -1052,7 +1071,20 @@ function isLocalSessionControlResponse(value) {
   }
 
   if (value.type === 'machine/acp-binary-status_response') {
+    const update = value.runtimeUpdate;
     return (
+      (update === undefined ||
+        (isObjectRecord(update) &&
+          typeof update.targetVersion === 'string' &&
+          update.targetVersion.trim().length > 0 &&
+          typeof update.phase === 'string' &&
+          ['available', 'downloading', 'verifying', 'extracting', 'publishing', 'failed'].includes(
+            update.phase
+          ) &&
+          (update.percent === undefined ||
+            (typeof update.percent === 'number' &&
+              update.percent >= 0 &&
+              update.percent <= 100)))) &&
       typeof value.machineId === 'string' &&
       typeof value.agentType === 'string' &&
       value.agentType.trim().length > 0 &&
@@ -1253,7 +1285,8 @@ function isLocalSessionControlResponse(value) {
       isOptionalNonnegativeInteger(value.historyCount) &&
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (!value.success ||
-        (typeof value.historyRevision === 'number' && typeof value.historyChange !== 'undefined')) &&
+        (typeof value.historyRevision === 'number' &&
+          typeof value.historyChange !== 'undefined')) &&
       isOptionalString(value.error)
     );
   }

@@ -10,6 +10,8 @@ import {
   type MachineViewMeta,
 } from '@lody/shared';
 import { ProviderRow } from '@/components/settings/provider-row';
+import type { BinaryActions } from '@/components/settings/use-agent-binary-status';
+import { useMemo } from 'react';
 import { settingsRecordsCard } from '@/components/settings/compact-layout';
 import { settingsSurface as surface } from '@/components/settings/surface';
 
@@ -63,7 +65,7 @@ function StoryWrapper({ config, machine, showActions, narrow, usage }: StoryProp
         config={config}
         machine={machine}
         onEdit={() => {}}
-        onRefresh={showActions ? async () => {} : undefined}
+        onRefresh={showActions ? async () => ({ success: true }) : undefined}
         onDelete={showActions ? async () => {} : undefined}
         usage={usage}
       />
@@ -422,7 +424,7 @@ function CrowdedListWrapper({ width = 760 }: { width?: number }) {
               config={config}
               machine={crowdedMachine}
               onEdit={() => {}}
-              onRefresh={async () => {}}
+              onRefresh={async () => ({ success: true })}
               onDelete={async () => {}}
               usage={usage}
             />
@@ -445,4 +447,67 @@ export const CrowdedProviderList: StoryObj<typeof CrowdedListWrapper> = {
 export const CrowdedProviderListNarrow: StoryObj<typeof CrowdedListWrapper> = {
   args: { width: 400 },
   render: (args) => <CrowdedListWrapper {...args} />,
+};
+
+function RuntimeList({ width = 680 }: { width?: number }) {
+  const actions = useMemo<BinaryActions>(() => {
+    const updated = new Set<string>();
+    return {
+      onCheckBinaryStatus: async ({ agentType }) => {
+        if (agentType === 'codex')
+          return {
+            status: 'installed',
+            version: '0.120.0',
+            runtimeUpdate: { targetVersion: '0.121.0', phase: 'downloading', percent: 42 },
+          };
+        if (agentType === 'antigravity') return { status: 'installed', version: '1.4.0' };
+        return updated.has(agentType)
+          ? { status: 'installed', version: '2.1.1' }
+          : {
+              status: 'installed',
+              version: '2.1.0',
+              runtimeUpdate: {
+                targetVersion: '2.1.1',
+                phase: agentType === 'grok' ? 'failed' : 'available',
+              },
+            };
+      },
+      onInstallBinary: async ({ agentType }) => {
+        updated.add(agentType);
+      },
+    };
+  }, []);
+  const rows = [
+    makeConfig({ name: 'Claude Code', cliType: 'builtin', agentType: 'claude' }),
+    makeConfig({ name: 'Codex', cliType: 'builtin', agentType: 'codex' }),
+    makeConfig({ name: 'Antigravity', cliType: 'builtin', agentType: 'antigravity' }),
+    makeConfig({ name: 'Grok', cliType: 'builtin', agentType: 'grok' }),
+  ];
+  return (
+    <div style={{ width }}>
+      <div {...stylex.props(settingsRecordsCard)}>
+        {rows.map((config, index) => (
+          <div key={config.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
+            <ProviderRow
+              config={{ ...config, usesManagedRuntime: true }}
+              machine={{ ...crowdedMachine, protocolCapabilities: { managedRuntimeUpdates: 1 } }}
+              variant={width < 400 ? 'list' : 'card'}
+              onEdit={() => {}}
+              onRefresh={async () => ({ success: true })}
+              onDelete={async () => {}}
+              {...actions}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export const ManagedRuntimes: StoryObj<typeof RuntimeList> = {
+  render: (args) => <RuntimeList {...args} />,
+};
+export const ManagedRuntimesNarrow: StoryObj<typeof RuntimeList> = {
+  args: { width: 348 },
+  render: (args) => <RuntimeList {...args} />,
 };

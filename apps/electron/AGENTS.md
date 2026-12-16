@@ -62,9 +62,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 ## Embedded CLI and native dependencies
 
 - Main-process E2EE also uses `better-sqlite3`. Declare it in this app's runtime
-  dependencies, externalize it in every main composition, and unpack the installed
-  package including its target prebuild. Never rely on the embedded CLI's separate
-  dependency tree.
+  dependencies, externalize it in every main composition, and unpack its JS and
+  only the packaging target's prebuild. Keep build sources out of the app and
+  never rely on the embedded CLI's separate dependency tree.
 - Both desktop compositions build `src/main/native-storage-smoke.mts` in the same
   main graph as `application.ts`. The afterPack hook runs that ASAR entry through
   the packaged Electron runtime on matching hosts, checking E2EE SQLite close/reopen
@@ -78,12 +78,13 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   `scripts/cli-native-deps.mjs`.
   Roost's client, Worker, and binding retain relative paths; stage only the target prebuild,
   from the main package or its exact-version optional platform package.
-- `@sorbetai/acp` is bundled via esbuild in `scripts/cli-native-deps.mjs` (`typescript` excluded)
-  with CJS dynamic-import ESM interop, single-instance `pi-ai`/`openai`/`undici` guards,
-  only minified `effect` (`dist/` without `http-api/`), `@anthropic-ai/sandbox-runtime`
-  (bundled JS plus target-only `vendor/`), `@silvia-odwyer/photon-node`, `quickjs-wasi`, and
-  target `@sorbetai/acp-<platform>-<arch>` kept external, and `installSorbetTargetBinaries`
-  swaps target binaries across `--arm64 --x64` passes.
+- `@sorbetai/acp` is bundled via esbuild in `scripts/cli-native-deps.mjs` (optional Pi
+  extension peers `typescript`, `@earendil-works/pi-coding-agent`, and
+  `@earendil-works/pi-tui` excluded) with CJS dynamic-import ESM interop, single-instance
+  `pi-ai`/`openai`/`undici` guards, only minified `effect` (`dist/` without `http-api/`),
+  `@anthropic-ai/sandbox-runtime` (bundled JS plus target-only `vendor/`),
+  `@silvia-odwyer/photon-node`, and target `@sorbetai/acp-<platform>-<arch>` kept external,
+  and `installSorbetTargetBinaries` swaps target binaries across `--arm64 --x64` passes.
 - `@lydell/node-pty` and `better-sqlite3 >= 13.0.2` use N-API prebuilds. Stage the
   target platform/arch; never run `install-app-deps` or rebuild these by Electron ABI.
 - Every embedded-CLI descendant launched through `process.execPath` must inherit

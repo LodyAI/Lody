@@ -279,7 +279,7 @@ it('stages concurrent genuine management candidates through HTTP, commits one, i
             path: witnessInput.keys.keyStore.path,
             mode: 'open',
             genesis: f.genesis,
-            recipient: f.devices.get('witness')!.publicKey,
+            recipient: f.devices.get('witness')!.deviceId,
             ledger: f.ledger,
             protector: labSyntheticProtector,
           });

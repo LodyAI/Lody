@@ -2987,6 +2987,7 @@ export const DesktopMachineDetails: Story = {
       isOwn: false,
       isCurrent: false,
       onlineStatus: 'online',
+      resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
     },
   },
   play: async ({ canvasElement }) => {

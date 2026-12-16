@@ -1,3 +1,5 @@
+import { E2eeRequestedAt, useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
 import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
@@ -8,7 +10,7 @@ import {
 } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Camera, ChevronDown, ChevronLeft, CircleCheck, Smartphone } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -32,26 +34,20 @@ import {
   localCodeError,
   qrPayload,
 } from './e2ee-account-pairing';
-import { PrivatePairingSurface, usePairingPrivacy } from './e2ee-instant-qr';
+import {
+  clock,
+  PrivatePairingSurface,
+  usePairingPrivacy,
+  useSecondsLeft,
+} from './e2ee-pairing-shared';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { canScanToJoin, E2eeScanToJoinDialog } from './e2ee-scan-to-join';
+import { canAddPhone, E2eeAddPhoneDialog } from './e2ee-add-phone';
 import { E2eeDeviceRequestsContext, useE2eeDeviceRequests } from './e2ee-device-requests';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
-
-/** Seconds left until `expiresAt`, ticking once a second; null without a deadline. */
-function useSecondsLeft(expiresAt: number | undefined) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (expiresAt === undefined) return undefined;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [expiresAt]);
-  return expiresAt === undefined ? null : Math.max(0, Math.ceil((expiresAt - now) / 1000));
-}
-const clock = (seconds: number) =>
-  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
 const POLL_MS = 2000;
 /** After 5s of syncing, guide the person to keep Lody open on the approving device. */
@@ -88,7 +84,7 @@ export function automaticPairingErrorKey(cause: unknown): string {
   return 'e2ee.accountPair.error.failed';
 }
 /** The new device's own 128-bit pairing code; another device types or scans it to approve. */
-const PairingCodeDisplay = ({ code }: { code: string }) => {
+const PairingCodeDisplay = ({ code, help }: { code: string; help: string }) => {
   const { t } = useTranslation();
   return (
     <div {...stylex.props(themeStyles.hint)}>
@@ -100,7 +96,7 @@ const PairingCodeDisplay = ({ code }: { code: string }) => {
         {code}
       </p>
       <CopyCodeButton value={code} />
-      <p {...stylex.props(themeStyles.hint2)}>{t('e2ee.auto.showCode')}</p>
+      <p {...stylex.props(themeStyles.hint2)}>{t(help)}</p>
     </div>
   );
 };
@@ -177,7 +173,13 @@ export function E2eeAutomaticPairingPage({
   // This device's exact access loss here ends any earlier approval: it is never shown as
   // authorized again.
   const lost = state?.phase === 'revoked' || state?.phase === 'removed';
-  const receiving = !lost && (state?.phase === 'syncing' || state?.phase === 'joined');
+  // A phone can instead scan the code a computer shows. That request replaces this page's
+  // own, so the page neither reads nor starts one until the scan is over.
+  const [scanOpen, setScanOpen] = useState(false);
+  const [scanHeld, setScanHeld] = useState(false);
+  const [scanJoined, setScanJoined] = useState(false);
+  const receiving =
+    !lost && (scanJoined || state?.phase === 'syncing' || state?.phase === 'joined');
   const [syncSlowHint, setSyncSlowHint] = useState(false);
   const [syncTimedOut, setSyncTimedOut] = useState(false);
   const [syncAttempt, setSyncAttempt] = useState(0);
@@ -197,7 +199,7 @@ export function E2eeAutomaticPairingPage({
     };
   }, [receiving, keyFailure, syncAttempt]);
   useEffect(() => {
-    if (!canStart) return undefined;
+    if (!canStart || scanHeld || scanJoined) return undefined;
     let alive = true,
       running = false,
       queued = false;
@@ -287,7 +289,7 @@ export function E2eeAutomaticPairingPage({
       clearInterval(timer);
       window.removeEventListener('online', onOnline);
     };
-  }, [runtime, workspaceId, generation, canStart]);
+  }, [runtime, workspaceId, generation, canStart, scanHeld, scanJoined]);
   const ownerRef = useRef({ runtime, workspaceId });
   if (ownerRef.current.runtime !== runtime || ownerRef.current.workspaceId !== workspaceId)
     ownerRef.current = { runtime, workspaceId };
@@ -422,12 +424,35 @@ export function E2eeAutomaticPairingPage({
     ['declined', 'expired', 'cancelled', 'revoked', 'removed', 'upgrade-required'].includes(
       state.phase
     );
+  const canScan =
+    mobile &&
+    canScanToJoin(runtime) &&
+    !receiving &&
+    state?.phase !== 'removed' &&
+    state?.phase !== 'upgrade-required';
   return (
     <PairingPage>
       <Button variant="ghost" onClick={onBack}>
         <ChevronLeft size={16} />
         {t('e2ee.control.back')}
       </Button>
+      {mobile && canScanToJoin(runtime) && (
+        <E2eeScanToJoinDialog
+          open={scanOpen}
+          onOpenChange={setScanOpen}
+          onReleased={() => setScanHeld(false)}
+          runtime={runtime}
+          workspaceIds={[workspaceId]}
+          consented
+          primaryWorkspaceId={workspaceId}
+          onPrimaryJoined={() => {
+            if (scanJoined) return;
+            setScanJoined(true);
+            setScanOpen(false);
+            joinedRef.current();
+          }}
+        />
+      )}
       <section {...stylex.props(themeStyles.column, receiving && themeStyles.receivingColumn)}>
         {receiving && (
           <div {...stylex.props(themeStyles.receivingArt)}>
@@ -445,6 +470,22 @@ export function E2eeAutomaticPairingPage({
                   : 'e2ee.auto.waiting.title'
           )}
         </h1>
+        {canScan && (
+          <div {...stylex.props(themeStyles.scanEntry)}>
+            <p {...stylex.props(themeStyles.hint3)}>{t('e2ee.scanJoin.entryHelp')}</p>
+            <Button
+              data-testid="e2ee-scan-join"
+              disabled={busy}
+              onClick={() => {
+                setScanHeld(true);
+                setScanOpen(true);
+              }}
+            >
+              <Camera size={16} aria-hidden="true" />
+              {t('e2ee.scanJoin.action')}
+            </Button>
+          </div>
+        )}
         {terminal ? (
           <>
             <p {...stylex.props(themeStyles.hint3)}>
@@ -519,7 +560,10 @@ export function E2eeAutomaticPairingPage({
             )}
             {state?.pairingString ? (
               <>
-                <PairingCodeDisplay code={state.pairingString} />
+                <PairingCodeDisplay
+                  code={state.pairingString}
+                  help={canScan ? 'e2ee.scanJoin.ownCode' : 'e2ee.auto.showCode'}
+                />
                 {!mobile && (
                   <div data-testid="e2ee-auto-pair-qr" {...stylex.props(themeStyles.column2)}>
                     <div {...stylex.props(themeStyles.panel2)}>
@@ -673,11 +717,19 @@ export function E2eeDeviceRequestsButton({ className }: { className?: string }) 
     </Button>
   );
 }
+/** The requester's own label, so it only chooses which screen comes first. */
+const namesPhone = (deviceName: string) =>
+  /phone|\bi(pad)?os\b|android|\bmobile\b/i.test(deviceName);
 /** One account's application-level inbox, shared by desktop and mobile chrome. */
 const hasVisiblePairingSurface = () =>
   Array.from(document.querySelectorAll('[data-e2ee-pairing-surface], [role="alertdialog"]')).some(
     (node) => !node.closest('[hidden], [inert], [data-closed], [data-ending-style]')
   );
+
+/** Only a request verified under the entered code carries its workspaces; before that the
+ * name is whatever the relay announced. */
+const nameSource = (request: E2eeAutomaticPairingReview) =>
+  request.workspaces?.length ? 'e2ee.auto.deviceNameProvided' : 'e2ee.auto.deviceNameUnverified';
 
 export function E2eeAutomaticPairingInbox({
   runtime,
@@ -687,6 +739,7 @@ export function E2eeAutomaticPairingInbox({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const requestedName = useRequestedDeviceName();
   const [requests, setRequests] = useState<E2eeAutomaticPairingReview[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [inbox, setInbox] = useState(false);
@@ -720,6 +773,23 @@ export function E2eeAutomaticPairingInbox({
   const mobile = useIsHandheldScanner();
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  /** The request this computer answers by showing its own code. Scanning it withdraws that
+   * request, so the code stays open without it, until the person closes it. */
+  const [showing, setShowing] = useState<string | null>(null);
+  const canShowCode = !mobile && canAddPhone(runtime);
+  const canShowCodeRef = useRef(canShowCode);
+  canShowCodeRef.current = canShowCode;
+  /** Opens a request on the code for a phone to scan, otherwise on typing its code. Both
+   * change in one update, so the other window never flashes. */
+  const openRequest = useCallback((row: E2eeAutomaticPairingReview) => {
+    selectedRef.current = row.id;
+    setSelected(row.id);
+    setShowing(
+      canShowCodeRef.current && !row.workspaces?.length && namesPhone(row.deviceName)
+        ? row.id
+        : null
+    );
+  }, []);
   /** Workspaces the person unticked for the open request; every other one is approved. */
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const requestsRef = useRef(requests);
@@ -735,6 +805,7 @@ export function E2eeAutomaticPairingInbox({
     codeOwner.current = null;
     selectedRef.current = null;
     setSelected(null);
+    setShowing(null);
     deferred.current.clear();
     settled.current.clear();
     if (!runtime?.pendingAutomaticPairing) return;
@@ -761,7 +832,7 @@ export function E2eeAutomaticPairingInbox({
           }
           // A visible window presents even without keyboard focus (another app or a
           // second screen); a hidden one leaves the request to the system notification.
-          // It opens over Settings or the encryption console, but never over another
+          // It opens over Settings, but never over another
           // pairing surface.
           if (
             !selectedRef.current &&
@@ -775,10 +846,7 @@ export function E2eeAutomaticPairingInbox({
                 !deferred.current.has(row.id) &&
                 !settled.current.has(row.id)
             );
-            if (next) {
-              selectedRef.current = next.id;
-              setSelected(next.id);
-            }
+            if (next) openRequest(next);
           }
         } while (queued && alive);
       } catch {
@@ -810,7 +878,7 @@ export function E2eeAutomaticPairingInbox({
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wake);
     };
-  }, [runtime]);
+  }, [openRequest, runtime]);
   const current = requests.find((row) => row.id === selected);
   const currentSecondsLeft = useSecondsLeft(current?.expiresAt);
   // Workspaces are known only once the host verified the request under the entered code.
@@ -832,7 +900,8 @@ export function E2eeAutomaticPairingInbox({
     setExcluded(new Set());
   }, [selected]);
   const later = () => {
-    if (selected) deferred.current.add(selected);
+    for (const id of [selected, showing]) if (id) deferred.current.add(id);
+    setShowing(null);
     setSelected(null);
     setError(null);
   };
@@ -884,11 +953,17 @@ export function E2eeAutomaticPairingInbox({
     setError(null);
     try {
       // Exactly what the window shows, so a list that changed meanwhile signs nothing unseen.
-      if (approve) await runtime.approveAutomaticPairing!(target.id, chosenIds);
-      else await runtime.declineAutomaticPairing!(target.id);
+      if (approve) {
+        rememberE2eeDeviceApproval(
+          target.workspaces!.filter((item) => chosenIds.includes(item.workspaceId)),
+          target.deviceName
+        );
+        await runtime.approveAutomaticPairing!(target.id, chosenIds);
+      } else await runtime.declineAutomaticPairing!(target.id);
       if (owner !== actionOwner.current) return;
       deferred.current.add(target.id);
       setSelected(null);
+      setShowing(null);
       if (!approve) {
         settled.current.add(target.id);
         setRequests((rows) => rows.filter((row) => row.id !== target.id));
@@ -917,11 +992,11 @@ export function E2eeAutomaticPairingInbox({
       open: () => setInbox(true),
       review: () => {
         const ready = requestsRef.current.filter((row) => row.phase === 'waiting');
-        if (ready.length === 1) setSelected(ready[0]!.id);
+        if (ready.length === 1) openRequest(ready[0]!);
         else setInbox(true);
       },
     }),
-    [requestCount]
+    [openRequest, requestCount]
   );
   return (
     <E2eeDeviceRequestsContext.Provider value={requestsUi}>
@@ -934,7 +1009,8 @@ export function E2eeAutomaticPairingInbox({
             <div {...stylex.props(themeStyles.spaced4)}>
               {requests.map((row) => (
                 <div key={row.id} {...stylex.props(themeStyles.panel4)}>
-                  <p {...stylex.props(themeStyles.layout)}>{row.deviceName}</p>
+                  <p {...stylex.props(themeStyles.layout)}>{requestedName(row.deviceName)}</p>
+                  <p {...stylex.props(themeStyles.hint17)}>{t(nameSource(row))}</p>
                   <p {...stylex.props(themeStyles.hint17)}>{row.workspaceName}</p>
                   <Button
                     xstyle={themeStyles.glyph4}
@@ -943,8 +1019,7 @@ export function E2eeAutomaticPairingInbox({
                     onClick={() => {
                       inboxRef.current = false;
                       setInbox(false);
-                      selectedRef.current = row.id;
-                      setSelected(row.id);
+                      openRequest(row);
                     }}
                   >
                     {t(row.phase === 'syncing' ? 'e2ee.auto.confirming' : 'e2ee.auto.review')}
@@ -955,8 +1030,56 @@ export function E2eeAutomaticPairingInbox({
           </PrivatePairingSurface>
         </Drawer.Content>
       </Drawer.Root>
+      {runtime && canShowCode && (
+        <E2eeAddPhoneDialog
+          open={Boolean(showing)}
+          onOpenChange={(open) => {
+            if (!open) later();
+          }}
+          runtime={runtime}
+          expected={requests.some((row) => row.id === showing)}
+          alternatives={
+            current && (
+              <div {...stylex.props(themeStyles.codeAlternatives)}>
+                <p {...stylex.props(themeStyles.infoSecondary)}>
+                  {t('e2ee.auto.phoneAsks', {
+                    device: requestedName(current.deviceName),
+                    workspace: current.workspaceName,
+                  })}
+                </p>
+                <div {...stylex.props(themeStyles.codeAlternativeActions)}>
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    tone="destructive"
+                    data-testid="e2ee-approval-not-mine"
+                    disabled={Boolean(busy)}
+                    onClick={() => void act(false)}
+                  >
+                    {t('e2ee.auto.notMine')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    data-testid="e2ee-approval-type-code"
+                    disabled={Boolean(busy)}
+                    onClick={() => setShowing(null)}
+                  >
+                    {t('e2ee.auto.typePhoneCode')}
+                  </Button>
+                </div>
+                {error && (
+                  <p role="alert" {...stylex.props(themeStyles.infoSecondary)}>
+                    {t(error.key)}
+                  </p>
+                )}
+              </div>
+            )
+          }
+        />
+      )}
       <Dialog.Root
-        open={Boolean(current)}
+        open={Boolean(current) && !(showing && canShowCode)}
         onOpenChange={(open) => {
           if (!open) later();
         }}
@@ -995,10 +1118,20 @@ export function E2eeAutomaticPairingInbox({
                         {...stylex.props(themeStyles.infoIcon)}
                       />
                       <div {...stylex.props(themeStyles.infoMeta)}>
-                        <span {...stylex.props(themeStyles.infoPrimary)}>{current.deviceName}</span>
-                        <span {...stylex.props(themeStyles.infoSecondary)}>
-                          {t('e2ee.auto.deviceNameUnverified')}
+                        <span {...stylex.props(themeStyles.infoPrimary)}>
+                          {requestedName(current.deviceName)}
                         </span>
+                        <span {...stylex.props(themeStyles.infoSecondary)}>
+                          {t(nameSource(current))}
+                        </span>
+                        {current.requestedAt !== undefined && (
+                          <span
+                            data-testid="e2ee-approval-requested"
+                            {...stylex.props(themeStyles.infoSecondary)}
+                          >
+                            <E2eeRequestedAt at={current.requestedAt} />
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div {...stylex.props(themeStyles.infoDivider)} />
@@ -1132,6 +1265,19 @@ export function E2eeAutomaticPairingInbox({
                           {t(error.key)}
                         </p>
                       )}
+                      {canShowCode && (
+                        <Button
+                          variant="link"
+                          size="small"
+                          data-testid="e2ee-approval-show-code"
+                          xstyle={themeStyles.scanShortcut}
+                          disabled={Boolean(busy) || error?.kind === 'refused'}
+                          onClick={() => setShowing(current.id)}
+                        >
+                          <Smartphone size={14} aria-hidden="true" />
+                          {t('e2ee.auto.showCodeForPhone')}
+                        </Button>
+                      )}
                       {mobile && cameraSupported() && (
                         <Button
                           variant="link"
@@ -1258,6 +1404,20 @@ const themeStyles = stylex.create({
     paddingInlineStart: `calc(${field.boxSize} + ${appSpace[2]})`,
   },
   scanShortcut: { alignSelf: 'center' },
+  codeAlternatives: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: appSpace[2],
+    width: '100%',
+    textAlign: 'center',
+  },
+  codeAlternativeActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: appSpace[2],
+  },
   hint: {
     marginBlock: appSpace[6],
     borderRadius: uiRadius.large,
@@ -1306,6 +1466,12 @@ const themeStyles = stylex.create({
     color: uiColors.secondaryLabel,
   },
   spaced: { marginTop: appSpace[6] },
+  scanEntry: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: appSpace[4],
+  },
   hint4: {
     marginTop: appSpace[5],
     fontSize: uiText.subheadlineSize,

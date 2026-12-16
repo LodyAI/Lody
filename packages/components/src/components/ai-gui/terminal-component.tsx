@@ -11,7 +11,7 @@ import Anser from 'anser';
 import { Terminal } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { text as textScale } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { conversationPanelStyles } from './conversation-panel';
 import {
   createVSCodeTerminalTheme,

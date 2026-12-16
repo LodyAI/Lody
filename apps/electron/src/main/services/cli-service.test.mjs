@@ -1331,7 +1331,6 @@ void test('resolveBundledRustCliBinary rejects .asar paths, handles win32 lody.e
     join(fixture.resourcesPath, 'app.asar.unpacked', 'resources', 'cli', 'lody')
   )
 
-  // When only a broken .asar archive path exists, resolution returns null instead of walking into app.asar.
   rmSync(join(fixture.resourcesPath, 'app.asar.unpacked', 'resources', 'cli', 'lody'), {
     force: true
   })

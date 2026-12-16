@@ -1,16 +1,14 @@
+import { useState } from 'react';
+import { Button } from '@lody/ui/button';
+import { BrowserPreviewToolbar } from '@lody/views/browser-preview';
+import { ComposerShell, RunConfigTriggerChip } from '@lody/views/composer';
+import { AssistantTurnView } from '@lody/views/conversation';
+import { DiffPatchView } from '@lody/views/diff-viewer';
+import { TreeView, type TreeDataItem } from '@lody/views/file-tree';
+import { OpenAIIcon } from '@lody/views/icons';
 import type { SiteLocale } from '@site/src/site-pages/shared';
-import { ChevronRight, Copy, Folder, PanelRight, Plus, X } from 'lucide-react';
-import { ReplicaBrowserToolbar } from '../landing-replica/browser-toolbar';
-import { Button } from '../landing-replica/button';
-import { ReplicaDiffViewer } from '../landing-replica/changes';
-import { ReplicaSendButton } from '../landing-replica/composer';
-import {
-  ReplicaPermissionModeTrigger,
-  ReplicaRunConfigTrigger,
-} from '../landing-replica/composer-controls';
-import { AgentIcon, FileIcon } from '../landing-replica/icons';
-import type { ReplicaChangeFile } from '../landing-replica/types';
-import { cn } from '../landing-replica/utils';
+import { FileCode2, Folder, FolderOpen, PanelRight, Plus, X } from 'lucide-react';
+import { SiteViewsPreviewScope } from '../views-preview-scope';
 
 /* Display-only docs previews for the conversation reference pages. They copy
    the current app's markup and tokens (`assistant-edited-files.tsx`,
@@ -50,52 +48,6 @@ type SummaryFile = {
   filePath: string;
   add: number;
   del: number;
-};
-
-function formatRuFiles(count: number): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return `Изменён ${count} файл`;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `Изменено ${count} файла`;
-  return `Изменено ${count} файлов`;
-}
-
-const FILE_SUMMARY_COPY: Record<
-  SiteLocale,
-  { summary: (count: number) => string; changed: string }
-> = {
-  en: {
-    summary: (count) => (count === 1 ? 'Edited 1 file' : `Edited ${count} files`),
-    changed: 'Changed',
-  },
-  zh: {
-    summary: (count) => `编辑了 ${count} 个文件`,
-    changed: '已更改',
-  },
-  'zh-hant': {
-    summary: (count) => `已編輯 ${count} 個檔案`,
-    changed: '已變更',
-  },
-  ja: {
-    summary: (count) => `${count} 件のファイルを編集`,
-    changed: '変更済み',
-  },
-  ko: {
-    summary: (count) => `파일 ${count}개 편집됨`,
-    changed: '변경됨',
-  },
-  es: {
-    summary: (count) => (count === 1 ? '1 archivo editado' : `${count} archivos editados`),
-    changed: 'Modificado',
-  },
-  fr: {
-    summary: (count) => (count === 1 ? '1 fichier modifié' : `${count} fichiers modifiés`),
-    changed: 'Modifié',
-  },
-  ru: {
-    summary: formatRuFiles,
-    changed: 'Изменён',
-  },
 };
 
 const CONVERSATION_DIFF_COPY: Record<SiteLocale, { finished: string; assistantText: string }> = {
@@ -162,157 +114,58 @@ const CONVERSATION_DIFF_FILES: readonly SummaryFile[] = [
   },
 ];
 
-function splitFilePath(filePath: string): { directory: string; name: string } {
-  const normalized = filePath.replace(/\\/g, '/');
-  const separatorIndex = normalized.lastIndexOf('/');
-  if (separatorIndex === -1) return { directory: '', name: normalized };
-  return {
-    directory: normalized.slice(0, separatorIndex),
-    name: normalized.slice(separatorIndex + 1),
-  };
-}
-
-function SummaryStats({ add, del, locale }: { add: number; del: number; locale: SiteLocale }) {
-  const copy = FILE_SUMMARY_COPY[locale];
-  if (add === 0 && del === 0) {
-    return (
-      <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">{copy.changed}</span>
-    );
-  }
-
-  return (
-    <span className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
-      <span className="text-code-added">+{add}</span>
-      <span className="text-code-removed">-{del}</span>
-    </span>
-  );
-}
-
-function AssistantEditedFilesSummary({
-  files,
-  locale,
-}: {
-  files: readonly SummaryFile[];
-  locale: SiteLocale;
-}) {
-  const copy = FILE_SUMMARY_COPY[locale];
-  const totals = files.reduce(
-    (result, file) => ({ add: result.add + file.add, del: result.del + file.del }),
-    { add: 0, del: 0 }
-  );
-  const isSingleFile = files.length === 1;
-
-  return (
-    <div className="w-full text-left">
-      <div className="overflow-hidden rounded-xl border border-border bg-background">
-        {!isSingleFile ? (
-          <div className="flex min-h-8 items-center gap-3 bg-muted/30 px-2.5 py-1.5">
-            <span className="min-w-0 flex-1 text-xs font-medium text-foreground/80">
-              {copy.summary(files.length)}
-            </span>
-            <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
-              <span className="text-code-added">+{totals.add}</span>
-              <span className="text-code-removed">-{totals.del}</span>
-            </span>
-          </div>
-        ) : null}
-        <div
-          className={cn('divide-y divide-border/70', !isSingleFile && 'border-t border-border/70')}
-        >
-          {files.map((file) => {
-            const { directory, name } = splitFilePath(file.filePath);
-            return (
-              <div
-                key={file.filePath}
-                className={cn(
-                  'flex w-full min-w-0 items-center gap-2 px-2.5 text-left',
-                  isSingleFile ? 'min-h-10 py-2' : 'min-h-9 py-1.5'
-                )}
-                title={file.filePath}
-              >
-                <span className="min-w-0 flex-1 truncate text-sm leading-6">
-                  <span className="text-foreground/90">{name}</span>
-                  {directory ? (
-                    <span className="ml-1.5 text-muted-foreground/70">{directory}</span>
-                  ) : null}
-                </span>
-                <SummaryStats add={file.add} del={file.del} locale={locale} />
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function ConversationDiffPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   const copy = CONVERSATION_DIFF_COPY[locale];
 
   return (
     <div className="my-6">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm sm:p-5"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm sm:p-5"
       >
-        <div className="flex items-start gap-3">
-          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-muted/50">
-            <AgentIcon agent="codex" className="h-4 w-4" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-              <span className="font-medium">{copy.finished}</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">11m 19s</span>
-            </div>
-            <div className="max-w-[760px] rounded-2xl rounded-tl-sm border border-border bg-card px-4 py-3 text-sm leading-6 text-card-foreground shadow-sm">
-              {copy.assistantText}
-            </div>
-            <div className="mt-2.5 max-w-[760px]">
-              <AssistantEditedFilesSummary files={CONVERSATION_DIFF_FILES} locale={locale} />
-            </div>
-          </div>
-        </div>
-      </div>
+        <AssistantTurnView
+          message={{
+            id: 'docs-conv-diff',
+            role: 'assistant',
+            finished: true,
+            durationLabel: '11m 19s',
+            leadingBadge: (
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-border bg-muted/50">
+                <OpenAIIcon className="h-3.5 w-3.5" />
+              </span>
+            ),
+            timestampLabel: copy.finished,
+            items: [
+              { type: 'text', text: copy.assistantText },
+              {
+                type: 'edited_files',
+                files: CONVERSATION_DIFF_FILES.map((file) => ({
+                  filePath: file.filePath,
+                  add: file.add,
+                  del: file.del,
+                })),
+              },
+            ],
+          }}
+        />
+      </SiteViewsPreviewScope>
     </div>
   );
 }
 
-/* Source: packages/components/src/ui/diff-viewer/diff-viewer.tsx and
-   DiffViewer.stories.tsx. The landing replica already carries the production
-   card chrome and Pierre theme wiring, so the docs preview only supplies a
-   synthetic file. Two hidden variants follow the reader's light/dark theme:
-   @pierre/diffs needs an explicit theme type, which cannot be read from CSS. */
-const DIFF_PREVIEW_FILE: ReplicaChangeFile = {
-  path: 'apps/cli/src/lib/local-probe.ts',
-  add: 2,
-  del: 1,
-  oldText: [
-    "import * as http from 'http';",
-    "import * as os from 'os';",
-    "import type { MachineId } from './ids';",
-    "import { LOCAL_PROBE_PORT } from './local-probe';",
-    "import type { Logger } from './logger';",
-    '',
-    'const ALLOWED_ORIGINS = new Set([',
-    "  'https://lody.ai',",
-    ']);',
-    '',
-  ].join('\n'),
-  newText: [
-    "import * as http from 'http';",
-    "import * as os from 'os';",
-    "import type { MachineId } from './ids';",
-    "import { LOCAL_PROBE_PORT } from './local-probe';",
-    "import type { Logger } from './logger';",
-    '',
-    'const ALLOWED_ORIGINS = new Set([',
-    "  'https://lody.ai',",
-    "  'https://app.lody.ai',",
-    ']);',
-    '',
-  ].join('\n'),
-};
+const DIFF_PREVIEW_PATCH = [
+  '@@ -1,10 +1,11 @@',
+  " import * as http from 'http';",
+  " import * as os from 'os';",
+  " import type { MachineId } from './ids';",
+  " import { LOCAL_PROBE_PORT } from './local-probe';",
+  " import type { Logger } from './logger';",
+  ' ',
+  ' const ALLOWED_ORIGINS = new Set([',
+  "   'https://lody.ai',",
+  "+  'https://app.lody.ai',",
+  ' ]);',
+].join('\n');
 
 const DIFF_VIEWER_COPY: Record<SiteLocale, string> = {
   en: 'Diff viewer preview',
@@ -328,18 +181,18 @@ const DIFF_VIEWER_COPY: Record<SiteLocale, string> = {
 export function DiffViewerPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   return (
     <div className="my-6">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview overflow-hidden rounded-xl border border-border bg-background p-3 text-foreground shadow-sm sm:p-4"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-3 text-foreground shadow-sm sm:p-4"
       >
         <span className="sr-only">{DIFF_VIEWER_COPY[locale]}</span>
-        <div className="hidden dark:block">
-          <ReplicaDiffViewer file={DIFF_PREVIEW_FILE} dark />
-        </div>
-        <div className="dark:hidden">
-          <ReplicaDiffViewer file={DIFF_PREVIEW_FILE} dark={false} />
-        </div>
-      </div>
+        <DiffPatchView
+          filePath="apps/cli/src/lib/local-probe.ts"
+          patch={DIFF_PREVIEW_PATCH}
+          additions={1}
+          deletions={0}
+        />
+      </SiteViewsPreviewScope>
     </div>
   );
 }
@@ -434,48 +287,29 @@ const SESSION_TREE_ENTRIES: readonly TreeEntry[] = [
   { name: 'release-please-config.json', kind: 'file' },
 ];
 
-function FolderTreeRow({ name }: { name: string }) {
-  return (
-    <div
-      role="treeitem"
-      aria-expanded={false}
-      className="flex h-[22px] items-center gap-1.5 rounded-md px-2 text-[13px] text-foreground/90"
-    >
-      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
-      <Folder className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <span className="min-w-0 truncate">{name}</span>
-    </div>
-  );
-}
-
-function FileTreeRow({ entry, locale }: { entry: FileTreeEntry; locale: SiteLocale }) {
-  const copy = SESSION_TREE_COPY[locale];
-  return (
-    <div
-      role="treeitem"
-      title={entry.modified ? copy.modified : entry.name}
-      className="flex h-[22px] items-center gap-1.5 rounded-md px-2 text-[13px] text-foreground/90"
-    >
-      <span className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <FileIcon path={entry.name} className="h-4 w-4" />
-      <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-      {entry.modified ? (
-        <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-primary">
-          M±
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
 export function SessionFilesPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   const copy = SESSION_TREE_COPY[locale];
+  const treeItems: TreeDataItem[] = SESSION_TREE_ENTRIES.map((entry) =>
+    entry.kind === 'folder'
+      ? {
+          id: entry.name,
+          name: entry.name,
+          icon: Folder,
+          openIcon: FolderOpen,
+          children: [],
+        }
+      : {
+          id: entry.name,
+          name: entry.name,
+          icon: FileCode2,
+        }
+  );
 
   return (
     <div className="my-6">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview mx-auto w-full max-w-[320px] overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="mx-auto w-full max-w-[320px] overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
       >
         <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border/60 px-2">
           <div className="inline-flex h-6 items-center rounded-md border border-border/60 bg-muted/40 p-0.5 text-[11px]">
@@ -489,25 +323,16 @@ export function SessionFilesPreview({ locale = 'en' }: { locale?: SiteLocale }) 
           <Button
             type="button"
             variant="ghost"
-            size="icon"
+            size="mini"
+            icon
             aria-label={copy.collapseSidebar}
-            className="ml-auto h-6 w-6 text-muted-foreground"
+            className="ml-auto text-muted-foreground"
           >
             <PanelRight className="h-3.5 w-3.5" />
           </Button>
         </div>
-        <div role="tree" className="p-1.5">
-          <div className="flex flex-col gap-px">
-            {SESSION_TREE_ENTRIES.map((entry) =>
-              entry.kind === 'folder' ? (
-                <FolderTreeRow key={entry.name} name={entry.name} />
-              ) : (
-                <FileTreeRow key={entry.name} entry={entry} locale={locale} />
-              )
-            )}
-          </div>
-        </div>
-      </div>
+        <TreeView data={treeItems} />
+      </SiteViewsPreviewScope>
     </div>
   );
 }
@@ -580,58 +405,61 @@ const IMAGE_INPUT_COPY: Record<
   },
 };
 
-const COMPOSER_BOX_CLASS =
-  '@container/composer-box flex flex-col gap-1 rounded-xl border px-2 py-1.5 transition-colors duration-150 border-foreground/[0.10] bg-[hsl(var(--composer))] shadow-[0_3px_6px_-2px_lch(0%_0_0/0.02),0_1px_1px_lch(0%_0_0/0.04)] dark:shadow-none dark:border-input-border/70 dark:bg-input/90 [--mention-chip-surface:hsl(var(--composer))]';
-
 export function ImageInputPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   const copy = IMAGE_INPUT_COPY[locale];
+  const [draft, setDraft] = useState(copy.prompt);
 
   return (
     <div className="my-6 flex justify-center">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview [--composer:var(--muted)] w-full max-w-[560px] text-foreground"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="w-full max-w-[560px] rounded-xl border border-border bg-background p-3 text-foreground shadow-sm sm:p-4"
       >
-        <div className={COMPOSER_BOX_CLASS}>
-          <div className="input-scrollbar flex gap-2 overflow-x-auto pb-1">
-            <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-border">
-              <img
-                src={ATTACHMENT_PREVIEW_IMAGE}
-                alt={copy.attachmentAlt}
-                className="h-full w-full object-cover"
-              />
+        <ComposerShell
+          value={draft}
+          onChange={setDraft}
+          headerSlot={
+            <div className="input-scrollbar flex gap-2 overflow-x-auto pb-1">
+              <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-border">
+                <img
+                  src={ATTACHMENT_PREVIEW_IMAGE}
+                  alt={copy.attachmentAlt}
+                  className="h-full w-full object-cover"
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="mini"
+                  icon
+                  aria-label={copy.removeImage}
+                  className="absolute right-1 top-1"
+                >
+                  <X className="h-3 w-3" />
+                </Button>
+              </div>
+            </div>
+          }
+          footerLeft={
+            <>
               <Button
                 type="button"
-                variant="secondary"
-                size="icon"
-                aria-label={copy.removeImage}
-                className="absolute right-1 top-1 h-5 w-5 min-w-0 rounded-md p-0 text-foreground shadow-sm"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={copy.addAttachment}
               >
-                <X className="h-3 w-3" />
+                <Plus className="h-4 w-4" strokeWidth={1.5} />
               </Button>
-            </div>
-          </div>
-          <div className="min-h-12 px-1 pt-1 text-sm leading-6 text-input-foreground">
-            {copy.prompt}
-          </div>
-          <div className="flex items-center gap-1 pt-0.5">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label={copy.addAttachment}
-              className="h-7 w-7 shrink-0 text-muted-foreground"
-            >
-              <Plus className="h-4 w-4" strokeWidth={1.5} />
-            </Button>
-            <div className="@container/composer-face flex min-w-0 flex-1 flex-nowrap items-center gap-x-1.5 overflow-hidden">
-              <ReplicaRunConfigTrigger agent="codex" modelLabel="5.4" thinkLabel="Medium" />
-              <ReplicaPermissionModeTrigger label={copy.permission} />
-            </div>
-            <ReplicaSendButton variant="session" disabled={false} />
-          </div>
-        </div>
-      </div>
+              <RunConfigTriggerChip
+                icon={<OpenAIIcon className="h-3.5 w-3.5" />}
+                modelLabel="5.4"
+                thinkingLabel="Medium"
+                permissionLabel={copy.permission}
+              />
+            </>
+          }
+        />
+      </SiteViewsPreviewScope>
     </div>
   );
 }
@@ -684,40 +512,37 @@ export function ImageOutputPreview({ locale = 'en' }: { locale?: SiteLocale }) {
 
   return (
     <div className="my-6">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm sm:p-5"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm sm:p-5"
       >
-        <div className="flex items-start gap-3">
-          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-muted/50">
-            <AgentIcon agent="codex" className="h-4 w-4" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-              <span className="tabular-nums">2026/5/6 12:55</span>
-              <span aria-hidden="true">·</span>
-              <span>{copy.metadata}</span>
-            </div>
-            <div className="inline-flex max-w-full flex-col overflow-hidden rounded-xl border border-border/70 bg-muted/20">
-              <div className="inline-flex max-w-full">
-                {/* Use the tracked brand mark instead of a synthetic screenshot as the
-                    representative generated image. */}
-                <img
-                  src="/_docs-assets/logo-180.png"
-                  alt={copy.alt}
-                  width={180}
-                  height={180}
-                  className="block max-h-[280px] max-w-full object-contain"
-                />
-              </div>
-            </div>
-            <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="tabular-nums">{copy.duration}</span>
-            </div>
-          </div>
-        </div>
-      </div>
+        <AssistantTurnView
+          message={{
+            id: 'docs-img-output',
+            role: 'assistant',
+            finished: true,
+            leadingBadge: (
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-border bg-muted/50">
+                <OpenAIIcon className="h-3.5 w-3.5" />
+              </span>
+            ),
+            timestampLabel: `2026/5/6 12:55 · ${copy.metadata}`,
+            durationLabel: copy.duration,
+            modelLabel: 'gpt-5.4',
+            items: [
+              {
+                type: 'image',
+                image: {
+                  src: '/_docs-assets/logo-180.png',
+                  width: 180,
+                  height: 180,
+                  fileName: copy.alt,
+                },
+              },
+            ],
+          }}
+        />
+      </SiteViewsPreviewScope>
     </div>
   );
 }
@@ -828,18 +653,20 @@ const BROWSER_COPY: Record<
 
 export function BrowserPreview({ locale = 'en' }: { locale?: SiteLocale }) {
   const copy = BROWSER_COPY[locale];
+  const [annotating, setAnnotating] = useState(true);
 
   return (
     <div className="my-6">
-      <div
-        aria-hidden="true"
-        className="lody-app-preview overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
       >
-        <ReplicaBrowserToolbar
-          address="http://127.0.0.1:5173/dashboard"
-          loading={false}
-          annotating
-          locale={locale}
+        <BrowserPreviewToolbar
+          url="http://127.0.0.1:5173/dashboard"
+          annotating={annotating}
+          onToggleAnnotate={() => setAnnotating((prev) => !prev)}
+          onReload={() => {}}
+          onOpenExternal={() => {}}
         />
         <div className="relative min-h-[310px] overflow-hidden bg-[linear-gradient(160deg,#071a2c_0%,#03090f_78%,#02060b_100%)] px-5 py-5 text-slate-100 sm:px-8">
           <div className="flex items-center justify-between text-xs">
@@ -894,16 +721,16 @@ export function BrowserPreview({ locale = 'en' }: { locale?: SiteLocale }) {
               {copy.commentBody}
             </div>
             <div className="mt-2 flex justify-end gap-1.5">
-              <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs">
+              <Button type="button" variant="ghost" size="small">
                 {copy.cancel}
               </Button>
-              <Button type="button" variant="default" size="sm" className="h-7 px-2 text-xs">
+              <Button type="button" variant="primary" size="small">
                 {copy.addComment}
               </Button>
             </div>
           </div>
         </div>
-      </div>
+      </SiteViewsPreviewScope>
     </div>
   );
 }

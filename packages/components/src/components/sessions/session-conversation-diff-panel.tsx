@@ -12,6 +12,7 @@ import {
   getSessionPullRequestLegacyFields,
   githubReplyPRReviewComment,
   lodyAnchorToGitHubParams,
+  parsePullRequestUrl,
   type CommentReferencePayload,
   type CommentUser,
   type DiffViewerCommentCallbacks,
@@ -839,12 +840,15 @@ function SessionConversationDiffPanelImpl({
     [session, workspaceSession]
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
+  const latestPrIsGitLab = latestPr?.url
+    ? parsePullRequestUrl(latestPr.url)?.provider === 'gitlab'
+    : false;
   const githubReviewComments = useGitHubReviewComments({
     sessionId: prSessionId,
     workspaceId: currentWorkspaceId,
-    repoFullName: getPullRequestRepoFullName(latestPr) ?? repoFullName,
-    prNumber: latestPrNumber,
-    enabled: active && normalizedPaths.length > 0 && Boolean(latestPrNumber),
+    repoFullName: latestPrIsGitLab ? null : (getPullRequestRepoFullName(latestPr) ?? repoFullName),
+    prNumber: latestPrIsGitLab ? null : latestPrNumber,
+    enabled: active && !latestPrIsGitLab && normalizedPaths.length > 0 && Boolean(latestPrNumber),
   });
   const {
     threads: githubReviewCommentThreads,

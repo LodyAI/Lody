@@ -1391,19 +1391,18 @@ export class CliService {
 
     this.supervisor = new CliSupervisor({
       prepareLaunch: async (signal) => await this.buildLaunchPreparation(signal),
-      fetchRuntimeState: async ({ timeoutMs }) => {
+      fetchRuntimeState: async ({ timeoutMs, onTimeout }) => {
         const startedAt = performance.now()
         try {
           const runtime = await Effect.runPromise(
-            this.localProbeClient
-              .state({ timeoutMs })
-              .pipe(
-                Effect.tapError((error) =>
-                  Effect.sync(() =>
-                    this.cliProbeTrace.failure(error, timeoutMs, performance.now() - startedAt)
-                  )
-                )
+            this.localProbeClient.state({ timeoutMs }).pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => {
+                  if (error._tag === 'IpcTimeoutError') onTimeout?.()
+                  this.cliProbeTrace.failure(error, timeoutMs, performance.now() - startedAt)
+                })
               )
+            )
           )
           this.latestProbedRuntime = runtime
           this.reconcileBindingConflictsWithRuntime(runtime)
@@ -1579,6 +1578,28 @@ export class CliService {
 
   getCliAutoStartEnabled(): boolean {
     return this.cliAutoStartEnabled
+  }
+
+  /** Display only: lets machine lists name this computer while **Run local agent** is off. */
+  getDisabledLocalMachineId(): string | null {
+    return this.cliAutoStartEnabled ? null : readMachineIdFromCliCredentials()
+  }
+
+  /**
+   * Updates and persists the `Run local agent` preference without starting or
+   * stopping the legacy supervisor (used when `DesktopHost` owns `lody-daemon`).
+   */
+  setCliAutoStartPreference(enabled: boolean): void {
+    this.cliAutoStartEnabled = enabled
+    this.cliState = {
+      ...this.cliState,
+      localAgentEnabled: enabled,
+      updatedAtMs: Date.now()
+    }
+    const settings = readElectronSettings()
+    settings.cliAutoStartEnabled = enabled
+    writeElectronSettings(settings)
+    this.publishCliState()
   }
 
   setCliAutoStartEnabled(enabled: boolean): void {
@@ -2564,6 +2585,7 @@ export class CliService {
       connectivity: runtime?.connectivity,
       runtime,
       runtimeOwnership: supervisorState.runtimeOwnership,
+      ...(supervisorState.probeUnavailable ? { probeUnavailable: true as const } : {}),
       message: supervisorState.message,
       ...(supervisorState.phase === 'fatal' && this.hostAccessDenied
         ? { hostAccessDenied: true as const }

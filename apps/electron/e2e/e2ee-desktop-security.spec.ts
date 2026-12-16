@@ -237,18 +237,15 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     const { page } = desktop
     await page.waitForFunction(() => 'ipc' in window)
 
-    // Owner signs in through main's real Better Auth client.
     await ipc(page, 'auth.signInWithDevEmailPassword', {
       email: ready.testAccount.email,
       password: ready.testAccount.password,
       rememberMe: true
     })
-    // Main caches the verified session identity that owns E2EE custody.
     await expect
       .poll(async () => JSON.stringify(await ipc(page, 'auth.getSession')), { timeout: 30_000 })
       .toContain(accountId)
 
-    // Electron main prepares the signed genesis; the cloud commits exactly that original.
     const requestId = randomUUID()
     const slug = `sec-${requestId.slice(0, 8)}`
     const prepared = await ipc(page, 'e2ee.prepareCreation', {
@@ -280,7 +277,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     const opened = await ipc(page, 'e2ee.open', workspaceId)
     log('opened', JSON.stringify(opened))
 
-    // Daemon 1: the Rust daemon Electron supervises, admitted as this desktop's local agent.
     await expect
       .poll(async () => (await ipc(page, 'cli.getState')).phase, { timeout: 60_000 })
       .toBe('running')
@@ -301,9 +297,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       .poll(async () => (await doctorWs('d1'))?.state, { timeout: 60_000 })
       .toBe('unlocked')
 
-    // ---------------------------------------------------------------- E5
-    // A second, independent machine (own data dir, HOME and machineId) running the
-    // headless `lody machine pair` flow, then `lody start`.
     const remoteMachineId = `remote-${randomUUID()}`
     await fixture.call('prepareMachine', {
       name: 'd2',
@@ -323,7 +316,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     const pairing = await fixture.call('pairStart', { name: 'd2', offer: token })
     childPids.push(pairing.pid)
     log('pairStart', JSON.stringify(pairing))
-    // R12: the eight-group fingerprint is printed before any admission exists.
     const summary: string = pairing.waiting.confirmationSummary
     expect(summary).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/)
     expect(pairing.waiting).toMatchObject({ workspaceId, machineId: remoteMachineId })
@@ -338,9 +330,7 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     log('inspect', JSON.stringify(inspected))
     expect(inspected.summary).toBe(summary)
     expect(inspected.macVerified).toBe(true)
-    // Claimed but not approved: the verified ledger still admits no remote device.
     expect((await machineDevices()).map((d: any) => d.machineId)).toEqual([ownerMachineId])
-    // A fingerprint that differs from the one the machine printed is refused.
     const wrong = summary.replace(/^[0-9a-f]/, (c) => (c === '0' ? '1' : '0'))
     await expect(
       ipc(page, 'e2ee.approveRemoteMachinePairing', workspaceId, offer.pairingSessionId, wrong)
@@ -374,7 +364,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     log('d1 doctor', JSON.stringify(await doctorWs('d1')))
     log('d2 doctor', JSON.stringify(await doctorWs('d2')))
 
-    // Cross-machine encrypted session, attachment and chat: Daemon 1 -> Daemon 2.
     const canary = (kind: string) => `CANARY_${kind}_${randomBytes(16).toString('hex')}`
     const fileCanary = canary('XFILE')
     const replyCanary = canary('XREPLY')
@@ -483,7 +472,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       )
       .toBe(true)
 
-    // The completed remote operation is delivered back to the controller's inbox.
     const rcptOp = `op-rcpt-${randomBytes(4).toString('hex')}`
     const rcpt = await fixture.call('mcp', {
       name: 'd1',
@@ -509,7 +497,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       .toBe(true)
     await assertZeroLeaks(fixture)
 
-    // ---------------------------------------------------------------- E6 (part 1)
     const beforeRevoke = await ipc(page, 'e2ee.managementState', workspaceId)
     log('management', JSON.stringify(beforeRevoke))
     const remoteDevice = beforeRevoke.devices.find((d: any) => d.machineId === remoteMachineId)
@@ -525,11 +512,9 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       .not.toBe('unlocked')
     log('d2 doctor after revoke', JSON.stringify(await doctorWs('d2')))
 
-    // Daemon 1 receives the rotated key from the publishing desktop before it writes.
     await expect
       .poll(async () => (await doctorWs('d1'))?.installedEpochs ?? [], { timeout: 60_000 })
       .toContain(epochBefore + 1)
-    // The revoked machine holds no E+1 key and fails closed for reads and writes.
     const d2Revoked = await doctorWs('d2')
     expect(d2Revoked).toMatchObject({
       state: 'removed',
@@ -538,14 +523,12 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       isFailClosed: true
     })
     expect(d2Revoked.installedEpochs ?? []).not.toContain(epochBefore + 1)
-    // A fresh canary written by Daemon 1 under epoch E+1.
     const rotated = await fixture.call('turn', {
       name: 'd1',
       prompt: `[SCRIPTED:REPLY:${rotatedCanary}]`
     })
     expect(rotated.text).toContain(rotatedCanary)
     expect((await doctorWs('d1'))?.writeGraceDeadlineMs ?? null).toBeNull()
-    // The revoked machine can no longer be dispatched to.
     const late = await fixture
       .call('mcp', {
         name: 'd1',
@@ -561,7 +544,6 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       .catch((error: Error) => ({ raw: `error:${error.message}` }))
     log('late dispatch', JSON.stringify(late).slice(0, 400))
     expect(JSON.stringify(late)).toContain('unknown or revoked signer device')
-    // Nothing written after revocation (nor the wiped earlier reply) reaches the revoked disk.
     expect(
       await fixture.call('scanMachine', { name: 'd2', labels: ['replyCanary', 'rotatedCanary'] })
     ).toEqual([])

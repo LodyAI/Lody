@@ -18,9 +18,17 @@ import { Schema } from 'effect';
  * @category Errors
  */
 export class LocalStoreError extends Schema.TaggedError<LocalStoreError>()('LocalStoreError', {
-  /** Stable store name, for diagnostics only. */
+  /** Stable store name, for diagnostics only. `incompatible`: local data written by an older, unsupported format. */
   store: Schema.String,
-  reason: Schema.Literals(['storage', 'corrupt', 'closed', 'conflict', 'capacity', 'missing']),
+  reason: Schema.Literals([
+    'storage',
+    'corrupt',
+    'closed',
+    'conflict',
+    'capacity',
+    'missing',
+    'incompatible',
+  ]),
 }) {}
 
 /**

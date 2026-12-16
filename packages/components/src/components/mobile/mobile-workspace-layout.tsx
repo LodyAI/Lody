@@ -1,4 +1,5 @@
-import { lazy, Suspense, type ReactNode } from 'react';
+import { lazyWorkspaceLayout, useWorkspaceLayoutReady } from '../startup-assets';
+import { Suspense, type ReactNode } from 'react';
 import { useAtom } from 'jotai';
 import { useLocation, useMatchRoute, useParams } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
@@ -35,9 +36,9 @@ const styles = stylex.create({
    shared `main-layout` chunk. Desktop renders `WebWorkspaceLayout` and never
    loads this; on mobile it loads on first stack render, matching the prior
    per-route lazy loading of those surfaces. */
-const MobileWorkspaceStack = lazy(() =>
-  import('./mobile-workspace-stack').then((m) => ({ default: m.MobileWorkspaceStack }))
-);
+const MobileWorkspaceStack = lazyWorkspaceLayout(async () => ({
+  default: (await import('./mobile-workspace-stack')).MobileWorkspaceStack,
+}));
 
 /* The legacy `MobileBottomNavigation` (chat / archive / settings / more)
    was deleted in the 2026-05 mobile redesign. Each route now owns its
@@ -70,6 +71,8 @@ export function MobileWorkspaceLayout({
     (matchRoute({ to: '/$workspaceName/chat' }) !== false ||
       matchRoute({ to: '/$workspaceName/sessions/$sessionId' }) !== false ||
       matchRoute({ to: '/$workspaceName/today' }) !== false);
+
+  useWorkspaceLayoutReady(workspaceReady && !onStackRoute);
 
   return (
     <div className={getMobileMainLayoutRootClassName()}>

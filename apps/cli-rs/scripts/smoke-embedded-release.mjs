@@ -564,9 +564,11 @@ function verifyGenuineManagedNode(dataDir, spec) {
   return nodeBin;
 }
 
+/**
+ * Pure JS runtime launched directly by embedded `minimax-acp.js` via `process.execPath`
+ * (managed Node v26.13.0), avoiding any shell/cmd wrapper or host Node dependency.
+ */
 function writeMockMinimaxRuntimeScript(scriptPath, tracePath) {
-  // Pure JS runtime launched directly by embedded `minimax-acp.js` via `process.execPath`
-  // (managed Node v26.13.0), avoiding any shell/cmd wrapper or host Node dependency.
   const script = `import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -842,7 +844,6 @@ export async function runSmoke({
     await runLody(standaloneBin, ['--version'], smokeEnv);
     await runLody(standaloneBin, ['--help'], smokeEnv);
 
-    // Phase 1: Cold start (no system Node, clean LODY_DATA_DIR, real Node tarball/zip via local mirror).
     await runLody(standaloneBin, ['daemon', 'start'], smokeEnv);
     const daemonMeta = JSON.parse(readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8'));
     if (!daemonMeta?.controlSocketPath || !daemonMeta?.socketPath || !daemonMeta?.pid) {
@@ -971,7 +972,6 @@ export async function runSmoke({
     }
     const bundleDir = verifyEmbeddedJsBundle(dataDir);
 
-    // Phase 2: Offline reuse + bundle corruption recovery (mirror stopped, unreachable closed port).
     const coldNodeStat = statSync(managedNodePath);
     await runLody(standaloneBin, ['daemon', 'stop'], smokeEnv);
     await waitForPidExit(daemonMeta.pid);

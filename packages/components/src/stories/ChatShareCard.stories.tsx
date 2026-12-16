@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
+import { formatMessageQuote, type MessageTextSpan } from '@lody/shared';
 import { ChatShareCard, type ChatShareCardMessage } from '@/components/share-card/chat-share-card';
 import { AgentIcon } from '@/components/icons/agent-icon';
 
@@ -401,4 +402,68 @@ export const ImageOnlyTurn: Story = {
     backdrop: 'welcome',
     meta: demoMeta,
   },
+};
+
+const quotedPromptSnapshot = [
+  '两个改法：',
+  '',
+  '1. 用 `useMemo` 缓存过滤结果，只在 `query` 变化时重算；',
+  '2. 把列表行抽成 `memo` 组件，避免无关重渲染。',
+].join('\n');
+const formattedQuotedBlock = formatMessageQuote(quotedPromptSnapshot);
+const roleExpandedText = '[Agent Role: Reviewer (agentRoleId: role-reviewer)]';
+const quotedPromptText = `${formattedQuotedBlock}\n\n这里如果加上 ${roleExpandedText} 来检查 @src/components/List.tsx 会有额外开销吗？`;
+const quotedRoleStart = quotedPromptText.indexOf(roleExpandedText);
+const quotedFileStart = quotedPromptText.indexOf('@src/components/List.tsx');
+const quotedPromptSpans: MessageTextSpan[] = [
+  {
+    start: 0,
+    end: formattedQuotedBlock.length,
+    kind: 'message_quote',
+    label: '[两个改法： 1. 用 useMemo 缓存过滤结果...]',
+    target: 'story-quote-1',
+    quoteVersion: 1,
+  },
+  {
+    start: quotedRoleStart,
+    end: quotedRoleStart + roleExpandedText.length,
+    kind: 'agent_role',
+    label: '@Reviewer',
+    target: 'role-reviewer',
+    mark: '🔍',
+  },
+  {
+    start: quotedFileStart,
+    end: quotedFileStart + '@src/components/List.tsx'.length,
+    kind: 'file',
+    label: '@src/components/List.tsx',
+    target: 'src/components/List.tsx',
+  },
+];
+
+const quotedMessages: ChatShareCardMessage[] = [
+  multiTurnMessages[1]!,
+  {
+    id: 'share-user-quoted',
+    role: 'user',
+    text: quotedPromptText,
+    spans: quotedPromptSpans,
+  },
+  multiTurnMessages[3]!,
+];
+
+export const QuotedAndMentions: Story = {
+  args: {
+    title: '引用与 Mention 导出预览',
+    messages: quotedMessages,
+    destination: 'post',
+    mat: 56,
+    theme: 'light',
+    backdrop: 'lody',
+    meta: demoMeta,
+  },
+};
+
+export const QuotedAndMentionsDark: Story = {
+  args: { ...QuotedAndMentions.args, theme: 'dark' },
 };

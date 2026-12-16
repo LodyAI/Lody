@@ -20,6 +20,14 @@ import { emojibaseAssetsPlugin } from '../../packages/components/vite-emojibase-
 import { bootShellPlugin } from '../../packages/components/vite-boot-shell'
 import { preservePdfWorkerExports } from '../../packages/components/vite-pdf-worker'
 
+const electronWorkspaceDeps = Object.keys(
+  (
+    JSON.parse(fs.readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+  ).dependencies ?? {}
+).filter((dep) => dep.startsWith('@lody/'))
+
 function getGitCommitHash(): string {
   try {
     return execSync('git rev-parse HEAD').toString().trim().slice(0, 8)
@@ -95,7 +103,8 @@ export default defineConfig((context) => {
         lib: {
           entry: {
             index: resolve(__dirname, 'src/main/index.ts'),
-            'native-storage-smoke': resolve(__dirname, 'src/main/native-storage-smoke.mts')
+            'native-storage-smoke': resolve(__dirname, 'src/main/native-storage-smoke.mts'),
+            'app-server-bridge': resolve(__dirname, 'src/main/app-server-bridge.ts')
           }
         },
         externalizeDeps: {
@@ -105,9 +114,8 @@ export default defineConfig((context) => {
             '@devframes/agentic',
             '@devframes/hub',
             '@devframes/json-render',
-            '@lody/cli-supervisor',
+            ...electronWorkspaceDeps,
             '@lody/platform',
-            '@lody/shared',
             'devframe',
             'effect'
           ]
@@ -120,7 +128,7 @@ export default defineConfig((context) => {
       define: viteEnvDefine,
       build: {
         externalizeDeps: {
-          exclude: ['@lody/shared']
+          exclude: ['@lody/shared', ...electronWorkspaceDeps]
         }
       }
     },

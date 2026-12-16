@@ -18,10 +18,10 @@ File-by-file responsibilities: [README.md](README.md).
   reads them back through Machine RPC.
 - Turn-diff evidence unifies 3 ACP sources at turn end (`message-handler.ts`
   `persistCodeCollabTurnDiffs`): `fs/write_text_file`, standard `diff` blocks, and
-  edit-tool changes gap-filled with new text from disk and old text chained from
-  `getLatestText`. Resolve direct old evidence before loading a bounded path head.
-  ACP-covered paths skip gap-fill; missing pre-images fail loudly.
-  Badge and clickable content both derive from these exact events, never Git stats.
+  chronological edit-tool batches reverse-walked from post-turn disk text. Verify
+  `contentDiff`/`replacement` pairs against disk before trusting them; query
+  `getLatestText` only when direct evidence fails. ACP-covered paths skip gap-fill;
+  missing pre-images fail loudly. Badge and content derive solely from these events.
 - The mandatory production Worker `turn-diff-store-worker.ts` must exist: missing
   emitted workers are fatal. The diff-store adapter injects `getServerNow()` so
   worker startup, retention reads, and background/manual GC stay on the same

@@ -66,6 +66,9 @@ rules live in [AGENTS.md](AGENTS.md); the pipeline and its reasoning live in
 - `mention-chips.tsx` owns the kind → glyph and kind → colour tables for both chip
   surfaces; `message-text-chips.tsx` paints the transcript chip. Its paste button
   shares the prose baseline through its label, while the clipboard icon stays centered.
+  Sent `message_quote` chips activate `useQuoteSourceNavigator()` to scroll to and
+  highlight the original passage instead of expanding inline, falling back to a
+  read-only Markdown snapshot dialog/drawer when the origin cannot be found.
   Session chips activate through `ai-gui/session-link-context.tsx` and stay inert
   where that navigator is absent or the surface is read-only.
 - Composer quotes use the Markdown prose link colour without a background, with outer spacing between

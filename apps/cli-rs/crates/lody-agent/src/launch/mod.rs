@@ -696,12 +696,12 @@ mod tests {
                     assert!(resolved.env.contains_key("LODY_DSH_NODE_ARGS"));
                 }
                 "sorbet" => {
-                    assert!(resolved.args.contains(&"--no-session-title".to_string()));
+                    assert!(!resolved.args.contains(&"--no-session-title".to_string()));
                     assert!(resolved.env.contains_key("SORBET_DATA_DIR"));
                     assert!(resolved.source_version.contains("@sorbetai/acp@"));
                     assert_eq!(
                         resolved.source_version,
-                        "builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1"
+                        "builtin-sorbet:@sorbetai/acp@0.1.0-alpha.44+auth-discovery:1"
                     );
                 }
                 _ => {}

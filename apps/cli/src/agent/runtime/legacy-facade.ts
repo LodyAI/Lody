@@ -8,15 +8,18 @@
 
 import type { AcpCommandSummary } from '@lody/shared';
 import {
+  INITIAL_SESSION_ACTIVITY_SNAPSHOT,
   rootSessionScope,
   type AgentDomainEvent,
   type AgentWireSessionId,
   type EntityStoreTransition,
+  type IdleSessionActivitySnapshot,
+  type RootSessionScope,
   type SessionActivitySnapshot,
   type SessionScope,
   type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
-import { Cause, Effect, Exit, Layer, ManagedRuntime, Scheduler } from 'effect';
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Scheduler, SubscriptionRef } from 'effect';
 import {
   AgentOperationTimeoutError,
   AgentPromptRejectedBeforeInsertError,
@@ -41,6 +44,9 @@ export {
   AgentTurnAlreadyActiveError,
   AgentWireOperationError,
 };
+
+const EMPTY_CHILD_ACTIVITY_SNAPSHOTS: ReadonlyMap<AgentWireSessionId, SessionActivitySnapshot> =
+  new Map();
 
 /**
  * Error thrown at the legacy Promise boundary when an ACP operation exceeds its deadline.
@@ -222,15 +228,30 @@ export class AgentSessionRuntimeLegacy {
     );
   }
 
-  async setActiveWireSession(
-    wireSessionId: AgentWireSessionId,
-    resetReplay = false
-  ): Promise<void> {
+  setActiveWireSessionSync(wireSessionId: AgentWireSessionId, resetReplay = false): void {
     if (this.disposed) return;
-    await this.managed.runPromise(
+    this.managed.runSync(
       Effect.flatMap(AgentSessionRuntime, (rt) =>
         rt.setActiveWireSession(wireSessionId, resetReplay)
       )
+    );
+  }
+
+  getActivitySnapshotSync(): SessionActivitySnapshot {
+    if (this.disposed || this.managed.cachedContext === undefined) {
+      return INITIAL_SESSION_ACTIVITY_SNAPSHOT;
+    }
+    return this.managed.runSync(
+      Effect.flatMap(AgentSessionRuntime, (rt) => SubscriptionRef.get(rt.activityRef))
+    );
+  }
+
+  getChildActivitySnapshotsSync(): ReadonlyMap<AgentWireSessionId, SessionActivitySnapshot> {
+    if (this.disposed || this.managed.cachedContext === undefined) {
+      return EMPTY_CHILD_ACTIVITY_SNAPSHOTS;
+    }
+    return this.managed.runSync(
+      Effect.flatMap(AgentSessionRuntime, (rt) => rt.getChildActivitySnapshots)
     );
   }
 
@@ -354,11 +375,11 @@ export class AgentSessionRuntimeLegacy {
   }
 
   async runForegroundTurn(args: {
-    readonly scope: SessionScope;
+    readonly scope: RootSessionScope;
     readonly submit: (signal: AbortSignal) => Promise<SubmissionOutcome>;
     readonly onOutcome?: (outcome: SubmissionOutcome) => void;
     readonly signal?: AbortSignal;
-  }): Promise<SessionActivitySnapshot> {
+  }): Promise<IdleSessionActivitySnapshot> {
     this.assertNotDisposed('session/prompt');
     const program = Effect.flatMap(AgentSessionRuntime, (rt) =>
       rt.submitForegroundTurn({

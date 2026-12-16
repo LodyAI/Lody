@@ -1,6 +1,16 @@
 import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
-import type { SessionHistoryReadPort, SessionTranscriptSource } from '@/session/session-backend';
+import {
+  isDefaultGitHubRemoteRepo,
+  isManagedRemoteProject,
+  type RemoteRepoRef,
+} from '@lody/shared';
+import { getDefaultGitHostService } from '@/lib/git-hosts';
+import type {
+  SessionBackend,
+  SessionHistoryReadPort,
+  SessionTranscriptSource,
+} from '@/session/session-backend';
 import {
   readProjectDefaultMcpIds,
   syncMcpCatalog,
@@ -185,15 +195,19 @@ import {
   canDelegateMachineUseForCliToken,
   canRequestMachineForCliToken,
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
+  type EnsureCloudMachineAwakeForCliResult,
   type WorkspaceBillingEntitlement,
   listWorkspaceGitHubRepositoriesForCliToken,
   listWorkspacesForToken,
   type MachineAccessCheckResult,
   type WorkspaceSummary,
 } from '@/lib/workspace';
+import { LODY_AUTH_URL } from '@/utils/const';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 import {
   applyAgentRoleCreateTarget,
   composeAgentRolePrompt,
@@ -351,6 +365,7 @@ export type CreateOptions = CommonOptions &
      * Materialization/replay must not add a second remote read barrier.
      */
     workspaceMetaPrewriteSatisfied?: boolean;
+    cloudMachineWakeSatisfied?: boolean;
   };
 
 export type ChatOptions = CommonOptions &
@@ -359,6 +374,8 @@ export type ChatOptions = CommonOptions &
     model?: string;
     configOption?: string[];
     mcpServerIds?: string;
+    deliveryMode?: string;
+    steer?: boolean;
     wait?: boolean;
     timeout?: number;
   };
@@ -609,6 +626,35 @@ function parsePositiveIntOption(value: string): number {
 }
 
 const resolveStructuredOutputMode = resolveOutputMode;
+
+export function resolveChatDeliveryMode(options: {
+  deliveryMode?: string;
+  steer?: boolean;
+  wait?: boolean;
+}): Exclude<SessionChatDeliveryMode, 'interrupt'> {
+  const normalizedDeliveryMode = normalizeCliValue(options.deliveryMode);
+  if (
+    options.deliveryMode !== undefined &&
+    normalizedDeliveryMode !== 'queue' &&
+    normalizedDeliveryMode !== 'steer'
+  ) {
+    throw new Error(
+      `Invalid --delivery-mode value: ${normalizedDeliveryMode ?? JSON.stringify(options.deliveryMode)}. Expected "queue" or "steer".`
+    );
+  }
+  if (options.steer && normalizedDeliveryMode === 'queue') {
+    throw new Error('Cannot combine --steer with --delivery-mode queue.');
+  }
+  const deliveryMode: Exclude<SessionChatDeliveryMode, 'interrupt'> =
+    options.steer || normalizedDeliveryMode === 'steer' ? 'steer' : 'queue';
+  if (deliveryMode === 'steer' && options.wait) {
+    throw new Error(
+      'Cannot combine --wait with steer delivery (--steer or --delivery-mode steer). ' +
+        'Steered messages inject into the active turn instead of creating a new assistant turn to wait on.'
+    );
+  }
+  return deliveryMode;
+}
 
 export function shouldWaitForSessionCompletion(options: {
   wait?: boolean;
@@ -2573,9 +2619,7 @@ async function readAgentAcpCapabilityFromRepo(
   if (!args.agentConfigId) {
     return undefined;
   }
-  const handle = await args.manager.repo.openFlockDoc(
-    getMachineFlockDocId(args.workspaceId, args.machineId)
-  );
+  const handle = await openMachineAgentRows(args.manager.repo, args.workspaceId, args.machineId);
   const capabilities = getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,
@@ -2934,6 +2978,29 @@ async function ensureLocalRuntimeAvailable(
   }
 }
 
+export type CloudMachineWakeMemo = Map<string, Promise<EnsureCloudMachineAwakeForCliResult | null>>;
+
+export type CloudMachineWakeOptions = {
+  requesterUserId?: string;
+  localProjectId?: string;
+  memo?: CloudMachineWakeMemo;
+};
+
+function isCloudMachineWakeAuthorizationError(error: unknown): boolean {
+  const authPattern = /\b(?:not_authorized|unauthorized)\b/i;
+  if (authPattern.test(formatErrorMessage(error))) return true;
+  if (typeof error === 'object' && error !== null && 'data' in error) {
+    const data = (error as { data?: unknown }).data;
+    if (typeof data === 'string' && authPattern.test(data)) return true;
+    if (typeof data === 'object' && data !== null) {
+      const record = data as { code?: unknown; message?: unknown };
+      if (typeof record.code === 'string' && authPattern.test(record.code)) return true;
+      if (typeof record.message === 'string' && authPattern.test(record.message)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Rejects only a target that presence reports definitively offline. Delivery
  * runs through the synced Session document, so no one-shot RPC probe gates it:
@@ -2944,7 +3011,11 @@ export async function ensureTargetMachineNotOffline(args: {
   auth: AuthContext;
   workspaceId: WorkspaceId;
   machineId: MachineId;
-  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'>;
+  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'> & {
+    repo?: Pick<LoroDocumentManager['repo'], 'getDocMeta'>;
+    isEncryptedWorkspace?: () => boolean;
+  };
+  wakeCloudMachine?: CloudMachineWakeOptions;
 }): Promise<MachinePresence> {
   const target = await resolveDaemonTarget({
     auth: args.auth,
@@ -2966,7 +3037,85 @@ export async function ensureTargetMachineNotOffline(args: {
     return 'online';
   }
   const presence = await readMachinePresence(args.manager, args.machineId);
-  if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+  const wakeOptions = args.wakeCloudMachine;
+  if (!wakeOptions || args.manager.isEncryptedWorkspace?.()) {
+    if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+    return presence;
+  }
+  const machineRecord = await args.manager.repo
+    ?.getDocMeta(getMachineRoomId(args.machineId))
+    .catch(() => undefined);
+  const rawHostType =
+    machineRecord?.meta && !isLoroRepoDocDeleted(machineRecord)
+      ? (machineRecord.meta as MachineMeta).hostType
+      : undefined;
+  const runEnsureAwake = (callerObservedOffline: boolean) =>
+    ensureCloudMachineAwakeForCliToken({
+      cliToken: args.auth.token,
+      workspaceId: args.workspaceId,
+      lodyMachineId: args.machineId,
+      ...(wakeOptions.requesterUserId !== undefined
+        ? { requesterUserId: wakeOptions.requesterUserId }
+        : {}),
+      ...(wakeOptions.localProjectId !== undefined
+        ? { localProjectId: wakeOptions.localProjectId }
+        : {}),
+      callerObservedOffline,
+    });
+  const callEnsureAwake = (callerObservedOffline: boolean) => {
+    const memo = wakeOptions.memo;
+    if (!memo) return runEnsureAwake(callerObservedOffline);
+    const memoKey = `${args.machineId}\0${wakeOptions.requesterUserId ?? ''}\0${wakeOptions.localProjectId ?? ''}\0${callerObservedOffline ? '1' : '0'}`;
+    let pending = memo.get(memoKey);
+    if (!pending) {
+      const request = runEnsureAwake(callerObservedOffline).catch((error: unknown) => {
+        if (memo.get(memoKey) === request) {
+          memo.delete(memoKey);
+        }
+        throw error;
+      });
+      pending = request;
+      memo.set(memoKey, request);
+    }
+    return pending;
+  };
+  if (presence === 'offline') {
+    if (rawHostType === 'user' || !args.auth.token || !LODY_AUTH_URL) {
+      throw new MachineOfflineError({ machineId: args.machineId });
+    }
+    let wakeResult: EnsureCloudMachineAwakeForCliResult | null;
+    try {
+      wakeResult = await callEnsureAwake(true);
+    } catch (error) {
+      if (isCloudMachineWakeAuthorizationError(error)) {
+        throw error;
+      }
+      throw new MachineOfflineError({
+        machineId: args.machineId,
+        ...(rawHostType === 'cloud'
+          ? { detail: `Cloud Machine wake failed: ${formatErrorMessage(error)}` }
+          : {}),
+      });
+    }
+    if (wakeResult?.kind === 'cloud_machine' && wakeResult.wakeable) {
+      return 'unknown';
+    }
+    throw new MachineOfflineError({
+      machineId: args.machineId,
+      ...(wakeResult?.kind === 'cloud_machine'
+        ? { detail: `Cloud Machine is not wakeable (${wakeResult.lifecycleState})` }
+        : {}),
+    });
+  }
+  if (rawHostType === 'cloud' && args.auth.token && LODY_AUTH_URL) {
+    try {
+      await callEnsureAwake(false);
+    } catch (error) {
+      getLogger('session').warn(
+        `[session] Best-effort Cloud Machine wake failed for ${args.machineId}: ${formatErrorMessage(error)}`
+      );
+    }
+  }
   return presence;
 }
 
@@ -3126,7 +3275,7 @@ async function dispatchTurnFastPath(args: {
   timestamp: string;
   inputOrigin: 'human' | 'agent';
   inputConfig: SessionTurnInputConfig | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
   const { localHost } = await resolveDaemonTarget({
     auth: args.auth,
     manager: args.manager,
@@ -3145,13 +3294,13 @@ async function dispatchTurnFastPath(args: {
           }
         : undefined
     );
-    return;
+    return true;
   }
   if (!args.inputConfig) {
-    return;
+    return false;
   }
   try {
-    await withMachineRpcClient(
+    const receipt = await withMachineRpcClient(
       args,
       async (client) =>
         await client.requestSessionDispatchTurn({
@@ -3164,8 +3313,15 @@ async function dispatchTurnFastPath(args: {
           timeoutMs: 15_000,
         })
     );
+    return (
+      receipt?.accepted === true &&
+      receipt.sessionId === args.sessionId &&
+      receipt.userTurnId === args.userTurnId &&
+      (receipt.disposition === 'accepted' || receipt.disposition === 'duplicate')
+    );
   } catch {
     // The synchronized Session document is the durable delivery path.
+    return false;
   }
 }
 
@@ -3703,7 +3859,9 @@ export async function readLocalProjectGitStateOnMachine(args: {
     try {
       return {
         success: true,
-        state: await localProjectsLegacy.getLocalProjectGitStateAtRootPath(args.localRootPath),
+        state: await localProjectsLegacy.getLocalProjectGitStateAtRootPath(args.localRootPath, {
+          gitHostInstances: getDefaultGitHostService().listDescriptors(),
+        }),
       };
     } catch (error) {
       return { success: false, error: formatErrorMessage(error) };
@@ -3735,6 +3893,7 @@ export async function readLocalProjectGitStateOnMachine(args: {
 type LocalProjectCreateGitContext = {
   branch?: string;
   githubRepoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
 };
 
 /**
@@ -3764,7 +3923,11 @@ export function resolveLocalProjectCreateGitContext(args: {
     return {};
   }
   const githubRepoFullName = normalizeCliValue(args.gitState.githubRepoFullName);
-  const identity = githubRepoFullName ? { githubRepoFullName } : {};
+  const remoteRepo = args.gitState.remoteRepo;
+  const identity: Pick<LocalProjectCreateGitContext, 'githubRepoFullName' | 'remoteRepo'> = {
+    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(remoteRepo ? { remoteRepo } : {}),
+  };
   // Keep direct local sessions branchless. The target daemon must use the
   // directory as it exists at dispatch time rather than switching back to a
   // branch observed by this remote preflight.
@@ -3908,28 +4071,37 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
-    auth,
-    workspaceId,
-    machineId,
-    localProjectId: project.id,
-    localRootPath: project.rootPath,
-    requesterUserId: requester.userId,
-    requestedBranch,
-    useWorktree,
-  });
+  const { branch, githubRepoFullName, remoteRepo } =
+    await resolveLocalProjectCreateGitContextOnMachine({
+      auth,
+      workspaceId,
+      machineId,
+      localProjectId: project.id,
+      localRootPath: project.rootPath,
+      requesterUserId: requester.userId,
+      requestedBranch,
+      useWorktree,
+    });
+  const effectiveRemoteRepo = remoteRepo ?? project.remoteRepo;
+  const effectiveGitHubRepo =
+    githubRepoFullName ??
+    project.githubRepoFullName ??
+    (effectiveRemoteRepo && isDefaultGitHubRemoteRepo(effectiveRemoteRepo)
+      ? effectiveRemoteRepo.repoPath
+      : undefined);
   return {
     kind: 'local',
     localProjectId: project.id,
     ...(branch ? { branch } : {}),
-    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(effectiveGitHubRepo ? { githubRepoFullName: effectiveGitHubRepo } : {}),
+    ...(effectiveRemoteRepo ? { remoteRepo: effectiveRemoteRepo } : {}),
     ...(useWorktree === true ? { useWorktree: true } : {}),
   };
 }
 
 function resolveParentProjectRef(parentSession: SessionMeta): ProjectRef | undefined {
   const project = parentSession.project;
-  if (project?.kind === 'github') {
+  if (isManagedRemoteProject(project)) {
     return {
       ...project,
       branch: normalizeCliValue(project.branch) ?? parentSession.baseBranch ?? 'main',
@@ -4062,12 +4234,23 @@ async function resolveCreateContext(args: {
     machineId: targetMachine.id,
     requester: args.requester,
   });
-  if (args.skipMachineAvailabilityCheck !== true) {
+  if (
+    args.skipMachineAvailabilityCheck !== true &&
+    args.options.cloudMachineWakeSatisfied !== true
+  ) {
+    const wakeLocalProjectId =
+      parentSession?.project?.kind === 'local'
+        ? parentSession.project.localProjectId
+        : normalizedLocalProject;
     await ensureTargetMachineNotOffline({
       auth: args.auth,
       workspaceId,
       machineId: targetMachine.id,
       manager: args.manager,
+      wakeCloudMachine: {
+        requesterUserId,
+        ...(wakeLocalProjectId ? { localProjectId: wakeLocalProjectId } : {}),
+      },
     });
   }
   const agentConfig = await resolveAgentConfigForCreate({
@@ -4819,6 +5002,7 @@ export async function validateSessionChatTarget(args: {
   requesterUserIdOverride?: string;
   delegatedRequester?: DelegatedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -4832,6 +5016,7 @@ export async function validateSessionChatTarget(args: {
     sessionId: args.sessionId,
     requester,
     workspaceMetaPrewriteSatisfied: args.workspaceMetaPrewriteSatisfied,
+    wakeMemo: args.wakeMemo,
   });
 }
 
@@ -4842,6 +5027,7 @@ async function validateSessionChatTargetForRequester(args: {
   sessionId: SessionId;
   requester: ResolvedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   let needsMetaSync = args.workspaceMetaPrewriteSatisfied !== true;
   if (needsMetaSync) {
@@ -4880,6 +5066,13 @@ async function validateSessionChatTargetForRequester(args: {
     workspaceId: args.workspace.id as WorkspaceId,
     machineId: session.machineId,
     manager: args.manager,
+    wakeCloudMachine: {
+      requesterUserId: args.requester.userId,
+      ...(session.project?.kind === 'local'
+        ? { localProjectId: session.project.localProjectId }
+        : {}),
+      ...(args.wakeMemo ? { memo: args.wakeMemo } : {}),
+    },
   });
   return session;
 }
@@ -4887,11 +5080,14 @@ async function validateSessionChatTargetForRequester(args: {
 // Cold token/gateway lookup and subscription setup need more time than an offer.
 const REMOTE_STEER_CONNECT_TIMEOUT_MS = 15_000;
 
+export const SESSION_CHAT_DELIVERY_MODES = ['queue', 'steer', 'interrupt'] as const;
+export type SessionChatDeliveryMode = (typeof SESSION_CHAT_DELIVERY_MODES)[number];
+
 /**
  * What actually happened to an Agent chat at send time. Advisory: absent when
  * the outcome is uncertain or was decided by an earlier attempt or replay.
  */
-export type SessionChatDelivery = 'steered' | 'queued' | 'dispatched';
+export type SessionChatDelivery = 'steered' | 'queued' | 'dispatched' | 'interrupt_requested';
 
 const withDelivery = <T extends object>(
   result: T,
@@ -4915,6 +5111,58 @@ export const deliveryFromSteerResponse = (
   }
 };
 
+async function requestRemoteChatInterrupt(
+  auth: AuthContext,
+  workspaceId: WorkspaceId,
+  manager: LoroDocumentManager,
+  machineId: MachineId,
+  sessionId: SessionId,
+  turnId: string
+): Promise<boolean> {
+  const machine = await manager.repo.getDocMeta(getMachineRoomId(machineId));
+  const fields = getSessionCancelProtocolFields(machine?.meta, uuidV4(), false);
+  if (fields.pauseInbox !== false) return false;
+  const response = await withMachineRpcClient({ auth, workspaceId, machineId }, async (client) =>
+    client.requestSessionCancel({ sessionId, turnId, timeoutMs: 10_000, ...fields })
+  );
+  return response?.success === true && response.sessionId === sessionId;
+}
+
+type SessionChatStructuredOutput = {
+  outputMode: StructuredSessionOutputMode;
+  timeoutMs: number;
+  onEvent?: (event: SessionTurnOutputEvent) => void;
+};
+
+type SessionChatOrchestrationOptions<
+  DeliveryMode extends SessionChatDeliveryMode = SessionChatDeliveryMode,
+> = {
+  userTurnId?: string;
+  chainDepth?: number;
+  bypassSessionQuota?: boolean;
+  /** Only the original chat request may steer or interrupt. Replays omit the mode. */
+  deliveryMode?: DeliveryMode;
+  workspaceMetaPrewriteSatisfied?: boolean;
+  prevalidatedTarget?: SessionMeta;
+};
+
+type SessionChatResult = {
+  sessionId: SessionId;
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  userTurnId: string;
+  delivery?: SessionChatDelivery;
+  completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
+};
+
+/**
+ * Steered messages inject into an already-running assistant turn and return
+ * without creating a new assistant turn, so `structuredOutput` completion waits
+ * are forbidden with `deliveryMode: 'steer'` at both compile time and runtime.
+ * Out-of-process callers (`!localHost`, including standalone CLI targeting the
+ * same machine) route steers via Machine RPC and await `persistDispatchedSessionWrite`
+ * before returning so writes do not strand on one-shot transport teardown.
+ */
 export async function sendSessionChatResult(
   auth: AuthContext,
   workspace: WorkspaceSummary,
@@ -4922,31 +5170,41 @@ export async function sendSessionChatResult(
   sessionId: SessionId,
   prompt: string,
   dispatchConfig: ResolvedTurnDispatchConfig,
-  structuredOutput?: {
-    outputMode: StructuredSessionOutputMode;
-    timeoutMs: number;
-    onEvent?: (event: SessionTurnOutputEvent) => void;
-  },
+  structuredOutput?: SessionChatStructuredOutput,
   requesterUserIdOverride?: string,
-  orchestration?: {
-    userTurnId: string;
-    chainDepth: number;
-    bypassSessionQuota?: boolean;
-    /** Agent chat delivery: `queue` queues behind active work, `steer` steers it, omitted on replay. */
-    deliveryMode?: 'queue' | 'steer';
-    workspaceMetaPrewriteSatisfied?: boolean;
-    prevalidatedTarget?: SessionMeta;
-  },
+  orchestration?: SessionChatOrchestrationOptions<Exclude<SessionChatDeliveryMode, 'steer'>>,
   delegatedRequester?: DelegatedSessionRequester,
   input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
-): Promise<{
-  sessionId: SessionId;
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
-  userTurnId: string;
-  delivery?: SessionChatDelivery;
-  completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
-}> {
+): Promise<SessionChatResult>;
+export async function sendSessionChatResult(
+  auth: AuthContext,
+  workspace: WorkspaceSummary,
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  prompt: string,
+  dispatchConfig: ResolvedTurnDispatchConfig,
+  structuredOutput: undefined,
+  requesterUserIdOverride?: string,
+  orchestration?: SessionChatOrchestrationOptions,
+  delegatedRequester?: DelegatedSessionRequester,
+  input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
+): Promise<SessionChatResult>;
+export async function sendSessionChatResult(
+  auth: AuthContext,
+  workspace: WorkspaceSummary,
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  prompt: string,
+  dispatchConfig: ResolvedTurnDispatchConfig,
+  structuredOutput?: SessionChatStructuredOutput,
+  requesterUserIdOverride?: string,
+  orchestration?: SessionChatOrchestrationOptions,
+  delegatedRequester?: DelegatedSessionRequester,
+  input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
+): Promise<SessionChatResult> {
+  if (structuredOutput && orchestration?.deliveryMode === 'steer') {
+    throw new Error('Cannot combine structured completion waiting with steer delivery.');
+  }
   const requester = resolveSessionRequester(auth, requesterUserIdOverride, delegatedRequester);
   const requesterUserId = requester.userId;
   const author = resolveSessionInputAuthor(requesterUserId, delegatedRequester);
@@ -5052,7 +5310,8 @@ export async function sendSessionChatResult(
         : {}),
     }));
   const inputBlocks = buildCommandInputBlocks(prompt, attachments);
-  const localHost = daemonTarget.localHost;
+  const remoteMachine = session.machineId !== auth.machineId;
+  const localHost = remoteMachine ? undefined : daemonTarget.localHost;
   const derivedInputId = orchestration?.userTurnId ?? uuidV4();
   const derivation = await classifyDelegatedEncryptedInput(
     manager,
@@ -5062,11 +5321,10 @@ export async function sendSessionChatResult(
   );
   const derivedFrom = derivation?.derivedFrom;
   const maySteer = derivation?.principal !== 'member';
-  const remoteMachine = session.machineId !== auth.machineId;
   const activeTurnId = maySteer
-    ? remoteMachine
-      ? resolveActiveAssistantTurnId(historyForDefaults)
-      : localHost?.readActiveTurnId(sessionId)
+    ? localHost
+      ? localHost.readActiveTurnId(sessionId)
+      : resolveActiveAssistantTurnId(historyForDefaults)
     : undefined;
   // A shared member's derivation never steers another principal's running turn.
   const steerTurnId = orchestration?.deliveryMode === 'steer' ? activeTurnId : undefined;
@@ -5108,10 +5366,10 @@ export async function sendSessionChatResult(
     workspaceId: workspace.id as WorkspaceId,
     userTurnId,
   };
-  // Local steer recovery stays execution-owned. A remote replay may instead be
-  // an orphan left by a sender crash or failed fallback write; never offer it twice.
+  // Local steer recovery stays execution-owned. A remote or out-of-process replay
+  // may instead be an orphan left by a sender crash or failed fallback write; never offer it twice.
   if (userTurn.existingStatus === 'pending_apply') {
-    if (!remoteMachine) return result;
+    if (localHost) return result;
     const promoted = await backend.applyHistoryAction({
       kind: 'user-status',
       turnId: userTurnId,
@@ -5120,6 +5378,13 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const persistWrite = () =>
+    persistDispatchedSessionWrite({
+      sameReplica: daemonTarget.sameReplica,
+      manager,
+      sessionDoc,
+      reason: `session.chat:${sessionId}:${userTurnId}`,
+    });
   const steerInputConfig =
     userTurn.inputConfig && !hasExplicitRunConfigOverride
       ? (() => {
@@ -5135,12 +5400,7 @@ export async function sendSessionChatResult(
   const chatActivityOptions = delegatedRequester
     ? ({ skipReadReceipt: true, alertUser: false } as const)
     : undefined;
-  if (
-    remoteMachine &&
-    steerTurnId !== undefined &&
-    userTurn.existingStatus === undefined &&
-    steerInputConfig
-  ) {
+  if (steerTurnId !== undefined && userTurn.existingStatus === undefined && steerInputConfig) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(
       manager,
@@ -5148,6 +5408,17 @@ export async function sendSessionChatResult(
       undefined,
       chatActivityOptions
     );
+    if (localHost) {
+      const response = await localHost.steerSession({
+        sessionId,
+        expectedTurnId: steerTurnId,
+        userTurnId,
+        userId: requesterUserId,
+        timestamp: userTurn.timestamp,
+        inputConfig: steerInputConfig,
+      });
+      return withDelivery(result, deliveryFromSteerResponse(response));
+    }
     // Bound setup separately. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5181,17 +5452,17 @@ export async function sendSessionChatResult(
     );
     try {
       const response = await Promise.race([request, setupTimeout]);
-      if (response?.applied) {
-        await backend.applyHistoryAction({
-          kind: 'user-status',
-          turnId: userTurnId,
-          status: 'processing',
-          deliveredSteer: true,
-          onlyPendingApply: true,
-        });
-        return { ...result, delivery: 'steered' };
-      }
-      if (response?.recoveryOwned) {
+      if (response?.applied || response?.recoveryOwned) {
+        if (response.applied) {
+          await backend.applyHistoryAction({
+            kind: 'user-status',
+            turnId: userTurnId,
+            status: 'processing',
+            deliveredSteer: true,
+            onlyPendingApply: true,
+          });
+        }
+        await persistWrite();
         return withDelivery(result, deliveryFromSteerResponse(response));
       }
     } catch {
@@ -5216,34 +5487,8 @@ export async function sendSessionChatResult(
     if (!promoted.matched && current?.status !== 'pending' && current?.status !== 'seen')
       return result;
   }
-  if (
-    steerTurnId !== undefined &&
-    userTurn.existingStatus === undefined &&
-    !remoteMachine &&
-    localHost &&
-    steerInputConfig
-  ) {
-    if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(
-      manager,
-      sessionId,
-      undefined,
-      chatActivityOptions
-    );
-    const response = await localHost.steerSession({
-      sessionId,
-      expectedTurnId: steerTurnId,
-      userTurnId,
-      userId: requesterUserId,
-      timestamp: userTurn.timestamp,
-      inputConfig: steerInputConfig,
-    });
-    return withDelivery(result, deliveryFromSteerResponse(response));
-  }
-  // A busy target without an applied steer (including explicit queue mode or an
-  // unconfirmed remote steer) runs this input after the current turn. Retries
-  // and daemon replays leave delivery unset.
-  const ordinaryDelivery: SessionChatDelivery | undefined =
+  // Retries and replays must never steer or interrupt a successor.
+  let ordinaryDelivery: SessionChatDelivery | undefined =
     orchestration?.deliveryMode === undefined || !maySteer || userTurn.existingStatus !== undefined
       ? undefined
       : activeTurnId === undefined
@@ -5275,13 +5520,8 @@ export async function sendSessionChatResult(
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
-    await persistDispatchedSessionWrite({
-      sameReplica: daemonTarget.sameReplica,
-      manager,
-      sessionDoc,
-      reason: `session.chat:${sessionId}:${userTurnId}`,
-    });
-    await dispatchTurnFastPath({
+    await persistWrite();
+    const machineAccepted = await dispatchTurnFastPath({
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -5293,6 +5533,32 @@ export async function sendSessionChatResult(
       inputOrigin: delegatedRequester ? 'agent' : 'human',
       inputConfig: userTurn.inputConfig,
     });
+    if (
+      orchestration?.deliveryMode === 'interrupt' &&
+      ordinaryDelivery === 'queued' &&
+      machineAccepted &&
+      activeTurnId &&
+      requesterUserId === auth.userId &&
+      session.userId === requesterUserId &&
+      delegatedRequester?.author?.sessionId !== sessionId
+    ) {
+      try {
+        const stopped = remoteMachine
+          ? await requestRemoteChatInterrupt(
+              auth,
+              workspace.id as WorkspaceId,
+              manager,
+              session.machineId,
+              sessionId,
+              activeTurnId
+            )
+          : localHost?.readActiveTurnId(sessionId) === activeTurnId &&
+            (await localHost.cancelSession?.(sessionId, activeTurnId))?.success;
+        if (stopped) ordinaryDelivery = 'interrupt_requested';
+      } catch {
+        // A missing stop reply does not undo the accepted chat.
+      }
+    }
     return {
       sessionId,
       machineId: session.machineId,
@@ -5964,6 +6230,11 @@ const sessionChatCommand = new Command('chat')
     []
   )
   .option('--attach <path>', 'Attach a file from this machine; repeatable', collectListOption, [])
+  .option('--delivery-mode <mode>', 'Delivery mode for a busy target session: queue or steer')
+  .option(
+    '--steer',
+    'Steer an active turn instead of queueing (shorthand for --delivery-mode steer)'
+  )
   .option('--prompt <text>', 'Prompt text')
   .option('--prompt-file <path>', 'Read prompt text from file, or - for stdin')
   .option('--json', 'Print JSON output')
@@ -5981,6 +6252,7 @@ const sessionChatCommand = new Command('chat')
     ) => {
       await runSessionCommand(options, async () => {
         const outputMode = resolveStructuredOutputMode(options);
+        const deliveryMode = resolveChatDeliveryMode(options);
         const auth = getAuthContextOrThrow();
         const stdinState = shouldReadStdinForChatArgResolution({
           sessionIdArg,
@@ -6021,25 +6293,38 @@ const sessionChatCommand = new Command('chat')
             mcpServerIds: options.mcpServerIds,
           });
           const shouldWaitForCompletion = shouldWaitForSessionCompletion(options);
-          const result = await sendSessionChatResult(
-            auth,
-            workspace,
-            manager,
-            sessionId,
-            prompt,
-            dispatchConfig,
-            shouldWaitForCompletion
-              ? {
-                  outputMode: outputMode === 'human' ? 'json' : outputMode,
-                  timeoutMs: resolveStructuredOutputTimeoutMs(options.timeout),
-                  onEvent: outputMode === 'jsonl' ? (event) => printJson(event) : undefined,
-                }
-              : undefined,
-            undefined,
-            undefined,
-            undefined,
-            { paths: options.attach }
-          );
+          const result =
+            shouldWaitForCompletion && deliveryMode === 'queue'
+              ? await sendSessionChatResult(
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId,
+                  prompt,
+                  dispatchConfig,
+                  {
+                    outputMode: outputMode === 'human' ? 'json' : outputMode,
+                    timeoutMs: resolveStructuredOutputTimeoutMs(options.timeout),
+                    onEvent: outputMode === 'jsonl' ? (event) => printJson(event) : undefined,
+                  },
+                  undefined,
+                  { deliveryMode },
+                  undefined,
+                  { paths: options.attach }
+                )
+              : await sendSessionChatResult(
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId,
+                  prompt,
+                  dispatchConfig,
+                  undefined,
+                  undefined,
+                  { deliveryMode },
+                  undefined,
+                  { paths: options.attach }
+                );
           const completionPromise = result.completionPromise;
           const response = {
             ok: true,
@@ -6047,11 +6332,16 @@ const sessionChatCommand = new Command('chat')
             workspaceId: result.workspaceId,
             machineId: result.machineId,
             userTurnId: result.userTurnId,
+            ...(result.delivery ? { delivery: result.delivery } : {}),
           };
 
           if (!shouldWaitForCompletion) {
             if (outputMode === 'human') {
-              console.log(result.userTurnId);
+              console.log(
+                result.delivery
+                  ? `${result.userTurnId}\ndelivery: ${result.delivery}`
+                  : result.userTurnId
+              );
             } else {
               printJson(response);
             }

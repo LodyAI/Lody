@@ -1,4 +1,4 @@
-import { Cause, Clock, Effect, Exit, Result, Semaphore, type Layer } from 'effect';
+import { Cause, Effect, Exit, Result, Semaphore, type Layer } from 'effect';
 import type {
   E2eeWorkspaceRuntime,
   E2eeRuntimeStatus,
@@ -38,6 +38,7 @@ import {
 import { fromHex, toHex } from './bytes';
 import { captureSeal, captureOpen, capturePage } from './runtime-input';
 import type { PersonalKeyRoundMode } from './maintenance';
+import { startOpenKeyRound, type OpenKeyRoundOptions } from './open-key-round';
 
 const isAllowedGatewayUrl = (rawUrl: unknown): boolean => {
   if (typeof rawUrl !== 'string' || !rawUrl) return false;
@@ -110,11 +111,7 @@ export interface PersonalRuntimeOptions<E> {
   };
   /** The background key round after an open: its start delay and minimum spacing in
    * milliseconds; tests inject `sleep` instead of waiting. */
-  readonly openKeyRound?: {
-    readonly delay?: number;
-    readonly interval?: number;
-    readonly sleep?: (ms: number) => Effect.Effect<void>;
-  };
+  readonly openKeyRound?: OpenKeyRoundOptions;
   /** Bounded local diagnostics for background work no caller awaits. */
   readonly diagnostics?: (scope: string, cause: unknown) => void;
 }
@@ -496,13 +493,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
   // the current key (another device just rotated it) is not skipped: like an installing
   // refresh, each round receives and installs before it distributes, and a round that asks
   // for the ledger catches up and runs again (at most four). Core decides whether this
-  // device may send at all. It starts after a delay, so the open and its first reads go first;
-  // it holds the reader only while it runs and never opens one. At most one is in flight and
-  // rounds that reach the reader are spaced by the interval. A failure is only reported.
-  // Desktop composes its own runtime, so this never doubles its maintenance.
-  const openRoundDelay = options.openKeyRound?.delay ?? 30_000;
-  const openRoundInterval = options.openKeyRound?.interval ?? 10 * 60_000;
-  const openRoundSleep = options.openKeyRound?.sleep ?? ((ms: number) => Effect.sleep(ms));
+  // device may send at all. It holds the reader only while it runs and never opens one. A
+  // failure is only reported. Desktop composes its own runtime on the same schedule.
   const report = (scope: string, cause: unknown) => {
     try {
       options.diagnostics?.(scope, cause);
@@ -511,33 +503,15 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     }
   };
   const openRound = { running: false, due: 0 };
-  const startOpenKeyRound = (id: string, opened: E2eeRuntimeStatus) => {
-    if (
-      retired ||
-      openRound.running ||
-      opened.memberRole === null ||
-      opened.deviceKind === null ||
-      opened.deviceKind === 'recovery'
-    )
-      return;
-    openRound.running = true;
-    const round = Effect.gen(function* () {
-      if ((yield* Clock.currentTimeMillis) < openRound.due) return;
-      yield* openRoundSleep(openRoundDelay);
-      yield* withSession(id, (session) =>
-        Effect.gen(function* () {
-          openRound.due = (yield* Clock.currentTimeMillis) + openRoundInterval;
-          yield* installKeys(session);
-        })
-      );
-    }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          openRound.running = false;
-        })
-      )
+  const beginOpenKeyRound = (id: string, opened: E2eeRuntimeStatus) => {
+    if (retired) return;
+    const round = startOpenKeyRound(
+      openRound,
+      opened,
+      (begin) => withSession(id, (session) => Effect.andThen(begin, installKeys(session))),
+      options.openKeyRound
     );
-    void run(round).catch((cause: unknown) => report('e2ee-open-key-round', cause));
+    if (round) void run(round).catch((cause: unknown) => report('e2ee-open-key-round', cause));
   };
   /** Joining a team on this device. The application retains the identity offer
    * `memberPairingOffer` derives before preparing, so pending and claim find the
@@ -863,7 +837,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       const observed = supplied ? { ...supplied } : undefined;
       const readerOwner = requestedOwner ?? `${ownerId}:${++nextReader}`;
       return opened(id, observed, expected, readerOwner).then((value) => {
-        startOpenKeyRound(id, value);
+        beginOpenKeyRound(id, value);
         return value;
       });
     },

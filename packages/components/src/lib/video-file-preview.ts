@@ -1,3 +1,5 @@
+import { getAudioMimeTypeForPath } from '@lody/shared';
+
 const VIDEO_MIME_TYPES: Readonly<Record<string, string>> = {
   webm: 'video/webm',
   mp4: 'video/mp4',
@@ -21,6 +23,10 @@ export function getVideoMimeTypeForPath(path: string): string | undefined {
   return extension && Object.hasOwn(VIDEO_MIME_TYPES, extension)
     ? VIDEO_MIME_TYPES[extension]
     : undefined;
+}
+
+export function getMediaMimeTypeForPath(path: string): string | undefined {
+  return getVideoMimeTypeForPath(path) ?? getAudioMimeTypeForPath(path);
 }
 
 export function resolveVideoMimeType(fileName: string, mimeType?: string): string | undefined {
