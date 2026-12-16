@@ -154,6 +154,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     );
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: PathBuf::from("/nonexistent-synth-dir"),

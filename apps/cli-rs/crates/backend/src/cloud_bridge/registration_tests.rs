@@ -33,12 +33,26 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct TrackingSyncPort {
+    claims: Mutex<BTreeSet<String>>,
     registered_machines: Mutex<Vec<(String, String)>>,
     exported_rooms: Mutex<Vec<(String, String)>>,
     imported_rooms: Mutex<Vec<(String, String)>>,
 }
 
 impl DataPlaneSyncPort for TrackingSyncPort {
+    fn read_session_meta_entry(
+        &self,
+        _: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        Ok(Some(
+            serde_json::from_value(
+                json!({"sessionId":sid,"machineId":if sid=="author"{"source"}else{"m_reg"},
+          "ownerUserId":"u_reg","cliType":"test","agentType":"test","isArchived":false}),
+            )
+            .unwrap(),
+        ))
+    }
     fn export_room_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -101,6 +115,13 @@ impl DataPlaneSyncPort for TrackingSyncPort {
         _workspace_id: &WorkspaceId,
         _operation: Value,
     ) -> PortResult<Value> {
+        if _operation["action"] == "_claim_provider_request" {
+            return Ok(json!(
+                self.claims
+                    .lock()
+                    .insert(_operation["id"].as_str().unwrap().into())
+            ));
+        }
         Ok(json!({ "ok": true, "agents": [] }))
     }
 }
@@ -119,6 +140,7 @@ impl DataPlanePushSink for NoopPushSink {
 
 #[derive(Default)]
 struct FakeCloudState {
+    proofs: Mutex<BTreeMap<String, String>>,
     user_id: Mutex<String>,
     valid_tokens: Mutex<BTreeSet<String>>,
     pairing_tokens: Mutex<BTreeMap<String, String>>,
@@ -435,6 +457,21 @@ async fn fake_ds_post(
 
 async fn spawn_fake_cloud(state: Arc<FakeCloudState>) -> String {
     let app = Router::new()
+        .route(
+            "/api/session-history/verify-edit",
+            post(
+                |State(st): State<Arc<FakeCloudState>>, Json(body): Json<Value>| async move {
+                    let allowed = st
+                        .proofs
+                        .lock()
+                        .get(body["requestToken"].as_str().unwrap())
+                        .is_some_and(|digest| body["intentDigest"] == *digest)
+                        && body["sessionOwnerUserId"] == "u_reg"
+                        && body["rootSessionId"] == "target";
+                    Json(json!({"allowed":allowed,"expiresAt":1_760_000_060_000u64}))
+                },
+            ),
+        )
         .route("/api/query", post(fake_query))
         .route("/api/mutation", post(fake_mutation))
         .route(
@@ -518,6 +555,9 @@ fn make_coordinator_with_clock(
     );
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
+            session_control: Some(Arc::new(|_, uid, method, params| {
+                Ok(json!([uid, method, params]))
+            })),
             preview_control: None,
             provider_check: None,
             data_dir: data_dir.to_path_buf(),
@@ -1771,6 +1811,7 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
             ctx: RemoteSyncContext {
+                session_control: None,
                 preview_control: None,
                 provider_check: None,
                 data_dir: dual_tmp.path().to_path_buf(),
@@ -2205,6 +2246,7 @@ async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_af
     let sync_port = Arc::new(TrackingSyncPort::default());
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: tmp.path().to_path_buf(),
@@ -2457,6 +2499,7 @@ async fn upsert_machine_registration_with_reload_recovers_from_500_when_credenti
 
     let coord = CloudCoordinator {
         ctx: RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: tmp.path().to_path_buf(),
@@ -2529,4 +2572,63 @@ async fn upsert_machine_registration_with_reload_recovers_from_500_when_credenti
         seen_tokens.lock().as_slice(),
         &[old_token.to_string(), new_token.to_string()]
     );
+}
+
+#[tokio::test]
+async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let state = Arc::new(FakeCloudState::default());
+    *state.user_id.lock() = "u_reg".into();
+    state.valid_tokens.lock().insert("test".into());
+    *state.workspaces.lock() = vec!["ws".into()];
+    let origin = spawn_fake_cloud(state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (coord, _handle) = make_coordinator(&origin, tmp.path(), "test", &["ws"], Arc::default());
+    assert!(coord.try_bootstrap_workspace_once("ws").await.unwrap());
+    let link = coord.workspace_links.lock()["ws"].clone();
+    for (index, method) in ["session/cancel", "session/steer", "session/withdraw-input"]
+        .iter()
+        .enumerate()
+    {
+        let params = match index {
+            0 => json!({"sessionId":"target","turnId":"current"}),
+            1 => {
+                json!({"sessionId":"target","expectedTurnId":"current","userTurnId":"next","userId":"u_reg","timestamp":"time","inputConfig":{"prompt":"new"}})
+            }
+            _ => {
+                json!({"sessionId":"target","userTurnId":"queued","userId":"u_reg","requesterSessionId":"author"})
+            }
+        };
+        let mut req = json!({"id":format!("rpc-{index}"),"workspaceId":"ws","machineId":"m_reg","method":method,"expiresAt":1_760_000_030_000u64,"replyTo":"ws:rpc:res:a","params":params});
+        let intent = req.to_string();
+        let digest = hex::encode(Sha256::digest(format!("lody.session-control.v1\0{intent}")));
+        for user in ["other", "u_reg"] {
+            let claims = json!({"origin":"cli","access":"edit","issuerUserId":user,"requesterUserId":user,"sourceMachineId":"source","expiresAt":1_760_000_060_000u64});
+            let token = format!(
+                "session-history-read-v2.{}.sig{index}",
+                URL_SAFE_NO_PAD.encode(claims.to_string())
+            );
+            state.proofs.lock().insert(token.clone(), digest.clone());
+            req["params"] = json!({"requestToken":token,"intent":intent});
+            if user == "other" {
+                assert!(coord.run_session_control(&link, &req).await.is_none())
+            }
+        }
+        let mut forged = req.clone();
+        forged["params"]["intent"] = json!(intent.replace("target", "different"));
+        assert!(coord.run_session_control(&link, &forged).await.is_none());
+        let mut stale = req.clone();
+        stale["expiresAt"] = json!(1);
+        assert!(coord.run_session_control(&link, &stale).await.is_none());
+        let mut changed = req.clone();
+        changed["id"] = json!("replacement");
+        assert!(coord.run_session_control(&link, &changed).await.is_none());
+        assert_eq!(
+            coord.run_session_control(&link, &req).await,
+            Some(json!(["u_reg", method, params]))
+        );
+        assert!(coord.run_session_control(&link, &req).await.is_none());
+    }
+    coord.root_cancel.cancel();
 }

@@ -2321,7 +2321,20 @@ async fn serve_local_daemon_inner(
                     .unwrap_or_default();
                 let preview_service = Arc::downgrade(&service);
                 let preview_owner = boot.user_id.clone();
+                let controls = Arc::downgrade(&service);
                 let ctx = RemoteSyncContext {
+                    session_control: Some(Arc::new(move |ws, user, method, params| {
+                        let caller = VerifiedPrincipal::ConnectedMember {
+                            profile_id: lody_app::ProfileId("cloud".into()),
+                            user_id: UserId(user.to_owned()),
+                        };
+                        controls
+                            .upgrade()
+                            .ok_or_else(|| {
+                                PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                            })?
+                            .verified_session_control(&caller, ws, method, params)
+                    })),
                     preview_control: if service.has_web_preview() {
                         Some(Arc::new(move |ws, method, params| {
                             let caller_user_id = if method == "machine/preview-control" {
