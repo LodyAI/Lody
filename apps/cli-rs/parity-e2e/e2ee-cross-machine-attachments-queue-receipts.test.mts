@@ -32,11 +32,11 @@ import {
   runLoroTurnAndWaitReply,
   seedLoroSessionMetaAndOpen,
   sendEncryptedRpc,
+  journeyDeps,
   waitForDaemonUnlocked,
-} from './e2ee-e2e-j7-j8.mts';
+} from './e2ee-rig.mts';
 import { spawnRustDaemon } from './e2ee-e2e-lib.mts';
 import { DataPlaneTestClient, Flock, LoroDoc } from './harness.mts';
-import { journeyDeps } from './run-e2ee-e2e.mts';
 
 const VALID_1X1_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',

@@ -211,10 +211,7 @@ pnpm --filter @lody/e2ee-core test test/rust-parity-xcheck.test.ts
 pnpm --filter @lody/cli test src/agent/drivers/v1/quirks/provider-quirks-fixtures.test.ts
 cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-agent provider_quirks
 
-# 3. 14 场景确定性差分回放（Node vs Rust Daemon，含 LODY_TRACE_EVENTS_PATH + daily-log 核对）
-node --experimental-strip-types --import ./apps/electron/scripts/node-test-ts-resolve.mjs apps/cli-rs/parity-e2e/diff-replay.mts
-
-# 4. Parity E2E 黑盒套件（本分支已全量合入 01..09 全部 9 个套件；针对 Rust target 运行）
+# 3. Parity E2E 黑盒套件（本分支已全量合入 01..09 全部 9 个套件；针对 Rust target 运行）
 LODY_RR_BIN=<path-to-rr> node apps/cli-rs/parity-e2e/run.mts --target=rust
 ```
 

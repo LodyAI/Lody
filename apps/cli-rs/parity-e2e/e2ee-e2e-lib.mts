@@ -501,14 +501,6 @@ export function spawnRustDaemon(options: DaemonOptions & { binaryPath: string; d
   });
 }
 
-export function spawnTsDaemon(options: DaemonOptions & { nodeEntry?: string }) {
-  return spawnDaemon(
-    process.execPath,
-    [options.nodeEntry ?? join(repoRoot, 'apps/cli/dist/index.js')],
-    options
-  );
-}
-
 export async function runCommand(
   command: string,
   args: string[],
