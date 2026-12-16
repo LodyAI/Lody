@@ -23,7 +23,7 @@ import { initCliAnalytics, setCliAnalyticsUserId } from '@/lib/analytics/posthog
 import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
-import { listAliveSessionMetas } from '@/lib/command-runtime';
+import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
 import { watchTonboResume } from '@/lib/tonbo-resume';
@@ -2523,6 +2523,36 @@ export class LodyFleet {
     }
 
     const isLocalTarget = message.request.machineId === this.machineId;
+    if (message.verifiedSessionControl) {
+      const runtime = this.runtimes.get(message.request.workspaceId);
+      const access = this.readWorkspaceAccess(message.request.workspaceId);
+      if (
+        this.localPlatform ||
+        isLocalTarget ||
+        !runtime ||
+        runtime.workspace.contentMode === 'e2ee' ||
+        access.status !== 'authorized' ||
+        access.workspace.contentMode === 'e2ee' ||
+        signal?.aborted
+      )
+        return { ok: false, error: 'session_control_denied' };
+      try {
+        return await sendDesktopSessionControl(
+          {
+            token: this.cliToken,
+            userId: this.userId,
+            userName: '',
+            userEmail: '',
+            machineId: this.machineId,
+            machineName: this.machineName,
+          },
+          runtime.lody.documentManager,
+          message.request
+        );
+      } catch {
+        return { ok: false, error: 'session_control_unconfirmed' };
+      }
+    }
     if (isLocalTarget) {
       const pendingStart = this.startInFlight.get(message.request.workspaceId);
       if (pendingStart) {

@@ -116,6 +116,26 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     }
   })
   new cli.CliIpc()
+  const remoteControls = []
+  const controls = await load('./services/session-control-ipc.ts', {
+    'electron-ipc-decorator': decoratorExports,
+    '../product-window-ipc-service': service,
+    '../assert-sender': senderGuard,
+    '@lody/shared/local-machine-rpc': await import('@lody/shared/local-machine-rpc'),
+    '@lody/shared/automations': await import('@lody/shared/automations'),
+    '@lody/shared/electron-ipc': await import('@lody/shared/electron-ipc'),
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        cliService: {
+          sendRemoteSessionControl(request) {
+            remoteControls.push(request)
+            return { ok: true }
+          }
+        }
+      })
+    }
+  })
+  new controls.SessionControlIpc()
   const { EventEmitter } = await import('node:events')
   let nextSenderId = 1
   const window = () => {
@@ -149,6 +169,33 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     sends.get('terminal.input')(event, { data: 'synthetic' })
     assert.equal(running, true)
   }
+  const remote = handlers.get('sessionControl.remote')
+  const stop = {
+    workspaceId: 'ws',
+    machineId: 'there',
+    method: 'session/cancel',
+    params: { sessionId: 's', turnId: 't' }
+  }
+  await assert.rejects(remote(unknown, stop), /untrusted renderer/)
+  await assert.rejects(remote(primary, { ...stop, requesterUserId: 'owner' }))
+  await assert.rejects(
+    remote(primary, { ...stop, params: { intent: 'opaque', requestToken: 'forged' } })
+  )
+  await assert.rejects(
+    remote(primary, {
+      ...stop,
+      method: 'session/withdraw-input',
+      params: {
+        sessionId: 's',
+        userId: 'owner',
+        requesterSessionId: 'claimed',
+        userTurnId: 'u'
+      }
+    })
+  )
+  assert.equal(remoteControls.length, 0)
+  await remote(primary, stop)
+  assert.deepEqual(remoteControls, [stop])
   for (const event of [primary, auxiliary]) {
     running = true
     await handlers.get('cli.terminate')(event)

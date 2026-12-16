@@ -2709,6 +2709,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
+    desktopSessionControl:
+      !protectedContent && syncMode !== 'local' && isElectronRenderer()
+        ? getIpcServices()?.sessionControl.remote
+        : undefined,
     ...(protectedContent ? { isLocalControlMachine } : {}),
     getMachineProtocolCapabilities,
     workspaceId,

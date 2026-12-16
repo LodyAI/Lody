@@ -208,6 +208,9 @@ export type WorkspaceMachineRpcFacadeDeps = {
     request: LocalMachineRpcRequest,
     options?: EncryptedFeatureRequestOptions
   ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  desktopSessionControl?: NonNullable<
+    ReturnType<typeof getIpcServices>
+  >['sessionControl']['remote'];
   getSessionToken?: () => string | null;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
   protectedContent?: boolean;
@@ -983,6 +986,17 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     }
   };
 
+  const desktopControlFor = async (machineId: MachineId) =>
+    !deps.protectedContent &&
+    deps.desktopSessionControl &&
+    targetRouter.getPlaneForMachine(machineId) !== 'local' &&
+    machineSupportsProtocolCapability(
+      { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) },
+      'verifiedSessionControl'
+    )
+      ? deps.desktopSessionControl
+      : undefined;
+
   const requestSessionCancel = async (
     machineId: MachineId,
     sessionId: SessionId,
@@ -1028,6 +1042,25 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (response?.ok) return response.result as SessionCancelResponse;
         if (requiredLocalControl || options?.subagentTaskId)
           throw new Error('Local machine RPC is unavailable.');
+      }
+      const remote = await desktopControlFor(machineId);
+      if (remote) {
+        const response = await remote({
+          machineId,
+          workspaceId,
+          method: 'session/cancel',
+          params: {
+            sessionId,
+            turnId,
+            subagentTaskId: options?.subagentTaskId,
+            cancelId: options?.cancelId,
+            pauseInbox: options?.pauseInbox,
+          },
+        });
+        if (!response.ok) throw new Error(response.error);
+        if (response.result.type !== 'session/cancel_response')
+          throw new Error('invalid_session_control');
+        return response.result;
       }
       return await (
         await getMachineRpcClient(machineId)
@@ -1172,6 +1205,19 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           };
         }
         if (response?.ok) return response.result as SessionSteerResponse;
+      }
+      const remote = await desktopControlFor(machineId);
+      if (remote) {
+        const response = await remote({
+          machineId,
+          workspaceId,
+          method: 'session/steer',
+          params: args,
+        });
+        if (!response.ok) throw new Error(response.error);
+        if (response.result.type !== 'session/steer_response')
+          throw new Error('invalid_session_control');
+        return response.result;
       }
       if (deps.protectedContent && !deps.requestEncryptedFeature)
         return {
