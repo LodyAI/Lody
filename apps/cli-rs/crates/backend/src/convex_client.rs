@@ -728,6 +728,12 @@ pub fn discover_cloud_catalog_with_e2ee_blocking(
                     parsed_version,
                 )
             {
+                if local_context.is_some() && matches!(verdict, RetainedModeVerdict::NoBinding) {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace.id,
+                        "encrypted workspace is not paired on this machine; create a machine command in the desktop app and run `lody pair --offer <TOKEN>` here"
+                    );
+                }
                 e2ee_workspaces.push(RemoteCatalogE2eeWorkspace {
                     workspace_id: workspace.id,
                     slug,

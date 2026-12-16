@@ -57,6 +57,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/steer"
             | "session/withdraw-input"
             | "machine/status"
+            | "machine/ping"
             | "machine/acp-binary-status"
             | "machine/acp-binary-install"
             | "machine/acp-authenticate"
@@ -661,6 +662,13 @@ impl CloudCoordinator {
                     });
                     None
                 }
+                "machine/ping" => Some(json!({
+                    "type": "machine/ping_response",
+                    "machineId": mid,
+                    "requestId": req["params"]["requestId"].as_str().unwrap_or(id),
+                    "success": true,
+                    "message": "pong",
+                })),
                 "machine/status" => {
                     let mut status =
                         json!({"type":"machine/status_response","machineId":mid,"success":true});

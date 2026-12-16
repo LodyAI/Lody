@@ -695,6 +695,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
             skip_auth_check: false,
             auth: Some(AuthCredentialSource::Stdin),
             machine_name: Some("box-2".to_string()),
+            paired_workspace: None,
         }
     );
     assert_eq!(
@@ -703,7 +704,33 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
             exit_on_stdin_eof: false,
             auth: Some(AuthCredentialSource::Stdin),
             machine_name: None,
+            paired_workspace: None,
         }
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            "daemon".to_string(),
+            "start".to_string(),
+            "--paired-workspace".to_string(),
+            "acct/ws_1".to_string(),
+        ])
+        .unwrap(),
+        DispatchPlan::StartDaemonBackground {
+            skip_auth_check: false,
+            auth: None,
+            machine_name: None,
+            paired_workspace: Some("acct/ws_1".to_string()),
+        }
+    );
+    assert!(
+        parse_cli_args(&[
+            "start".to_string(),
+            "--paired-workspace".to_string(),
+            "acct/ws_1".to_string(),
+            "--auth-stdin".to_string(),
+        ])
+        .is_err(),
+        "paired machines never borrow an account credential"
     );
     assert_eq!(
         parse_cli_args(&["logout".to_string()]).unwrap(),

@@ -2262,6 +2262,17 @@ async fn serve_local_daemon_inner(
         boot.user_id.clone()
     } else if let Some(cred_uid) = credential_user_id(data_dir) {
         cred_uid
+    } else if let Some(paired) = crate::pair_cli::list_paired_workspaces(data_dir)
+        .into_iter()
+        .next()
+    {
+        // A paired machine has no account credential (TS `--paired-workspace` runs as the
+        // workspace account); its encrypted workspace is served by the E2EE Streams RPC worker.
+        lody_telemetry::tracing::info!(
+            workspace = %paired.reference(),
+            "starting as a paired encrypted-workspace machine"
+        );
+        paired.account_id
     } else {
         local_machine_cfg.registration.owner_user_id.clone()
     };

@@ -420,6 +420,31 @@ fn selfhost_journey() {
             None,
         ))
     };
+    let ping = env
+        .rt
+        .block_on(rpc.send_feature_rpc(
+            &WorkspaceId(ws.clone()),
+            &MachineId(machine.clone()),
+            "selfhost-ping",
+            "machine/ping",
+            json!({ "requestId": "selfhost-ping" }),
+            None,
+        ))
+        .expect("plaintext machine/ping round trip");
+    assert_eq!(
+        (
+            &ping.result["type"],
+            &ping.result["machineId"],
+            &ping.result["success"]
+        ),
+        (
+            &json!("machine/ping_response"),
+            &json!(machine),
+            &json!(true)
+        ),
+        "{}",
+        ping.result
+    );
     let refused = preview_status(&ws, "selfhost-preview").expect_err("no preview control");
     assert_eq!(
         (refused.kind, refused.message.as_str()),

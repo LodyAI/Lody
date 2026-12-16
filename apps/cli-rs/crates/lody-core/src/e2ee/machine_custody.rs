@@ -277,7 +277,9 @@ pub trait OsKeyringDriver: Send + Sync {
 /// Secrets are never placed on process command-line arguments:
 /// - macOS: `security -i` (`stdin` commands) / `security find-generic-password` / `delete-generic-password`
 /// - Linux: `secret-tool store` (`stdin` secret) / `lookup` / `clear`
-/// - Windows: `powershell.exe -NoProfile -NonInteractive -Command -` with DPAPI (`stdin` payload)
+/// - Windows: `powershell.exe -NoProfile -NonInteractive -Command -` driving Credential Manager
+///   (`CredReadW`/`CredWriteW`/`CredDeleteW`, `stdin` payload) in the `@napi-rs/keyring` layout,
+///   reading legacy DPAPI files only as a one-way migration source
 #[derive(Debug, Clone)]
 pub struct SubprocessOsKeyringDriver {
     timeout: Duration,
@@ -578,23 +580,8 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
 
         #[cfg(windows)]
         {
-            let key_hash = hex::encode(Sha256::digest(format!("{service}\0{account}").as_bytes()));
-            let script = Zeroizing::new(format!(
-                concat!(
-                    "$ErrorActionPreference = 'Stop'\n",
-                    "Add-Type -AssemblyName System.Security\n",
-                    "$dir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Lody', 'e2ee-keyring')\n",
-                    "$path = [IO.Path]::Combine($dir, '{key_hash}.dpapi')\n",
-                    "if (-not (Test-Path -LiteralPath $path)) {{ exit 44 }}\n",
-                    "$entropy = [Text.Encoding]::UTF8.GetBytes('{service}\u{0000}{account}')\n",
-                    "$cipher = [IO.File]::ReadAllBytes($path)\n",
-                    "$plain = [Security.Cryptography.ProtectedData]::Unprotect($cipher, $entropy, 'CurrentUser')\n",
-                    "[Console]::Out.Write([Text.Encoding]::UTF8.GetString($plain))\n"
-                ),
-                key_hash = key_hash,
-                service = service,
-                account = account,
-            ));
+            let script =
+                Zeroizing::new(windows_credman_script(WindowsCredOp::Get, service, account));
             let output = run_subprocess_with_stdin(
                 "powershell.exe",
                 &["-NoProfile", "-NonInteractive", "-Command", "-"],
@@ -602,16 +589,13 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
                 self.timeout,
             )?;
             if output.status.success() {
-                let raw = String::from_utf8(output.stdout).map_err(|_| {
-                    MachineKekCustodyError::Corrupt("DPAPI returned non-UTF-8 secret".to_string())
-                })?;
-                return Ok(Some(Zeroizing::new(raw)));
+                return decode_windows_credential_blob(&output.stdout).map(Some);
             }
             if output.status.code() == Some(44) {
                 return Ok(None);
             }
             Err(MachineKekCustodyError::Unavailable(
-                "Windows DPAPI lookup failed".to_string(),
+                "Windows Credential Manager lookup failed".to_string(),
             ))
         }
 
@@ -683,24 +667,10 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
 
         #[cfg(windows)]
         {
-            let key_hash = hex::encode(Sha256::digest(format!("{service}\0{account}").as_bytes()));
-            let script = Zeroizing::new(format!(
-                concat!(
-                    "$ErrorActionPreference = 'Stop'\n",
-                    "Add-Type -AssemblyName System.Security\n",
-                    "$dir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Lody', 'e2ee-keyring')\n",
-                    "[IO.Directory]::CreateDirectory($dir) | Out-Null\n",
-                    "$path = [IO.Path]::Combine($dir, '{key_hash}.dpapi')\n",
-                    "if (Test-Path -LiteralPath $path) {{ exit 45 }}\n",
-                    "$entropy = [Text.Encoding]::UTF8.GetBytes('{service}\u{0000}{account}')\n",
-                    "$plain = [Text.Encoding]::UTF8.GetBytes('{secret}')\n",
-                    "$cipher = [Security.Cryptography.ProtectedData]::Protect($plain, $entropy, 'CurrentUser')\n",
-                    "[IO.File]::WriteAllBytes($path, $cipher)\n"
-                ),
-                key_hash = key_hash,
-                service = service,
-                account = account,
-                secret = secret,
+            let script = Zeroizing::new(windows_credman_script(
+                WindowsCredOp::Set { secret },
+                service,
+                account,
             ));
             let output = run_subprocess_with_stdin(
                 "powershell.exe",
@@ -712,7 +682,7 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
                 return Ok(());
             }
             Err(MachineKekCustodyError::Unavailable(
-                "Windows DPAPI store failed".to_string(),
+                "Windows Credential Manager store failed".to_string(),
             ))
         }
 
@@ -762,16 +732,7 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
 
         #[cfg(windows)]
         {
-            let key_hash = hex::encode(Sha256::digest(format!("{service}\0{account}").as_bytes()));
-            let script = format!(
-                concat!(
-                    "$ErrorActionPreference = 'Stop'\n",
-                    "$dir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Lody', 'e2ee-keyring')\n",
-                    "$path = [IO.Path]::Combine($dir, '{key_hash}.dpapi')\n",
-                    "if (Test-Path -LiteralPath $path) {{ Remove-Item -LiteralPath $path -Force }}\n"
-                ),
-                key_hash = key_hash,
-            );
+            let script = windows_credman_script(WindowsCredOp::Delete, service, account);
             let output = run_subprocess_with_stdin(
                 "powershell.exe",
                 &["-NoProfile", "-NonInteractive", "-Command", "-"],
@@ -782,7 +743,7 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
                 return Ok(());
             }
             Err(MachineKekCustodyError::Unavailable(
-                "Windows DPAPI delete failed".to_string(),
+                "Windows Credential Manager delete failed".to_string(),
             ))
         }
 
@@ -793,6 +754,181 @@ impl OsKeyringDriver for SubprocessOsKeyringDriver {
             ))
         }
     }
+}
+
+/// Credential Manager target used by keyring-rs (and so `@napi-rs/keyring` in the TS CLI) for
+/// `Entry::new(service, account)` without an explicit target.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_credential_target(service: &str, account: &str) -> String {
+    format!("{account}.{service}")
+}
+
+/// keyring-rs stores Windows passwords as a UTF-16LE blob without a terminator.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_windows_credential_blob(secret: &str) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(secret.encode_utf16().flat_map(u16::to_le_bytes).collect())
+}
+
+/// Decodes the helper's base64 stdout back into the UTF-16LE password.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_windows_credential_blob(
+    stdout: &[u8],
+) -> Result<Zeroizing<String>, MachineKekCustodyError> {
+    use base64::Engine as _;
+    let corrupt = || MachineKekCustodyError::Corrupt("malformed Windows credential blob".into());
+    let text = std::str::from_utf8(stdout).map_err(|_| corrupt())?;
+    let blob = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|_| corrupt())?,
+    );
+    if blob.len() % 2 != 0 {
+        return Err(corrupt());
+    }
+    let units: Zeroizing<Vec<u16>> = Zeroizing::new(
+        blob.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect(),
+    );
+    String::from_utf16(&units)
+        .map(Zeroizing::new)
+        .map_err(|_| corrupt())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+enum WindowsCredOp<'a> {
+    Get,
+    Set { secret: &'a str },
+    Delete,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_CREDMAN_PRELUDE: &str = r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Security
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LodyCred {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct CREDENTIAL {
+    public UInt32 Flags; public UInt32 Type; public string TargetName; public string Comment;
+    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+    public UInt32 CredentialBlobSize; public IntPtr CredentialBlob; public UInt32 Persist;
+    public UInt32 AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName;
+  }
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CredWriteW(ref CREDENTIAL c, UInt32 flags);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CredReadW(string target, UInt32 type, UInt32 flags, out IntPtr c);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CredDeleteW(string target, UInt32 type, UInt32 flags);
+  [DllImport("advapi32.dll")]
+  static extern void CredFree(IntPtr p);
+  public static byte[] Read(string target) {
+    IntPtr p;
+    if (!CredReadW(target, 1, 0, out p)) {
+      int e = Marshal.GetLastWin32Error();
+      if (e == 1168) return null;
+      throw new System.ComponentModel.Win32Exception(e);
+    }
+    try {
+      CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+      byte[] b = new byte[c.CredentialBlobSize];
+      if (b.Length > 0) Marshal.Copy(c.CredentialBlob, b, 0, b.Length);
+      return b;
+    } finally { CredFree(p); }
+  }
+  public static void Write(string target, string user, byte[] blob) {
+    CREDENTIAL c = new CREDENTIAL();
+    c.Type = 1; c.Persist = 3; c.TargetName = target; c.UserName = user;
+    c.CredentialBlobSize = (UInt32)blob.Length;
+    c.CredentialBlob = Marshal.AllocHGlobal(blob.Length);
+    try {
+      Marshal.Copy(blob, 0, c.CredentialBlob, blob.Length);
+      if (!CredWriteW(ref c, 0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    } finally { Marshal.FreeHGlobal(c.CredentialBlob); }
+  }
+  public static void Delete(string target) {
+    if (CredDeleteW(target, 1, 0)) return;
+    int e = Marshal.GetLastWin32Error();
+    if (e != 1168) throw new System.ComponentModel.Win32Exception(e);
+  }
+}
+'@
+"#;
+
+/// PowerShell script for one Credential Manager operation. `service`/`account` are pre-validated
+/// by [`validate_keyring_arg`] (no quotes or control characters) and the secret travels as base64
+/// of its UTF-16LE blob, so no caller value can break out of a single-quoted literal. A miss in
+/// Credential Manager falls back to the pre-CredMan DPAPI file and copies it into Credential
+/// Manager without touching the file; delete removes both.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_credman_script(op: WindowsCredOp<'_>, service: &str, account: &str) -> String {
+    use base64::Engine as _;
+    let target = windows_credential_target(service, account);
+    let legacy_hash = hex::encode(Sha256::digest(format!("{service}\0{account}").as_bytes()));
+    let legacy_path = format!(
+        "$legacy = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Lody', 'e2ee-keyring', '{legacy_hash}.dpapi')\n"
+    );
+    let body = match op {
+        WindowsCredOp::Get => format!(
+            concat!(
+                "$b = [LodyCred]::Read('{target}')\n",
+                "if ($null -eq $b) {{\n",
+                "  if (-not (Test-Path -LiteralPath $legacy)) {{ exit 44 }}\n",
+                "  $entropy = [Text.Encoding]::UTF8.GetBytes('{service}' + [char]0 + '{account}')\n",
+                "  $plain = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($legacy), $entropy, 'CurrentUser')\n",
+                "  $b = [Text.Encoding]::Unicode.GetBytes([Text.Encoding]::UTF8.GetString($plain))\n",
+                "  [LodyCred]::Write('{target}', '{account}', $b)\n",
+                "}}\n",
+                "[Console]::Out.Write([Convert]::ToBase64String($b))\n"
+            ),
+            target = target,
+            service = service,
+            account = account,
+        ),
+        WindowsCredOp::Set { secret } => {
+            let blob = encode_windows_credential_blob(secret);
+            let b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*blob));
+            format!(
+                "[LodyCred]::Write('{target}', '{account}', [Convert]::FromBase64String('{}'))\n",
+                b64.as_str()
+            )
+        }
+        WindowsCredOp::Delete => format!(
+            concat!(
+                "[LodyCred]::Delete('{target}')\n",
+                "if (Test-Path -LiteralPath $legacy) {{ Remove-Item -LiteralPath $legacy -Force }}\n"
+            ),
+            target = target,
+        ),
+    };
+    format!("{WINDOWS_CREDMAN_PRELUDE}{legacy_path}{body}")
+}
+
+/// Owner-only DACL for a newly created custody directory (mode bits do not restrict a Windows
+/// DACL), matching TS `windowsAcl(path, create = true)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_owner_only_acl_script(dir: &Path) -> String {
+    use base64::Engine as _;
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(dir.to_string_lossy().as_bytes());
+    format!(
+        concat!(
+            "$ErrorActionPreference = 'Stop'\n",
+            "$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n",
+            "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User\n",
+            "$a = New-Object Security.AccessControl.DirectorySecurity\n",
+            "$a.SetOwner($sid)\n",
+            "$a.SetAccessRuleProtection($true, $false)\n",
+            "$r = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')\n",
+            "$a.AddAccessRule($r)\n",
+            "Set-Acl -LiteralPath $p -AclObject $a\n"
+        ),
+        encoded = encoded,
+    )
 }
 
 /// Configuration for [`MachineCustody`].
@@ -1661,6 +1797,20 @@ fn ensure_owner_directory(dir: &Path) -> Result<(), MachineKekCustodyError> {
                     },
                 )?;
             }
+            #[cfg(windows)]
+            {
+                let output = run_subprocess_with_stdin(
+                    "powershell.exe",
+                    &["-NoProfile", "-NonInteractive", "-Command", "-"],
+                    Some(windows_owner_only_acl_script(dir).as_bytes()),
+                    DEFAULT_KEYRING_TIMEOUT,
+                )?;
+                if !output.status.success() {
+                    return Err(MachineKekCustodyError::Permissions(
+                        "failed to restrict custody directory ACL to the current user".to_string(),
+                    ));
+                }
+            }
             let meta = fs::symlink_metadata(dir).map_err(|stat_err| {
                 MachineKekCustodyError::Platform(format!(
                     "failed to stat created custody directory: {stat_err}"
@@ -2016,5 +2166,60 @@ mod tests {
         ));
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    /// DC-P0-4: the Rust daemon must read and write the exact Windows Credential Manager entry
+    /// the TS CLI (`@napi-rs/keyring` → keyring-rs) uses for the same custody account, and keep
+    /// the pre-CredMan DPAPI file as a read-only migration source.
+    #[test]
+    fn os_keyring_entries_match_ts_cli_layout_and_keep_legacy_dpapi_fallback() {
+        use base64::Engine as _;
+        let account = "0f".repeat(32);
+        let secret = "ab".repeat(32);
+        assert_eq!(
+            windows_credential_target(MACHINE_KEYRING_SERVICE, &account),
+            format!("{account}.Lody E2EE Machine Custody")
+        );
+        let blob = encode_windows_credential_blob("aé");
+        assert_eq!(blob.as_slice(), &[0x61, 0x00, 0xe9, 0x00]);
+        let stdout = base64::engine::general_purpose::STANDARD
+            .encode(encode_windows_credential_blob(&secret).as_slice());
+        assert_eq!(
+            decode_windows_credential_blob(stdout.as_bytes())
+                .unwrap()
+                .as_str(),
+            secret
+        );
+        assert!(matches!(
+            decode_windows_credential_blob(b"YQ=="),
+            Err(MachineKekCustodyError::Corrupt(_))
+        ));
+
+        let set = windows_credman_script(
+            WindowsCredOp::Set { secret: &secret },
+            MACHINE_KEYRING_SERVICE,
+            &account,
+        );
+        assert!(
+            !set.contains(&secret),
+            "secret must travel only as a UTF-16LE base64 blob"
+        );
+        assert!(set.contains(&format!(
+            "[LodyCred]::Write('{account}.Lody E2EE Machine Custody', '{account}', [Convert]::FromBase64String('{stdout}'))"
+        )));
+
+        let legacy_hash = hex::encode(Sha256::digest(
+            format!("{MACHINE_KEYRING_SERVICE}\0{account}").as_bytes(),
+        ));
+        let get = windows_credman_script(WindowsCredOp::Get, MACHINE_KEYRING_SERVICE, &account);
+        assert!(get.contains(&format!("'e2ee-keyring', '{legacy_hash}.dpapi'")));
+        assert!(get.contains("ProtectedData]::Unprotect"));
+        assert!(
+            !get.contains("Remove-Item"),
+            "lookup must leave the legacy DPAPI file intact"
+        );
+        let delete =
+            windows_credman_script(WindowsCredOp::Delete, MACHINE_KEYRING_SERVICE, &account);
+        assert!(delete.contains("Remove-Item -LiteralPath $legacy"));
     }
 }

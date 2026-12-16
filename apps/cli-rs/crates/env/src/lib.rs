@@ -29,6 +29,7 @@ pub mod keys {
     pub const LODY_SESSION_ID: &str = "LODY_SESSION_ID";
     pub const LODY_WORKSPACE_SESSION_ID: &str = "LODY_WORKSPACE_SESSION_ID";
     pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
+    pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
@@ -95,7 +96,7 @@ pub const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
     "LODY_CLI_TOKEN",
     "LODY_AGENT_SESSION_ID",
     "LODY_ELECTRON_BOOTSTRAP",
-    "LODY_ELECTRON_SESSION_TOKEN",
+    keys::LODY_ELECTRON_SESSION_TOKEN,
     "LODY_GIT_CRED_BROKER_STATE_FILE",
     "LODY_GIT_CRED_BROKER_TOKEN",
     "LODY_GIT_CRED_BROKER_URL",
@@ -227,6 +228,15 @@ pub fn github_env_token() -> Option<String> {
 }
 
 /// Reads the user home directory (`HOME` or `USERPROFILE`) from the process environment.
+/// Better Auth session token Electron hands to a freshly spawned daemon so it can mint its own
+/// CLI credential on first login (mirrors TS `start.ts` `completeBootstrapLogin`).
+pub fn electron_session_token() -> Option<String> {
+    std::env::var(keys::LODY_ELECTRON_SESSION_TOKEN)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var(keys::HOME)
         .or_else(|_| std::env::var(keys::USERPROFILE))

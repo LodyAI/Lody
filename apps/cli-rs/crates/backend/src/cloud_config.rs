@@ -702,6 +702,121 @@ impl CloudSessionConfig {
     }
 }
 
+/// Result of [`bootstrap_credentials_from_electron_session_blocking`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElectronSessionBootstrap {
+    /// `credentials.json` already existed and was left untouched.
+    AlreadyPresent,
+    /// A CLI API key was minted from the Electron session and persisted with `0o600`.
+    Bootstrapped { user_id: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliApiKeyCreateResponse {
+    api_key: String,
+}
+
+fn redact_secrets(raw: &str, secrets: &[&str]) -> String {
+    secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .fold(raw.to_string(), |acc, s| acc.replace(s, "[redacted]"))
+}
+
+/// Mints a CLI credential from the Better Auth session token Electron passes in
+/// `LODY_ELECTRON_SESSION_TOKEN` when the scoped data dir has no `credentials.json` yet, matching
+/// TS `AuthClient.bootstrapFromSessionToken` (`POST {site}/api/cli/api-key/create` with
+/// `{ "source": "auto" }`, then `deviceAuth:validateCliToken`). Existing credentials always win, so
+/// a stale desktop session can never overwrite a working CLI login. Neither the session token nor
+/// the minted key appears in returned error messages.
+pub fn bootstrap_credentials_from_electron_session_blocking(
+    endpoints: &crate::cloud_auth::CloudAuthEndpoints,
+    session_token: &str,
+    machine_id: &str,
+    machine_name: &str,
+    clock: &dyn lody_ports::ClockPort,
+) -> PortResult<ElectronSessionBootstrap> {
+    if read_cloud_credentials(&endpoints.effective_data_dir).is_some() {
+        return Ok(ElectronSessionBootstrap::AlreadyPresent);
+    }
+    let session = session_token.trim();
+    if session.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "empty Electron session token",
+        ));
+    }
+    let client = crate::convex_client::build_blocking_http_client(&endpoints.network)?;
+    let url = format!("{}/api/cli/api-key/create", endpoints.site_url);
+    let resp = client
+        .post(&url)
+        .bearer_auth(session)
+        .json(&serde_json::json!({ "source": "auto" }))
+        .send()
+        .map_err(|err| {
+            let mut e = crate::classify_transport_error("Electron session bootstrap request", err);
+            e.message = redact_secrets(&e.message, &[session]);
+            e
+        })?;
+    let status = resp.status();
+    let body = redact_secrets(&resp.text().unwrap_or_default(), &[session]);
+    if !status.is_success() {
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404) {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                format!("Electron session bootstrap rejected (HTTP {status})"),
+            ));
+        }
+        return Err(crate::classify_http_status_error(
+            "Electron session bootstrap",
+            status,
+            &body,
+            None,
+        ));
+    }
+    let api_key = serde_json::from_str::<CliApiKeyCreateResponse>(&body)
+        .map(|r| r.api_key.trim().to_string())
+        .ok()
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "invalid CLI API key response from server",
+            )
+        })?;
+    match crate::cloud_auth::validate_cli_token_blocking(endpoints, &api_key) {
+        crate::cloud_auth::ValidateCliTokenOutcome::Valid { user_id, user } => {
+            crate::cloud_auth::write_credentials_v3(
+                &endpoints.effective_data_dir,
+                endpoints.server_profile.as_ref(),
+                &api_key,
+                &user,
+                machine_id,
+                machine_name,
+                clock,
+            )?;
+            Ok(ElectronSessionBootstrap::Bootstrapped { user_id })
+        }
+        crate::cloud_auth::ValidateCliTokenOutcome::Invalid { reason } => Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            format!(
+                "minted CLI credential rejected: {}",
+                redact_secrets(&reason, &[session, &api_key])
+            ),
+        )),
+        crate::cloud_auth::ValidateCliTokenOutcome::Unreachable { error_code, reason } => {
+            Err(PortError::with_code(
+                error_code,
+                format!(
+                    "cannot reach Lody backend to validate minted CLI credential: {}",
+                    redact_secrets(&reason, &[session, &api_key])
+                ),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1183,116 @@ mod tests {
         );
         assert_eq!(session.auth_base_url, "https://happy-otter-123.convex.site");
         assert_eq!(session.api_base_url, "https://happy-otter-123.convex.cloud");
+    }
+
+    /// DC-P0-3: a fresh desktop login (no `credentials.json`) mints and persists a CLI key from
+    /// the Electron session so the daemon comes up connected; existing credentials are never
+    /// overwritten; a rejected session never echoes the session token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn electron_session_bootstrap_mints_credentials_once_and_redacts_rejections() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use serde_json::{Value, json};
+
+        const SESSION: &str = "ba_session_secret_123";
+        const MINTED: &str = "lody_cli_minted_secret_456";
+        async fn create_key(headers: HeaderMap) -> (axum::http::StatusCode, Json<Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if auth == format!("Bearer {SESSION}") {
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({ "apiKey": MINTED })),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": format!("bad session {auth}") })),
+                )
+            }
+        }
+        async fn query(Json(body): Json<Value>) -> Json<Value> {
+            let ok = body["args"]["token"] == MINTED;
+            Json(json!({ "valid": ok, "userId": "u_desktop", "user": { "id": "u_desktop" } }))
+        }
+        let app = Router::new()
+            .route("/api/cli/api-key/create", post(create_key))
+            .route("/api/query", post(query));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(Some(&base), Some(&base), Some(&base));
+        let endpoints = crate::cloud_auth::resolve_cloud_auth_endpoints(
+            dir.path(),
+            &env,
+            None,
+            BackendNetworkPolicy::default(),
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        assert!(CloudSessionConfig::resolve(&env, dir.path()).is_none());
+
+        let run = |ep: crate::cloud_auth::CloudAuthEndpoints, token: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                let clock = lody_ports::VirtualClock::new(1_760_000_000_000);
+                bootstrap_credentials_from_electron_session_blocking(
+                    &ep,
+                    token,
+                    "m_desktop",
+                    "Desk",
+                    &clock,
+                )
+            })
+        };
+
+        let rejected_dir = tempfile::tempdir().unwrap();
+        let mut rejected_ep = endpoints.clone();
+        rejected_ep.effective_data_dir = rejected_dir.path().to_path_buf();
+        let err = run(rejected_ep, "ba_wrong_session_789")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+        assert!(
+            !err.message.contains("ba_wrong_session_789"),
+            "{}",
+            err.message
+        );
+        assert!(!rejected_dir.path().join("credentials.json").exists());
+
+        let outcome = run(endpoints.clone(), SESSION).await.unwrap().unwrap();
+        assert_eq!(
+            outcome,
+            ElectronSessionBootstrap::Bootstrapped {
+                user_id: "u_desktop".to_string()
+            }
+        );
+        let session = CloudSessionConfig::resolve(&env, dir.path()).expect("connected");
+        assert_eq!(session.credentials.token, MINTED);
+        assert_eq!(session.credentials.machine_id.as_deref(), Some("m_desktop"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("credentials.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_existing_login"}"#,
+        )
+        .unwrap();
+        let again = run(endpoints, SESSION).await.unwrap().unwrap();
+        assert_eq!(again, ElectronSessionBootstrap::AlreadyPresent);
+        assert_eq!(
+            read_cloud_credentials(dir.path()).unwrap().token,
+            "tok_existing_login"
+        );
     }
 }
