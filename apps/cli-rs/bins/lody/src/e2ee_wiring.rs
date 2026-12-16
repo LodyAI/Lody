@@ -1217,7 +1217,7 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             self.controller
                 .observe_authenticated_server_time_ms(auth_ms);
         }
-        let sealed_response = self
+        let sealed_response = match self
             .runtime
             .e2ee_gateway()
             .authorize_and_execute_idempotent_async(
@@ -1268,8 +1268,8 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                     let epoch_key = controller_exec
                         .workspace_epoch_key(&ws_seal, active_epoch)?
                         .ok_or_else(|| {
-                            PortError::new(
-                                PortErrorKind::Unauthorized,
+                            PortError::with_code(
+                                lody_ports::ErrorCode::MachineSigningUnavailable,
                                 "missing workspace seal epoch key",
                             )
                         })?;
@@ -1290,8 +1290,8 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                         controller_exec
                             .p384_private_scalar(&ws_seal)?
                             .ok_or_else(|| {
-                                PortError::new(
-                                    PortErrorKind::Unauthorized,
+                                PortError::with_code(
+                                    lody_ports::ErrorCode::MachineSigningUnavailable,
                                     "missing local p384 signing key",
                                 )
                             })?;
@@ -1326,7 +1326,26 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                     })
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err)
+                if is_rejected_rpc_request_error(&err)
+                    && self
+                        .controller
+                        .allows_remote_pulls(&inbound.workspace_id)
+                        .unwrap_or(false) =>
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %inbound.workspace_id,
+                    request_id = %inbound.envelope.id,
+                    error = %err,
+                    "rejecting invalid or unauthorized encrypted RPC request"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
 
         Ok(Some(lody_backend::E2eeOutboundRpcResponse {
             requester_device_id: requester_device_id_hex,
@@ -1336,6 +1355,16 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             },
         }))
     }
+}
+
+fn is_rejected_rpc_request_error(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unauthorized
+            | PortErrorKind::Forbidden
+            | PortErrorKind::InvalidInput
+            | PortErrorKind::Conflict
+    )
 }
 
 pub fn rpc_resource_id(machine_id: &str) -> String {
