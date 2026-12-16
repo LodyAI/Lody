@@ -1003,7 +1003,9 @@ describe('SessionBrowserPanel controller', () => {
     const popover = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(popover).not.toBeNull();
     expect(popover?.textContent).toContain('Preview unavailable');
-    expect(popover?.textContent).toContain('Local viewing continues; remote sharing is unavailable.');
+    expect(popover?.textContent).toContain(
+      'Local viewing continues; remote sharing is unavailable.'
+    );
 
     const diagText = q<HTMLElement>(popover!, '[data-testid="preview-diagnostic-text"]');
     expect(diagText?.textContent).toBe(tunnelError);
@@ -1087,5 +1089,189 @@ describe('SessionBrowserPanel controller', () => {
     expect(copyBtn?.getAttribute('data-copied')).toBeNull();
     expect(toast.error).toHaveBeenCalledWith('Failed to copy error');
     expect(el.textContent).toContain('Failed to copy error');
+  });
+
+  it('hides the native PublicBrowserSurface view when Base UI popovers or listboxes open at opacity 0', async () => {
+    const [{ PublicBrowserSurface: RealPublicBrowserSurface }, { PublicBrowserSessionMenu }, ipc] =
+      await Promise.all([
+        vi.importActual<typeof import('../src/components/sessions/public-browser-surface')>(
+          '../src/components/sessions/public-browser-surface'
+        ),
+        import('../src/components/sessions/public-browser-session-menu'),
+        import('../src/lib/electron-ipc-client'),
+      ]);
+
+    const prevElectron = window.__LODY_ELECTRON__;
+    const prevCheckVisibility = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'checkVisibility'
+    );
+    const prevGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    let viewVisible = false;
+    const browserId = 'public-browser-overlay-test';
+
+    // Emulate Chromium's Element.checkVisibility(): `opacity: 0` (including Base UI
+    // `data-starting-style` and unpositioned positioners) only hides an element when
+    // `checkOpacity: true`, whereas `visibility: hidden` / `display: none` hide under
+    // `checkVisibilityCSS: true`.
+    Object.defineProperty(HTMLElement.prototype, 'checkVisibility', {
+      configurable: true,
+      value(this: HTMLElement, options?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) {
+        for (let node: HTMLElement | null = this; node; node = node.parentElement) {
+          if (node.hidden || node.style.display === 'none') return false;
+          if (options?.checkVisibilityCSS && node.style.visibility === 'hidden') return false;
+          if (
+            options?.checkOpacity &&
+            (node.style.opacity === '0' || node.hasAttribute('data-starting-style'))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+      if (this.hasAttribute('data-public-browser-surface')) {
+        return {
+          x: 0,
+          y: 40,
+          left: 0,
+          top: 40,
+          right: 600,
+          bottom: 540,
+          width: 600,
+          height: 500,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return prevGetBoundingClientRect.call(this);
+    };
+
+    window.__LODY_ELECTRON__ = true;
+    ipc.setElectronIpcBridgeOverride({
+      invoke: async (channel, payload) => {
+        const state: S.ElectronPublicBrowserState = {
+          browserId,
+          phase: 'ready',
+          url: 'https://example.com/',
+          canGoBack: false,
+          canGoForward: false,
+        };
+        if (channel === 'publicBrowser.create') {
+          viewVisible = true;
+          return { ok: true, state };
+        }
+        if (channel === 'publicBrowser.setBounds') return { ok: true, state };
+        if (channel === 'publicBrowser.setVisible') {
+          viewVisible = Boolean((payload as { visible?: boolean }).visible);
+          return { ok: true, state };
+        }
+        if (channel === 'publicBrowser.listExternalProfiles') {
+          return { ok: true, profiles: [] };
+        }
+        return { ok: true, state };
+      },
+      on: () => () => {},
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const surfaceRoot = createRoot(host);
+    const store = createStore();
+    try {
+      await act(async () => {
+        surfaceRoot.render(
+          <Provider store={store}>
+            <div>
+              <PublicBrowserSessionMenu browserId={browserId} url="https://example.com/" />
+              <RealPublicBrowserSurface
+                browserId={browserId}
+                navigationRequest={null}
+                active
+                onStateChange={() => {}}
+                onNavigationRequestConsumed={() => {}}
+              />
+            </div>
+          </Provider>
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(viewVisible).toBe(true);
+
+      // Opening the real Base UI popover hides the native WebContentsView even while its
+      // positioner/popup starts at opacity: 0.
+      const trigger = q<HTMLButtonElement>(host, '[data-testid="public-browser-session-button"]');
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('[role="dialog"][data-open]')).not.toBeNull();
+      expect(viewVisible).toBe(false);
+
+      // Closing the popover restores the native WebContentsView.
+      await act(async () => {
+        trigger!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(document.querySelector('[role="dialog"][data-open]')).toBeNull();
+      expect(viewVisible).toBe(true);
+
+      // Base UI Select/Combobox popups put `data-open` on `[role="presentation"]` around `[role="listbox"]`.
+      const selectPopup = document.body.appendChild(document.createElement('div'));
+      selectPopup.setAttribute('role', 'presentation');
+      selectPopup.setAttribute('data-open', '');
+      selectPopup.style.opacity = '0';
+      const listbox = selectPopup.appendChild(document.createElement('div'));
+      listbox.setAttribute('role', 'listbox');
+      try {
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(viewVisible).toBe(false);
+        selectPopup.removeAttribute('data-open');
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(viewVisible).toBe(true);
+      } finally {
+        selectPopup.remove();
+      }
+
+      // Non-blocking toast dialogs (no `data-open`) and CSS-hidden dialogs must not hide the view.
+      const toastDialog = document.body.appendChild(document.createElement('div'));
+      toastDialog.setAttribute('role', 'dialog');
+      const hiddenDialog = document.body.appendChild(document.createElement('div'));
+      hiddenDialog.setAttribute('role', 'dialog');
+      hiddenDialog.setAttribute('data-open', '');
+      hiddenDialog.style.visibility = 'hidden';
+      try {
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(viewVisible).toBe(true);
+      } finally {
+        toastDialog.remove();
+        hiddenDialog.remove();
+      }
+    } finally {
+      await act(async () => {
+        surfaceRoot.unmount();
+      });
+      host.remove();
+      ipc.setElectronIpcBridgeOverride(null);
+      window.__LODY_ELECTRON__ = prevElectron;
+      HTMLElement.prototype.getBoundingClientRect = prevGetBoundingClientRect;
+      if (prevCheckVisibility) {
+        Object.defineProperty(HTMLElement.prototype, 'checkVisibility', prevCheckVisibility);
+      } else {
+        delete (HTMLElement.prototype as { checkVisibility?: unknown }).checkVisibility;
+      }
+    }
   });
 });
