@@ -32,7 +32,8 @@ pub use attachments::{
 };
 pub use backend::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
-    CANONICAL_LODY_CLOUD_ORIGIN, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
+    CANONICAL_LODY_CLOUD_ORIGIN, CloudMachineWakeDecision, CloudMachineWakeRequest,
+    CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
     CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
     ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus, IceServerConfig,
     IrohRelaySet, MachineAccessCheck, MachineAccessDecision, PullRequestAssociation,

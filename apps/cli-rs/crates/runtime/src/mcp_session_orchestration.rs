@@ -546,22 +546,24 @@ pub(crate) fn build_turn_settlement_hook(
     deps: Arc<DaemonDependencies>,
     data_plane: Arc<dyn DataPlaneSyncPort>,
     wake: crate::loro_session_lifecycle::SupervisorWakeCallback,
+    remote_sync_handle: Arc<parking_lot::RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
 ) -> crate::loro_session_runner::TurnSettlementHook {
     Arc::new(move |event: LoroTurnSettlement| {
         let deps = Arc::clone(&deps);
         let data_plane = Arc::clone(&data_plane);
         let wake = Arc::clone(&wake);
+        let remote_sync_handle = Arc::clone(&remote_sync_handle);
         let settle_fut = async move {
             let now_ms = deps.clock.now_epoch_ms().as_i64();
             let mut output_text: Option<String> = None;
             let mut found_aid: Option<String> = None;
-            if event.succeeded {
+            let entries = if event.succeeded || deps.backend.is_some() {
                 let meta_backend = data_plane
                     .read_session_meta_entry(&event.workspace_id, &event.session_id)
                     .ok()
                     .flatten()
                     .and_then(|m| m.history_backend);
-                let entries = if meta_backend.as_deref() == Some("roost") {
+                if meta_backend.as_deref() == Some("roost") {
                     data_plane
                         .roost_read_raw_entries(&event.workspace_id, &event.session_id)
                         .unwrap_or_default()
@@ -569,7 +571,11 @@ pub(crate) fn build_turn_settlement_hook(
                     data_plane
                         .read_loro_session_history_entries(&event.workspace_id, &event.session_id)
                         .unwrap_or_default()
-                };
+                }
+            } else {
+                Vec::new()
+            };
+            if event.succeeded {
                 let (matched_aid, preview) = find_assistant_preview_in_entries(
                     &entries,
                     Some(event.assistant_id.as_str()),
@@ -642,6 +648,17 @@ pub(crate) fn build_turn_settlement_hook(
                         Err::<(), _>(err).log_warn_if_err("mcp_orchestration.settle_operation");
                     }
                 }
+            }
+            if let Some(backend) = deps.backend.as_ref().map(Arc::clone) {
+                crate::mcp_cloud_wake::spawn_delegated_completion_cloud_wakes(
+                    backend,
+                    data_plane,
+                    remote_sync_handle,
+                    &deps.machine_id.0,
+                    &event.workspace_id,
+                    &entries,
+                    &event.turn_ids,
+                );
             }
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1398,6 +1415,7 @@ impl DaemonRuntime {
                     wc_obj,
                     &agent_cfg_selector,
                     req.mcp_server_ids.as_deref(),
+                    None,
                 )
                 .await
             {
@@ -1899,6 +1917,9 @@ impl DaemonRuntime {
         cfg_obj.insert("agentType".to_string(), json!(agent_type));
         cfg_obj.insert("agentConfigId".to_string(), json!(resolved_agent_config_id));
         cfg_obj.insert("chainDepth".to_string(), json!(child_chain_depth));
+        if standalone {
+            cfg_obj.insert("_lodyStandaloneCreate".to_string(), json!(true));
+        }
         if let Some(m) = effective_mode_id.as_deref() {
             cfg_obj.insert("modeId".to_string(), json!(m));
         }

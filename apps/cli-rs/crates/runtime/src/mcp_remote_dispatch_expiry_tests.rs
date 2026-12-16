@@ -10,13 +10,14 @@ mod cases {
         EnginePort, EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort,
         InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
         MachineAccessDecision, ManagedArtifactSource, OperationItemRecord, OperationItemStatus,
-        PortErrorKind, ProfileId, ProjectStorePort, QueuedDraftItem, RemoteSyncHandle,
-        SequentialIdGenerator, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-        StorageLeaseMode, StreamsSyncToken, SubmissionStage, TurnDiffSummary, TurnId,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, VirtualClock, WellKnownDiscoveryDocument, WorktreeLease,
-        WorktreePort, build_operation_completion_value, format_iso_millis,
+        PortErrorKind, ProfileId, ProjectStorePort, QueuedDraftItem, RemoteMachinePresence,
+        RemoteSyncHandle, SequentialIdGenerator, SessionId, SessionMetaSnapshot,
+        StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, SubmissionStage,
+        TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
+        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
+        UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
+        WellKnownDiscoveryDocument, WorktreeLease, WorktreePort, build_operation_completion_value,
+        format_iso_millis,
     };
     use parking_lot::Mutex;
     use std::path::{Path, PathBuf};

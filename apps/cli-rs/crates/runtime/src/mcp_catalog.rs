@@ -11,7 +11,7 @@ use lody_app::{
 use lody_ports::backend::GithubRepository;
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
-    MachineId,
+    MachineId, RemoteMachinePresence,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +22,7 @@ pub(super) struct MachineEntry {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) owner_user_id: Option<String>,
+    pub(super) host_type: Option<String>,
     pub(super) protocol_capabilities: Value,
 }
 
@@ -94,9 +95,19 @@ impl DaemonRuntime {
         })
     }
 
-    pub(super) fn machine_presence_status(&self, machine_id: &str) -> &'static str {
+    pub(super) fn machine_presence_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> &'static str {
         if machine_id == self.deps.machine_id.0 {
             "online"
+        } else if let Some(remote_sync) = self.remote_sync_handle_cloned() {
+            match remote_sync.machine_presence(&workspace_id.0, machine_id) {
+                RemoteMachinePresence::Online => "online",
+                RemoteMachinePresence::Offline => "offline",
+                RemoteMachinePresence::Unknown => "unknown",
+            }
         } else if !self.is_connected_composition() {
             "offline"
         } else {
@@ -104,10 +115,21 @@ impl DaemonRuntime {
         }
     }
 
-    fn machine_availability(&self, machine_id: &str) -> Value {
-        match self.machine_presence_status(machine_id) {
+    pub(super) fn machine_availability(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine: &MachineEntry,
+    ) -> Value {
+        match self.machine_presence_status(workspace_id, &machine.id) {
             "online" => json!({ "state": "available" }),
-            "offline" => json!({ "state": "unavailable", "reason": "machine_offline" }),
+            "offline" => {
+                if self.is_connected_composition() && machine.host_type.as_deref() == Some("cloud")
+                {
+                    json!({ "state": "available", "reason": "cloud_machine_auto_wake" })
+                } else {
+                    json!({ "state": "unavailable", "reason": "machine_offline" })
+                }
+            }
             _ => json!({ "state": "unknown", "reason": "presence_unavailable" }),
         }
     }
@@ -216,6 +238,12 @@ impl DaemonRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let host_type = fields
+                .get("hostType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let protocol_capabilities = fields
                 .get("protocolCapabilities")
                 .filter(|v| v.is_object())
@@ -225,6 +253,7 @@ impl DaemonRuntime {
                 id,
                 name,
                 owner_user_id,
+                host_type,
                 protocol_capabilities,
             });
         }
@@ -239,6 +268,7 @@ impl DaemonRuntime {
                 id: self.deps.machine_id.0.clone(),
                 name: self.deps.machine_id.0.clone(),
                 owner_user_id: None,
+                host_type: None,
                 protocol_capabilities: json!({}),
             });
         }
@@ -487,7 +517,7 @@ impl DaemonRuntime {
             if !self.can_access_machine(workspace_id, requester_user_id, &m, None)? {
                 continue;
             }
-            let status = self.machine_presence_status(&m.id);
+            let status = self.machine_presence_status(workspace_id, &m.id);
             if let Some(wanted) = q.online_status
                 && status != wanted.as_str()
             {
@@ -530,13 +560,16 @@ impl DaemonRuntime {
         let verbose = q.verbose == Some(true);
         let mut items = Vec::with_capacity(page.items.len());
         for m in page.items {
-            let status = self.machine_presence_status(&m.id);
+            let status = self.machine_presence_status(workspace_id, &m.id);
             let mut obj = Map::new();
             obj.insert("id".to_string(), json!(m.id));
             obj.insert("name".to_string(), json!(m.name));
             obj.insert("onlineStatus".to_string(), json!(status));
             obj.insert("canUse".to_string(), json!(true));
-            obj.insert("availability".to_string(), self.machine_availability(&m.id));
+            obj.insert(
+                "availability".to_string(),
+                self.machine_availability(workspace_id, &m),
+            );
             if verbose {
                 obj.insert("protocolCapabilities".to_string(), m.protocol_capabilities);
             }
@@ -681,6 +714,7 @@ impl DaemonRuntime {
                 id: self.deps.machine_id.0.clone(),
                 name: self.deps.machine_id.0.clone(),
                 owner_user_id: None,
+                host_type: None,
                 protocol_capabilities: json!({}),
             }]
         };
@@ -703,7 +737,7 @@ impl DaemonRuntime {
             {
                 continue;
             }
-            let availability = self.machine_availability(&m.id);
+            let availability = self.machine_availability(workspace_id, m);
             if m.id == self.deps.machine_id.0 {
                 let local_projects =
                     project_ops::with_project_store(&self.deps, workspace_id, |store| {
@@ -884,7 +918,7 @@ impl DaemonRuntime {
             let rate_limits = self
                 .load_machine_rate_limits(dp, workspace_id, &m.id)
                 .unwrap_or_default();
-            let base_avail = self.machine_availability(&m.id);
+            let base_avail = self.machine_availability(workspace_id, m);
             for cfg in configs {
                 let cap = readable_acp_capability_for_config(
                     caps.get(&cfg.id),
@@ -1113,7 +1147,13 @@ impl DaemonRuntime {
                     if cfg.machine_id != target.machine_id {
                         json!({ "state": "unavailable", "reason": "agent_config_machine_mismatch" })
                     } else {
-                        let base = self.machine_availability(&target.machine_id);
+                        let base = authorized
+                            .iter()
+                            .find(|m| m.id == target.machine_id)
+                            .map(|m| self.machine_availability(workspace_id, m))
+                            .unwrap_or_else(|| {
+                                json!({ "state": "unavailable", "reason": "machine_inaccessible_or_missing" })
+                            });
                         let cap = readable_acp_capability_for_config(
                             caps_by_machine_cfg.get(&(target.machine_id.clone(), cfg.id.clone())),
                             &cfg.cli_type,

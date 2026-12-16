@@ -2,6 +2,9 @@
 //! presence/flock synchronization, and cloud dispatch orchestration.
 
 use crate::DaemonRuntime;
+use crate::mcp_cloud_wake::{
+    BatchCloudWakeCache, ensure_remote_machine_ready_or_wake, is_transient_port_error,
+};
 use crate::mcp_session_orchestration::{
     err_struct, map_port_err, normalize_mcp_server_ids, resolve_agent_config,
 };
@@ -13,8 +16,8 @@ use lody_app::{McpStructuredError, UserId, WorkspaceId};
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck,
     MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus, OperationKind,
-    OperationState, PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle,
-    RoomObserverGeneration, StoredOperationRecord, WorkspaceSecurityMode,
+    OperationState, PortError, PortErrorKind, PortResult, RemoteSyncHandle, RoomObserverGeneration,
+    StoredOperationRecord, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -220,14 +223,6 @@ pub(crate) struct RemoteChatTarget {
     pub(crate) entries: Vec<Value>,
 }
 
-fn is_transient_port_error(err: &PortError) -> bool {
-    err.disposition.is_retryable()
-        || matches!(
-            err.kind(),
-            PortErrorKind::Unavailable | PortErrorKind::Timeout
-        )
-}
-
 fn extract_local_project_id_from_meta(meta: &NormalizedSessionMeta) -> Option<String> {
     if meta.execution_context.get("kind").and_then(Value::as_str) != Some("local") {
         return None;
@@ -239,24 +234,6 @@ fn extract_local_project_id_from_meta(meta: &NormalizedSessionMeta) -> Option<St
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn is_machine_registered_in_meta(
-    data_plane: &Arc<dyn DataPlaneSyncPort>,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> bool {
-    let room_id = format!("machine-{machine_id}");
-    if matches!(
-        data_plane.flock_get_value(workspace_id, &DataPlaneRoom::Meta, &["e", &room_id]),
-        Ok(Some(Value::Bool(true)))
-    ) {
-        return true;
-    }
-    matches!(
-        data_plane.flock_get_value(workspace_id, &DataPlaneRoom::Meta, &["m", &room_id, "id"]),
-        Ok(Some(Value::String(id))) if id.trim() == machine_id
-    )
 }
 
 fn assistant_entry_is_terminal(entry: &Value) -> bool {
@@ -761,37 +738,28 @@ impl DaemonRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_remote_sync_handle_and_machine(
         &self,
         data_plane: &Arc<dyn DataPlaneSyncPort>,
         workspace_id: &WorkspaceId,
         target_machine_id: &str,
         remote_handle: &Arc<dyn RemoteSyncHandle>,
+        requester_uid: &UserId,
+        local_project_id: Option<&str>,
+        wake_cache: Option<&mut BatchCloudWakeCache>,
     ) -> Result<(), McpStructuredError> {
-        if remote_handle.machine_presence(&workspace_id.0, target_machine_id)
-            == RemoteMachinePresence::Offline
-        {
-            return Err(err_struct(
-                "MACHINE_OFFLINE",
-                format!("Target Machine is offline: {target_machine_id}"),
-                true,
-            ));
-        }
-
-        if !is_machine_registered_in_meta(data_plane, workspace_id, target_machine_id) {
-            let rh = Arc::clone(remote_handle);
-            let ws = workspace_id.0.clone();
-            drop(tokio::task::spawn_blocking(move || rh.refresh_workspace_meta(&ws)).await);
-            if !is_machine_registered_in_meta(data_plane, workspace_id, target_machine_id) {
-                return Err(err_struct(
-                    "MACHINE_NOT_FOUND",
-                    format!("Target machine '{target_machine_id}' is not registered in workspace"),
-                    false,
-                ));
-            }
-        }
-
-        Ok(())
+        ensure_remote_machine_ready_or_wake(
+            self.deps.backend.as_ref(),
+            data_plane,
+            workspace_id,
+            requester_uid,
+            target_machine_id,
+            local_project_id,
+            remote_handle,
+            wake_cache,
+        )
+        .await
     }
 
     async fn verify_remote_preconditions(
@@ -800,6 +768,8 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         requester_uid: &UserId,
         target_machine_id: &str,
+        local_project_id: Option<&str>,
+        wake_cache: Option<&mut BatchCloudWakeCache>,
     ) -> Result<Arc<dyn RemoteSyncHandle>, McpStructuredError> {
         if self.deps.backend.is_none() {
             return Err(err_struct(
@@ -822,6 +792,9 @@ impl DaemonRuntime {
             workspace_id,
             target_machine_id,
             &remote_handle,
+            requester_uid,
+            local_project_id,
+            wake_cache,
         )
         .await?;
         Ok(remote_handle)
@@ -939,14 +912,32 @@ impl DaemonRuntime {
         wc_obj: &serde_json::Map<String, Value>,
         agent_cfg_selector: &str,
         req_mcp_server_ids: Option<&[String]>,
+        wake_cache: Option<&mut BatchCloudWakeCache>,
     ) -> Result<RemoteCreateTarget, McpStructuredError> {
+        let wc_kind = wc_obj.get("kind").and_then(Value::as_str).map(str::trim);
+        let hint_local_project_id = (wc_kind == Some("local"))
+            .then(|| {
+                wc_obj
+                    .get("projectId")
+                    .or_else(|| wc_obj.get("localProjectId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
         let remote_handle = self
-            .verify_remote_preconditions(data_plane, workspace_id, requester_uid, target_machine_id)
+            .verify_remote_preconditions(
+                data_plane,
+                workspace_id,
+                requester_uid,
+                target_machine_id,
+                hint_local_project_id,
+                wake_cache,
+            )
             .await?;
         self.sync_remote_machine_flock(&remote_handle, workspace_id, target_machine_id)
             .await?;
 
-        let wc_kind = wc_obj.get("kind").and_then(Value::as_str).map(str::trim);
         let (project_value, local_project_id): (Option<Value>, Option<String>) = match wc_kind {
             Some("chat") => {
                 if wc_obj.get("projectId").is_some_and(|v| !v.is_null())
@@ -1158,6 +1149,7 @@ impl DaemonRuntime {
         target_meta: &NormalizedSessionMeta,
         delivery_mode: &str,
         req_mcp_server_ids: Option<&[String]>,
+        wake_cache: Option<&mut BatchCloudWakeCache>,
     ) -> Result<RemoteChatTarget, McpStructuredError> {
         if delivery_mode == "interrupt" {
             return Err(err_struct(
@@ -1171,11 +1163,17 @@ impl DaemonRuntime {
         let is_roost = target_meta.history_backend.as_deref() == Some("roost");
 
         let target_machine_id = target_meta.machine_id.as_str();
-        let remote_handle = self
-            .verify_remote_preconditions(data_plane, workspace_id, requester_uid, target_machine_id)
-            .await?;
-
         let local_project_id = extract_local_project_id_from_meta(target_meta);
+        let remote_handle = self
+            .verify_remote_preconditions(
+                data_plane,
+                workspace_id,
+                requester_uid,
+                target_machine_id,
+                local_project_id.as_deref(),
+                wake_cache,
+            )
+            .await?;
         self.verify_remote_delegated_access(
             workspace_id,
             requester_uid,
@@ -1433,6 +1431,9 @@ impl DaemonRuntime {
             ws,
             &ctx.expected_machine_id,
             &remote_handle,
+            &requester_uid,
+            local_project_id.as_deref(),
+            None,
         )
         .await?;
 

@@ -152,6 +152,7 @@ impl DaemonRuntime {
                 id: meta.machine_id.clone(),
                 name: meta.machine_id.clone(),
                 owner_user_id: None,
+                host_type: None,
                 protocol_capabilities: json!({}),
             });
         let local_project_id =
@@ -206,7 +207,10 @@ impl DaemonRuntime {
         let all_machines = self.load_workspace_machines(dp.as_ref(), &req.workspace_id)?;
         let mut authorized_machines = Vec::new();
         for m in all_machines {
-            if req.machine_id.is_none() && self.machine_presence_status(&m.id) == "offline" {
+            let status = self.machine_presence_status(&req.workspace_id, &m.id);
+            let auto_wake_cloud =
+                self.is_connected_composition() && m.host_type.as_deref() == Some("cloud");
+            if req.machine_id.is_none() && status == "offline" && !auto_wake_cloud {
                 continue;
             }
             if self.can_access_machine(&req.workspace_id, &requester_uid, &m, None)? {
@@ -253,6 +257,7 @@ impl DaemonRuntime {
                 id: selected_machine_id.clone(),
                 name: selected_machine_id.clone(),
                 owner_user_id: None,
+                host_type: None,
                 protocol_capabilities: json!({}),
             });
 
@@ -260,13 +265,15 @@ impl DaemonRuntime {
             .iter()
             .filter(|m| req.machine_id.is_none() || m.id == selected_machine_id)
             .map(|m| {
-                let status = self.machine_presence_status(&m.id);
+                let status = self.machine_presence_status(&req.workspace_id, &m.id);
+                let availability = self.machine_availability(&req.workspace_id, m);
                 json!({
                     "id": m.id,
                     "name": m.name,
                     "online": status == "online",
                     "onlineStatus": status,
                     "canUse": true,
+                    "availability": availability,
                 })
             })
             .collect();

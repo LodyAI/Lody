@@ -32,6 +32,7 @@ pub mod machine_monitor;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
+mod mcp_cloud_wake;
 mod mcp_mounts;
 mod mcp_remote_dispatch;
 mod mcp_session_orchestration;

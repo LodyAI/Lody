@@ -13,12 +13,12 @@ use lody_core::{
 };
 use lody_ports::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
-    ClockPort, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
-    CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
-    ControlPlanePort, EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
-    MachineAccessCheck, MachineAccessDecision, MachineId, PlatformCapability, PortError,
-    PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
-    SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    ClockPort, CloudMachineWakeDecision, CloudMachineWakeRequest, CloudScheduleAlarmDeleteRequest,
+    CloudScheduleAlarmDeleteResult, CloudScheduleAlarmUpsertRequest,
+    CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, EntitlementPort,
+    EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision,
+    MachineId, PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
+    ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
 };
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -94,6 +94,20 @@ struct ConvexEntitlementReply {
 #[serde(rename_all = "camelCase")]
 struct VerifyPreviewControlResponse {
     user_id: UserId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind")]
+enum ConvexCloudMachineWakeReply {
+    #[serde(rename = "not_cloud_machine")]
+    NotCloudMachine,
+    #[serde(rename = "cloud_machine", rename_all = "camelCase")]
+    CloudMachine {
+        wakeable: bool,
+        wake_scheduled: bool,
+        lifecycle_state: String,
+        power_state: String,
+    },
 }
 
 /// Fetches and validates a [`ServerProfile`] from `/.well-known/lody-configuration`.
@@ -696,6 +710,85 @@ impl AuthAndAccessPort for ConvexControlBackend {
 
     fn has_local_auth_credential(&self) -> Option<bool> {
         Some(self.optional_token().is_some())
+    }
+
+    async fn ensure_cloud_machine_awake(
+        &self,
+        request: &CloudMachineWakeRequest,
+    ) -> PortResult<CloudMachineWakeDecision> {
+        let token = self.require_token()?;
+        let mut args = json!({
+            "cliToken": token,
+            "workspaceId": request.workspace_id.0,
+            "lodyMachineId": request.machine_id.0,
+            "callerObservedOffline": request.caller_observed_offline,
+        });
+        if let Some(requester_user_id) = request
+            .requester_user_id
+            .as_ref()
+            .map(|u| u.0.trim())
+            .filter(|s| !s.is_empty())
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "requesterUserId".to_string(),
+                Value::String(requester_user_id.to_string()),
+            );
+        }
+        if let Some(local_project_id) = request
+            .local_project_id
+            .as_ref()
+            .map(|p| p.0.trim())
+            .filter(|s| !s.is_empty())
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "localProjectId".to_string(),
+                Value::String(local_project_id.to_string()),
+            );
+        }
+
+        let val = match self
+            .current_convex()
+            .call_convex("mutation", "cloudMachines:ensureAwakeForCli", args)
+            .await
+        {
+            Ok(val) => val,
+            Err(err)
+                if err.kind == PortErrorKind::NotFound
+                    || err
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("could not find public function") =>
+            {
+                return Ok(CloudMachineWakeDecision::NotCloudMachine);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let reply: ConvexCloudMachineWakeReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("cloudMachines:ensureAwakeForCli decode: {e}"),
+                e,
+            )
+        })?;
+        Ok(match reply {
+            ConvexCloudMachineWakeReply::NotCloudMachine => {
+                CloudMachineWakeDecision::NotCloudMachine
+            }
+            ConvexCloudMachineWakeReply::CloudMachine {
+                wakeable,
+                wake_scheduled,
+                lifecycle_state,
+                power_state,
+            } => CloudMachineWakeDecision::CloudMachine {
+                wakeable,
+                wake_scheduled,
+                lifecycle_state,
+                power_state,
+            },
+        })
     }
 }
 
@@ -1360,6 +1453,17 @@ impl ControlPlanePort for ControlBackendPortAdapter {
             return Err(PortError::capability_unavailable("managedCloudSchedules"));
         };
         Self::run_sync(convex_backend.delete_cloud_schedule_alarm(request))
+    }
+
+    fn ensure_cloud_machine_awake(
+        &self,
+        request: &CloudMachineWakeRequest,
+    ) -> PortResult<CloudMachineWakeDecision> {
+        Self::run_sync(
+            self.control
+                .auth_and_access()
+                .ensure_cloud_machine_awake(request),
+        )
     }
 }
 
@@ -2222,6 +2326,216 @@ mod tests {
             .await
             .expect("delete alarm");
         assert!(deleted.deleted);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ensure_cloud_machine_awake_contract_and_error_classification() {
+        let recorded_requests: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_for_handler = Arc::clone(&recorded_requests);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        async fn mock_wake_mutation(
+            State(recorded): State<Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            recorded.lock().unwrap().push(body.clone());
+            let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            assert_eq!(path, "cloudMachines:ensureAwakeForCli");
+            let args = body.get("args").cloned().unwrap_or(Value::Null);
+            let machine = args
+                .get("lodyMachineId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match machine {
+                "cm_wakeable" => Json(json!({
+                    "status": "success",
+                    "value": {
+                        "kind": "cloud_machine",
+                        "wakeable": true,
+                        "wakeScheduled": true,
+                        "lifecycleState": "waking",
+                        "powerState": "starting"
+                    }
+                })),
+                "personal_machine" => Json(json!({
+                    "status": "success",
+                    "value": {
+                        "kind": "not_cloud_machine",
+                        "wakeScheduled": false
+                    }
+                })),
+                "legacy_missing_fn" => Json(json!({
+                    "status": "error",
+                    "errorMessage": "Could not find public function for 'cloudMachines:ensureAwakeForCli'"
+                })),
+                "not_found_code" => Json(json!({
+                    "status": "error",
+                    "errorData": { "code": "NOT_FOUND" },
+                    "errorMessage": "function missing"
+                })),
+                "forbidden_not_authorized" => Json(json!({
+                    "status": "error",
+                    "errorData": { "code": "not_authorized" },
+                    "errorMessage": "caller is not authorized to wake machine"
+                })),
+                _ => Json(json!({
+                    "status": "error",
+                    "errorData": { "code": "INTERNAL_ERROR" },
+                    "errorMessage": "unexpected machine"
+                })),
+            }
+        }
+
+        let state_origin = Arc::new(MockConvexState {
+            origin: origin.clone(),
+            expected_token: "cli_tok_wake".to_string(),
+        });
+        let app = Router::new()
+            .route("/.well-known/lody-configuration", get(mock_well_known))
+            .with_state(state_origin)
+            .route("/api/mutation", post(mock_wake_mutation))
+            .with_state(recorded_for_handler);
+
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+            .await
+            .expect("discover profile");
+        let backend = Arc::new(
+            ConvexControlBackend::from_profile(profile, Some("cli_tok_wake".to_string()), clock)
+                .expect("construct backend"),
+        );
+
+        // 1. Full request with optional fields + `cloud_machine` response.
+        let decision = backend
+            .auth_and_access()
+            .ensure_cloud_machine_awake(&CloudMachineWakeRequest {
+                workspace_id: WorkspaceId("ws_wake".to_string()),
+                machine_id: MachineId("cm_wakeable".to_string()),
+                requester_user_id: Some(UserId("usr_req".to_string())),
+                local_project_id: Some(lody_ports::LocalProjectId("proj_1".to_string())),
+                caller_observed_offline: true,
+            })
+            .await
+            .expect("wakeable cloud machine");
+        assert_eq!(
+            decision,
+            CloudMachineWakeDecision::CloudMachine {
+                wakeable: true,
+                wake_scheduled: true,
+                lifecycle_state: "waking".to_string(),
+                power_state: "starting".to_string(),
+            }
+        );
+
+        // 2. Minimal request omitting optional fields + `not_cloud_machine` response.
+        let not_cloud = backend
+            .auth_and_access()
+            .ensure_cloud_machine_awake(&CloudMachineWakeRequest {
+                workspace_id: WorkspaceId("ws_wake".to_string()),
+                machine_id: MachineId("personal_machine".to_string()),
+                requester_user_id: None,
+                local_project_id: None,
+                caller_observed_offline: false,
+            })
+            .await
+            .expect("personal machine");
+        assert_eq!(not_cloud, CloudMachineWakeDecision::NotCloudMachine);
+
+        // 3. Legacy missing-function and NotFound map to NotCloudMachine.
+        let legacy_missing = backend
+            .auth_and_access()
+            .ensure_cloud_machine_awake(&CloudMachineWakeRequest {
+                workspace_id: WorkspaceId("ws_wake".to_string()),
+                machine_id: MachineId("legacy_missing_fn".to_string()),
+                requester_user_id: None,
+                local_project_id: None,
+                caller_observed_offline: true,
+            })
+            .await
+            .expect("legacy missing fn maps to NotCloudMachine");
+        assert_eq!(legacy_missing, CloudMachineWakeDecision::NotCloudMachine);
+
+        let not_found = backend
+            .auth_and_access()
+            .ensure_cloud_machine_awake(&CloudMachineWakeRequest {
+                workspace_id: WorkspaceId("ws_wake".to_string()),
+                machine_id: MachineId("not_found_code".to_string()),
+                requester_user_id: None,
+                local_project_id: None,
+                caller_observed_offline: true,
+            })
+            .await
+            .expect("NOT_FOUND maps to NotCloudMachine");
+        assert_eq!(not_found, CloudMachineWakeDecision::NotCloudMachine);
+
+        // 4. `not_authorized` maps to PortErrorKind::Forbidden.
+        let forbidden_err = backend
+            .auth_and_access()
+            .ensure_cloud_machine_awake(&CloudMachineWakeRequest {
+                workspace_id: WorkspaceId("ws_wake".to_string()),
+                machine_id: MachineId("forbidden_not_authorized".to_string()),
+                requester_user_id: Some(UserId("usr_req".to_string())),
+                local_project_id: None,
+                caller_observed_offline: true,
+            })
+            .await
+            .expect_err("not_authorized must fail with Forbidden");
+        assert_eq!(forbidden_err.kind, PortErrorKind::Forbidden);
+
+        // 5. Synchronous adapter delegation through ControlBackendPortAdapter.
+        let sync_adapter = ControlBackendPortAdapter::new(Arc::clone(&backend));
+        let adapter_decision = tokio::task::spawn_blocking(move || {
+            sync_adapter
+                .control_plane()
+                .ensure_cloud_machine_awake(&CloudMachineWakeRequest {
+                    workspace_id: WorkspaceId("ws_wake".to_string()),
+                    machine_id: MachineId("cm_wakeable".to_string()),
+                    requester_user_id: None,
+                    local_project_id: None,
+                    caller_observed_offline: false,
+                })
+        })
+        .await
+        .unwrap()
+        .expect("sync adapter wake");
+        assert!(matches!(
+            adapter_decision,
+            CloudMachineWakeDecision::CloudMachine { wakeable: true, .. }
+        ));
+
+        let sent = recorded_requests.lock().unwrap().clone();
+        assert_eq!(
+            sent[0]["args"],
+            json!({
+                "cliToken": "cli_tok_wake",
+                "workspaceId": "ws_wake",
+                "lodyMachineId": "cm_wakeable",
+                "requesterUserId": "usr_req",
+                "localProjectId": "proj_1",
+                "callerObservedOffline": true,
+            })
+        );
+        assert_eq!(
+            sent[1]["args"],
+            json!({
+                "cliToken": "cli_tok_wake",
+                "workspaceId": "ws_wake",
+                "lodyMachineId": "personal_machine",
+                "callerObservedOffline": false,
+            })
+        );
+        assert!(sent[1]["args"].get("requesterUserId").is_none());
+        assert!(sent[1]["args"].get("localProjectId").is_none());
 
         server.abort();
     }
