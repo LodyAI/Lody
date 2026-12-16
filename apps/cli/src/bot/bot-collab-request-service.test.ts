@@ -533,10 +533,35 @@ describe('BotCollabRequestService', () => {
       updatedAt: 100,
       revision: 1,
     };
+    const bobPrimaryBotId = derivePrimaryBotId(workspaceId, 'bob');
+    const bobPrimarySessionId = 'sess-bob-primary' as SessionId;
+    const bobPrimaryBot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: bobPrimaryBotId,
+      ownerUserId: 'bob',
+      kind: 'primary',
+      visibility: 'private',
+      name: 'Bob Assistant',
+      activeSessionId: bobPrimarySessionId,
+      machineId: aliceMachine,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    writeWorkspaceBotToFlock(fixture.flock, bobPrimaryBot);
     writeWorkspaceBotToFlock(fixture.flock, bobSpecialistBot);
     writeWorkspaceBotToFlock(fixture.flock, alicePrivateSpecialist);
     writeWorkspaceBotToFlock(fixture.flock, aliceSharedSpecialist);
 
+    fixture.docMetas.set(getSessionRoomId(bobPrimarySessionId), {
+      meta: {
+        id: bobPrimarySessionId,
+        machineId: aliceMachine,
+        userId: 'bob',
+        isArchived: false,
+        bot: { version: 1, botId: bobPrimaryBotId },
+      },
+    });
     const bobChatSessionId = 'sess-bob-ordinary' as SessionId;
     fixture.docMetas.set(getSessionRoomId(bobChatSessionId), {
       meta: {
@@ -560,7 +585,7 @@ describe('BotCollabRequestService', () => {
     const header = await resolveBotMentionsPromptHeader({
       repo: fixture.manager.repo,
       workspaceId,
-      sessionId: bobChatSessionId,
+      sessionId: bobPrimarySessionId,
       requesterUserId: 'bob',
       inputBlocks: [{ type: 'text', text: expandedText }],
       listSessionMetas: async () => [bobMemberTriageSession],
@@ -578,6 +603,22 @@ describe('BotCollabRequestService', () => {
     // Private specialist belonging to another member MUST NOT be disclosed.
     expect(header).not.toContain(alicePrivateSpecialist.id);
     expect(header).not.toContain('Secret Bot');
+
+    // Ordinary (non-Primary-Bot) sessions must NOT inject colleague Bot mentions.
+    const ordinaryHeader = await resolveBotMentionsPromptHeader({
+      repo: fixture.manager.repo,
+      workspaceId,
+      sessionId: bobChatSessionId,
+      requesterUserId: 'bob',
+      inputBlocks: [{ type: 'text', text: expandedText }],
+      listSessionMetas: async () => [bobMemberTriageSession],
+      resolveUserDisplayName: async (uid) => (uid === 'alice' ? 'Alice Wang' : undefined),
+    });
+    expect(ordinaryHeader).toBeDefined();
+    expect(ordinaryHeader).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
+    expect(ordinaryHeader).not.toContain(alicePrimaryBotId);
+    expect(ordinaryHeader).not.toContain(aliceSharedSpecialist.id);
+    expect(ordinaryHeader).not.toContain('lody_bot_request');
 
     // Background trigger / collab_request / channel sessions must never receive <bot_mentions>.
     const triggerSessionId = 'sess-trigger-context' as SessionId;

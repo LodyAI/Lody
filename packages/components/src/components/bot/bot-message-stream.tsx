@@ -2122,7 +2122,7 @@ const botEngineRowOf = (row: BotVirtualRow): EngineRow => {
             turnId,
             itemIndex: content.itemIndex,
             firstItemIndex: content.itemIndex,
-            estimate: 36,
+            estimate: content.notice.name === 'bot_collab_request' ? 116 : 36,
           };
       }
     }
@@ -2627,6 +2627,17 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
             />
           ) : content.kind === 'bot_card' ? (
             <BotProactiveCardRow messageId={row.item.message.id} entry={content.entry} />
+          ) : content.notice.name === 'bot_collab_request' && content.notice.meta ? (
+            <div {...stylex.props(styles.avatarAlignedSlot)}>
+              <BotCollabRequestCard meta={content.notice.meta as BotCollabRequestNoticeMeta} />
+            </div>
+          ) : content.notice.name === 'bot_trigger_receipt' && content.notice.meta ? (
+            <BotTriggerReceiptRow
+              meta={content.notice.meta as BotTriggerReceiptMeta}
+              turnId={row.item.message.id}
+              onOpenTask={coordinator?.openTask}
+              onNavigateSession={onNavigateSession}
+            />
           ) : (
             <SystemNoticeView
               notice={content.notice}

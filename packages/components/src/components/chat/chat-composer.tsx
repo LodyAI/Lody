@@ -740,6 +740,9 @@ export interface ChatComposerProps {
   skillAgent?: SkillMentionAgent;
   /** Dropped from the `@session:` category — a session never references itself. */
   currentSessionId?: string | null;
+  /** Only the user's Primary Bot composer enables `@` mentions for other Bots. */
+  allowBotMentions?: boolean;
+  excludeBotId?: import('@lody/shared').BotId | null;
   promptId?: string;
   promptValue: string;
   onPromptChange: (value: string) => void;
@@ -889,6 +892,8 @@ export function ChatComposer({
   commandsEnabled = true,
   skillAgent,
   currentSessionId,
+  allowBotMentions = false,
+  excludeBotId = null,
   promptId,
   promptValue,
   onPromptChange,
@@ -1159,6 +1164,8 @@ export function ChatComposer({
     skillAgent,
     promptValue,
     currentSessionId,
+    allowBotMentions,
+    excludeBotId,
   });
   // Drop stale ranges when the draft identity changes (session swap / remount).
   useEffect(() => {
@@ -2039,6 +2046,8 @@ export function ChatComposer({
                   commandsEnabled={commandsEnabled}
                   skillAgent={skillAgent}
                   currentSessionId={currentSessionId}
+                  allowBotMentions={allowBotMentions}
+                  excludeBotId={excludeBotId}
                   value={promptValue}
                   {...promptInputProps}
                   externalMentions={pastedTextMentions}
@@ -2235,6 +2244,8 @@ export function ChatComposer({
               commandsEnabled={commandsEnabled}
               skillAgent={skillAgent}
               currentSessionId={currentSessionId}
+              allowBotMentions={allowBotMentions}
+              excludeBotId={excludeBotId}
               value={promptValue}
               {...promptInputProps}
               externalMentions={pastedTextMentions}

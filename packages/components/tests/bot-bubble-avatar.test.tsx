@@ -12,7 +12,14 @@ import {
   seedBotAvatarStreamSnapshot,
 } from '../src/components/bot/bot-avatar-mood';
 import { BotBubbleAvatar, loadBotAvatarMoodData } from '../src/components/bot/bot-bubble-avatar';
-import type { AgentConfigMeta, MachineId, SessionHistory, SessionId } from '@lody/shared';
+import type {
+  AgentConfigMeta,
+  BotCollabRequestDoc,
+  BotId,
+  MachineId,
+  SessionHistory,
+  SessionId,
+} from '@lody/shared';
 import { BotOnboardingView } from '../src/components/bot/bot-onboarding';
 import { BotConversationEmptyState } from '../src/components/bot/bot-conversation-empty-state';
 import { BotSessionTopBar, BotSidebarAvatar } from '../src/components/bot/lody-bot-icon';
@@ -1840,5 +1847,91 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
     });
     expect(container!.querySelector('[data-bot-topbar-owner]')?.textContent).toBe('来自 Alice');
     expect(container!.querySelector('[data-bot-topbar-settings]')).toBeNull();
+  });
+
+  it('renders outgoing colleague Bot collaboration cards with live status, reply preview, cancel, and jump-to-message in BotTaskBoardView', async () => {
+    await initI18n('zh_CN');
+    const cancelled: string[] = [];
+    const jumped: string[] = [];
+    const pendingReq: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-pending-1',
+      toBotId: 'bot:primary:ws:alice' as BotId,
+      toOwnerUserId: 'alice',
+      toBotName: 'Alice Bot',
+      fromUserId: 'leon',
+      fromSessionId: 'sess-leon' as SessionId,
+      prompt: '确认下今天 iOS 版本的发布时间',
+      status: 'pending',
+      createdAt: Date.now() - 60_000,
+      updatedAt: Date.now() - 60_000,
+    };
+    const completedReq: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-done-2',
+      toBotId: 'bot:primary:ws:bob' as BotId,
+      toOwnerUserId: 'bob',
+      toBotName: 'Bob Bot',
+      fromUserId: 'leon',
+      fromSessionId: 'sess-leon' as SessionId,
+      prompt: '后端 PR 合并了吗？',
+      status: 'completed',
+      replyText: '已经合入 main 分支，CI 全绿。',
+      createdAt: Date.now() - 120_000,
+      completedAt: Date.now() - 30_000,
+      updatedAt: Date.now() - 30_000,
+    };
+
+    await act(async () => {
+      root!.render(
+        React.createElement(BotTaskBoardView, {
+          board: { needsYou: [], working: [], review: [], accepted: [] },
+          outgoingCollabRequests: [
+            {
+              request: pendingReq,
+              targetOwnerName: 'Alice',
+              targetAvatarUrl: null,
+              visibleStatus: 'pending',
+            },
+            {
+              request: completedReq,
+              targetOwnerName: 'Bob',
+              targetAvatarUrl: null,
+              visibleStatus: 'completed',
+            },
+          ],
+          onCancelCollabRequest: (req) => {
+            cancelled.push(req.id);
+          },
+          onJumpToCollabRequest: (id) => {
+            jumped.push(id);
+          },
+          getSessionHref: (id) => `#${id}`,
+          onOpenSession: () => undefined,
+        })
+      );
+    });
+
+    const collabSection = container!.querySelector('[data-bot-task-board-collab]');
+    expect(collabSection).not.toBeNull();
+    expect(collabSection!.textContent).toContain('跨成员协作');
+    expect(collabSection!.textContent).toContain('等待对方同意');
+    expect(collabSection!.textContent).toContain('确认下今天 iOS 版本的发布时间');
+    expect(collabSection!.textContent).toContain('已经合入 main 分支，CI 全绿。');
+
+    const pendingCard = container!.querySelector('[data-bot-task-board-collab-id="req-pending-1"]');
+    expect(pendingCard?.getAttribute('data-bot-task-board-collab-status')).toBe('pending');
+    const pendingButtons = Array.from(pendingCard!.querySelectorAll<HTMLButtonElement>('button'));
+    const cancelBtn = pendingButtons.find((btn) => btn.textContent?.includes('撤回'));
+    const jumpBtn = pendingButtons.find((btn) => btn.textContent?.includes('定位原文'));
+    expect(cancelBtn).not.toBeNull();
+    expect(jumpBtn).not.toBeNull();
+
+    await act(async () => {
+      cancelBtn!.click();
+      jumpBtn!.click();
+    });
+    expect(cancelled).toEqual(['req-pending-1']);
+    expect(jumped).toEqual(['req-pending-1']);
   });
 });

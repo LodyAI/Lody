@@ -4,6 +4,7 @@ import { currentWorkspaceIdAtom } from '@/atoms';
 import {
   applyTextRewrites,
   MESSAGE_TEXT_SPAN_KINDS,
+  type BotId,
   type MessageTextSpan,
   type MessageTextSpanKind,
   type TextRewrite,
@@ -183,15 +184,19 @@ export function useMentionPromptExpansion({
   promptValue,
   /** Dropped from session-mention title lookup so a session cannot cite itself. */
   currentSessionId,
+  allowBotMentions = false,
+  excludeBotId = null,
 }: MentionPromptExpansionInput & {
   currentSessionId?: string | null;
+  allowBotMentions?: boolean;
+  excludeBotId?: BotId | null;
 }): MentionPromptExpansion {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? undefined;
   const skillRewrites = useSkillMentionRewrites(source, skillAgent, promptValue);
   // Same owner as the composer menu, by module: both read the shared catalog
   // room, so the list the user picked from is the list this authorizes against.
   const agentRoleItems = useAgentRoleMentionItems();
-  const botItems = useBotMentionItems();
+  const botItems = useBotMentionItems({ enabled: allowBotMentions, excludeBotId });
   const sessionItems = useSessionMentionItems(currentSessionId);
 
   const getRewrites = React.useCallback(

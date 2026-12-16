@@ -13,7 +13,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
-import { readWorkspaceBotByIdFromRepo } from './bot-catalog';
+import { readWorkspaceBotByIdFromRepo, resolveSessionBotIdFromRepo } from './bot-catalog';
 
 const MAX_MENTIONED_BOTS = 8;
 const BOT_MENTION_TOKEN_RE = /\[Bot:\s*([^\]]+?)\s*\(botId:\s*([^\s)]+)\)\]/g;
@@ -117,6 +117,20 @@ export async function resolveBotMentionsPromptHeader(args: {
     return undefined;
   }
 
+  const callerBotId = await resolveSessionBotIdFromRepo(repo, workspaceId, ownMeta).catch(
+    () => null
+  );
+  const callerBot = callerBotId
+    ? await readWorkspaceBotByIdFromRepo(repo, workspaceId, callerBotId).catch(() => null)
+    : null;
+  const isOwnPrimaryBot = Boolean(
+    callerBot &&
+    !callerBot.isArchived &&
+    callerBot.kind === 'primary' &&
+    callerBot.ownerUserId === normalizedRequester &&
+    verifyWorkspaceBotOwnership(callerBot, workspaceId)
+  );
+
   let cachedSessionMetas: readonly SessionMeta[] | undefined;
   const getSessionMetas = async (): Promise<readonly SessionMeta[]> => {
     if (!listSessionMetas) return [];
@@ -150,6 +164,10 @@ export async function resolveBotMentionsPromptHeader(args: {
           `- [Bot: ${displayLabel} (botId: ${bot.id})] — Your ${kindLabel}${descPart} (sessionId: "${bot.activeSessionId}"). Reach via \`lody_session_chat\` with \`sessionId: "${bot.activeSessionId}"\`.`
         );
       }
+      continue;
+    }
+
+    if (!isOwnPrimaryBot) {
       continue;
     }
 

@@ -109,12 +109,29 @@ export const selectBotMentionCandidates = (
       [item.slug, item.label, item.bot.name, item.ownerName].filter((s): s is string => Boolean(s)),
   });
 
-export function useBotMentionItems(excludeBotId?: BotId | null): BotMentionItem[] {
+const EMPTY_BOT_MENTION_ITEMS: BotMentionItem[] = [];
+
+export function useBotMentionItems(
+  options?:
+    | BotId
+    | null
+    | {
+        readonly enabled?: boolean;
+        readonly excludeBotId?: BotId | null;
+      }
+): BotMentionItem[] {
   const { allBots } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
+  const enabled =
+    typeof options === 'object' && options !== null ? (options.enabled ?? true) : true;
+  const excludeBotId =
+    typeof options === 'object' && options !== null
+      ? (options.excludeBotId ?? null)
+      : (options ?? null);
 
   return React.useMemo(() => {
+    if (!enabled) return EMPTY_BOT_MENTION_ITEMS;
     const memberNameByUserId = new Map<string, string>();
     for (const member of members) {
       const display =
@@ -124,7 +141,7 @@ export function useBotMentionItems(excludeBotId?: BotId | null): BotMentionItem[
       }
     }
     return buildBotMentionItems(allBots, currentUserId, memberNameByUserId, { excludeBotId });
-  }, [allBots, currentUserId, excludeBotId, members]);
+  }, [allBots, currentUserId, enabled, excludeBotId, members]);
 }
 
 export const buildBotMentionPrompt = (bot: { id: BotId; name: string }, label: string): string => {

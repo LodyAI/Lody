@@ -7861,7 +7861,7 @@ export function buildSessionToolServer(
     }
   }
 
-  if (!isCollabRequestReadOnly && botToolsMode !== 'trigger' && botToolsMode !== 'channel') {
+  if (botToolsMode === 'full') {
     registerSessionTool(
       BOT_REQUEST_TOOL_NAME,
       {
@@ -7900,7 +7900,30 @@ export function buildSessionToolServer(
             botContextKind === 'channel'
           ) {
             throw new Error(
-              `${BOT_REQUEST_TOOL_NAME} is only available in interactive conversations`
+              `${BOT_REQUEST_TOOL_NAME} is only available in your Primary Bot conversation`
+            );
+          }
+          const callerBotId = await resolveSessionBotIdFromRepo(
+            daemon.manager.repo,
+            daemon.workspaceId,
+            meta
+          );
+          const callerBot = callerBotId
+            ? await readWorkspaceBotByIdFromRepo(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                callerBotId
+              )
+            : null;
+          if (
+            !callerBot ||
+            callerBot.isArchived ||
+            callerBot.kind !== 'primary' ||
+            callerBot.ownerUserId !== requesterUserId ||
+            !verifyWorkspaceBotOwnership(callerBot, daemon.workspaceId)
+          ) {
+            throw new Error(
+              `${BOT_REQUEST_TOOL_NAME} is only available in your Primary Bot conversation`
             );
           }
 
@@ -7931,11 +7954,7 @@ export function buildSessionToolServer(
 
             const now = getServerNow();
             const requestId = `req_${randomUUID()}`;
-            const fromBotId = await resolveSessionBotIdFromRepo(
-              daemon.manager.repo,
-              daemon.workspaceId,
-              meta
-            );
+            const fromBotId = callerBot.id;
 
             let sessionBackend: Awaited<ReturnType<typeof createSessionBackend>> | undefined;
             let fromUserName: string | undefined;

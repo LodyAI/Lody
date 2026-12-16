@@ -1185,19 +1185,28 @@ export const BotChatSurface = memo(
       ]
     );
 
+    const isOwnPrimaryBot = Boolean(
+      bot &&
+      bot.kind === 'primary' &&
+      pendingSenderUserId &&
+      bot.ownerUserId === pendingSenderUserId
+    );
+
     const handleSendMessage = useCallback(
       async (
         inputBlocks: SessionInputBlock[],
         agentRole: SessionTurnAgentRoleSelection,
         options?: SessionSendMessageOptions
       ): Promise<boolean> => {
-        const directCollabMatch = extractDirectColleagueBotRequest({
-          inputBlocks,
-          hasAttachments: Boolean(options?.attachments?.length),
-          bots: workspaceBots,
-          currentUserId: pendingSenderUserId,
-          workspaceId,
-        });
+        const directCollabMatch = isOwnPrimaryBot
+          ? extractDirectColleagueBotRequest({
+              inputBlocks,
+              hasAttachments: Boolean(options?.attachments?.length),
+              bots: workspaceBots,
+              currentUserId: pendingSenderUserId,
+              workspaceId,
+            })
+          : null;
         if (directCollabMatch && runtime && pendingSenderUserId) {
           try {
             const toOwnerName = resolveWorkspaceMemberDisplayName(
@@ -1255,6 +1264,7 @@ export const BotChatSurface = memo(
         bot?.id,
         currentUser,
         dispatchInputBlocks,
+        isOwnPrimaryBot,
         mcpSelection,
         pendingSender,
         pendingSenderUserId,
@@ -1497,6 +1507,8 @@ export const BotChatSurface = memo(
                 <SessionChatInputArea
                   ref={inputAreaRef}
                   session={session}
+                  allowBotMentions={isOwnPrimaryBot}
+                  excludeBotId={bot?.id ?? null}
                   isVisible={isVisible}
                   sessionLocalProjectRootPath={null}
                   isMachineRemoved={isMachineRemoved}

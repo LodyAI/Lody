@@ -3,6 +3,7 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { Button } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
 import {
   canManageWorkspaceBot,
@@ -10,10 +11,12 @@ import {
   getServerNow,
   LODY_PRESENCE_TTL_MS,
   readSessionBotId,
+  type BotCollabRequestDoc,
   type SessionId,
   type SessionPullRequestView,
   type SessionStatus,
 } from '@lody/shared';
+import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
   useBotProfileForSession,
   useWorkspaceBotById,
@@ -21,6 +24,10 @@ import {
   useWorkspaceBotWorkItemActions,
   useWorkspaceBotWorkItems,
 } from '@/hooks/use-workspace-bots-catalog';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
 import {
@@ -29,6 +36,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  CornerDownRight,
   ExternalLink,
   FolderOpen,
   GitBranch,
@@ -36,6 +45,7 @@ import {
   Play,
   Sparkles,
   Users,
+  XCircle,
 } from 'lucide-react';
 import { memo, useCallback, useMemo, useState, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -64,6 +74,9 @@ import {
 import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
 
 const WARNING_RING = `color-mix(in oklab, transparent, ${colors.warning} 22%)`;
+const WARNING_FILM = `color-mix(in oklab, transparent, ${colors.warning} 12%)`;
+const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
+const DANGER_FILM = `color-mix(in oklab, transparent, ${colors.destructive} 12%)`;
 const SUCCESS_FILM = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
 const CARD_HOVER = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.label} 2.5%)`;
 const WIDE = '@container board (min-width: 560px)';
@@ -156,6 +169,113 @@ const styles = stylex.create({
   },
   headingChevron: { flexShrink: 0, color: colors.tertiaryLabel },
   cardStack: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
+  collabCard: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingBlock: 10,
+    paddingInline: space[3],
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    minWidth: 0,
+  },
+  collabHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minWidth: 0,
+  },
+  collabTitleGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+    flex: 1,
+  },
+  collabAvatar: {
+    width: 20,
+    height: 20,
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: colors.secondaryBackground,
+    objectFit: 'contain',
+  },
+  collabAvatarCover: {
+    objectFit: 'cover',
+  },
+  collabTitle: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 600,
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  collabBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 7,
+    borderRadius: radius.full,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    flexShrink: 0,
+  },
+  collabBadgePending: { backgroundColor: WARNING_FILM, color: colors.warning },
+  collabBadgeRunning: { backgroundColor: ACCENT_FILM, color: colors.accent },
+  collabBadgeCompleted: { backgroundColor: SUCCESS_FILM, color: colors.success },
+  collabBadgeRejected: { backgroundColor: DANGER_FILM, color: colors.destructive },
+  collabBadgeMuted: { backgroundColor: colors.secondaryBackground, color: colors.secondaryLabel },
+  collabPrompt: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    display: '-webkit-box',
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: 'vertical',
+    overflowWrap: 'anywhere',
+  },
+  collabReplyPreview: {
+    paddingBlock: 6,
+    paddingInline: 8,
+    borderRadius: radius.small,
+    backgroundColor: colors.secondaryBackground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.label,
+    overflow: 'hidden',
+    display: '-webkit-box',
+    WebkitLineClamp: 3,
+    WebkitBoxOrient: 'vertical',
+    overflowWrap: 'anywhere',
+  },
+  collabFooter: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minWidth: 0,
+  },
+  collabTime: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  collabFooterActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
   emptyState: {
     display: 'flex',
     flexDirection: 'column',
@@ -702,11 +822,21 @@ export function useBotTasksData(
   }, [board]);
 }
 
+export interface BotTaskBoardCollabItem {
+  readonly request: BotCollabRequestDoc;
+  readonly targetOwnerName: string;
+  readonly targetAvatarUrl: string | null;
+  readonly visibleStatus: 'pending' | 'running' | 'completed' | 'rejected' | 'failed' | 'cancelled';
+}
+
+const MAX_BOARD_COLLAB_REQUESTS = 20;
+
 /** Right-side Task Card board for the workspace Bot. */
 export function BotTaskBoard({
   coordinatorSessionId,
   onOpenSession,
   onOpenPr,
+  onJumpToMessage,
   onSendCoordinatorPrompt,
   onPrefillCoordinatorPrompt,
   hideTitle = false,
@@ -714,14 +844,20 @@ export function BotTaskBoard({
   coordinatorSessionId: string | null;
   onOpenSession?: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  onJumpToMessage?: (turnId: string) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
   onPrefillCoordinatorPrompt?: (prompt: string) => void;
   hideTitle?: boolean;
 }) {
+  const { t } = useTranslation();
   const router = useRouter();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const { currentUserId } = useMySessionScope();
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { primaryBot } = useWorkspaceBotsCatalog();
+  const { allBots, primaryBot } = useWorkspaceBotsCatalog();
+  const { botRequestsByBotId } = useWorkspaceCatalog();
+  const { members } = useWorkspaceMembers();
   const botSession = useMemo(
     () =>
       (coordinatorSessionId
@@ -737,6 +873,67 @@ export function BotTaskBoard({
   const board = useBotTaskBoardData(coordinatorSessionId);
   const acceptTasks = useAcceptBotTasks();
   const completeStandalone = useCompleteStandaloneWorkItem(coordinatorSessionId);
+
+  const isOwnPrimaryBot = Boolean(
+    primaryBot &&
+    botSession &&
+    botSession.id === primaryBot.activeSessionId &&
+    currentUserId &&
+    canManageWorkspaceBot(primaryBot, currentUserId)
+  );
+
+  const outgoingCollabRequests = useMemo<BotTaskBoardCollabItem[]>(() => {
+    if (!isOwnPrimaryBot || !currentUserId || !botRequestsByBotId) return [];
+    const botsById = new Map(allBots.map((item) => [item.id, item] as const));
+    const collected: BotTaskBoardCollabItem[] = [];
+    for (const reqMap of Object.values(botRequestsByBotId)) {
+      for (const req of Object.values(reqMap)) {
+        if (req.fromUserId !== currentUserId) continue;
+        const targetBot = botsById.get(req.toBotId);
+        const targetOwnerName =
+          resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
+          req.toOwnerName?.trim() ||
+          targetBot?.name ||
+          req.toBotName;
+        const visibleStatus = req.status === 'draft_ready' ? 'running' : req.status;
+        collected.push({
+          request: req,
+          targetOwnerName,
+          targetAvatarUrl: targetBot?.avatarUrl ?? null,
+          visibleStatus,
+        });
+      }
+    }
+    const rank = (status: BotTaskBoardCollabItem['visibleStatus']) =>
+      status === 'pending' || status === 'running' ? 0 : 1;
+    collected.sort(
+      (a, b) =>
+        rank(a.visibleStatus) - rank(b.visibleStatus) ||
+        (b.request.updatedAt || b.request.createdAt) - (a.request.updatedAt || a.request.createdAt)
+    );
+    return collected.slice(0, MAX_BOARD_COLLAB_REQUESTS);
+  }, [allBots, botRequestsByBotId, currentUserId, isOwnPrimaryBot, members]);
+
+  const handleCancelCollabRequest = useCallback(
+    async (request: BotCollabRequestDoc) => {
+      if (!runtime || request.status !== 'pending') return;
+      try {
+        const now = Date.now();
+        await writeWorkspaceBotCollabRequest(runtime, {
+          ...request,
+          status: 'cancelled',
+          completedAt: now,
+          updatedAt: now,
+        });
+      } catch (error) {
+        toast.error(
+          t('bot.collab.cancelFailed', 'Failed to cancel request'),
+          error instanceof Error ? { description: error.message } : undefined
+        );
+      }
+    },
+    [runtime, t]
+  );
 
   const handleOpen = useCallback(
     (sessionId: string) => {
@@ -766,6 +963,13 @@ export function BotTaskBoard({
     <BotTaskBoardView
       board={board}
       botName={botDisplayName}
+      outgoingCollabRequests={outgoingCollabRequests}
+      onCancelCollabRequest={runtime ? handleCancelCollabRequest : undefined}
+      onJumpToCollabRequest={
+        onJumpToMessage
+          ? (requestId) => onJumpToMessage(`bot_collab_request:${requestId}`)
+          : undefined
+      }
       getSessionHref={getSessionHref}
       onOpenSession={handleOpen}
       onOpenPr={onOpenPr}
@@ -782,6 +986,9 @@ export function BotTaskBoard({
 export function BotTaskBoardView({
   board,
   botName = DEFAULT_BOT_NAME,
+  outgoingCollabRequests = [],
+  onCancelCollabRequest,
+  onJumpToCollabRequest,
   getSessionHref,
   onOpenSession,
   onOpenPr,
@@ -793,6 +1000,9 @@ export function BotTaskBoardView({
 }: {
   board: BotTaskBoardData;
   botName?: string;
+  outgoingCollabRequests?: readonly BotTaskBoardCollabItem[];
+  onCancelCollabRequest?: (request: BotCollabRequestDoc) => Promise<void> | void;
+  onJumpToCollabRequest?: (requestId: string) => void;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
@@ -805,14 +1015,23 @@ export function BotTaskBoardView({
   hideTitle?: boolean;
 }) {
   const { t } = useTranslation();
+  const nowMs = useStableNow();
   const [collapsedByBucket, setCollapsedByBucket] =
     useState<Record<BotTaskBoardBucket, boolean>>(DEFAULT_COLLAPSED_BUCKETS);
+  const [cancellingCollabId, setCancellingCollabId] = useState<string | null>(null);
   const toggleBucket = useCallback((bucket: BotTaskBoardBucket) => {
     setCollapsedByBucket((current) => ({ ...current, [bucket]: !current[bucket] }));
   }, []);
 
   const totalCount =
-    board.needsYou.length + board.working.length + board.review.length + board.accepted.length;
+    board.needsYou.length +
+    board.working.length +
+    board.review.length +
+    board.accepted.length +
+    outgoingCollabRequests.length;
+  const activeCollabCount = outgoingCollabRequests.filter(
+    (item) => item.visibleStatus === 'pending' || item.visibleStatus === 'running'
+  ).length;
 
   return (
     <aside {...stylex.props(styles.column)} data-testid="bot-task-board">
@@ -833,6 +1052,12 @@ export function BotTaskBoardView({
         </div>
       ) : (
         <div {...stylex.props(styles.summaryStrip)} aria-hidden="true">
+          {activeCollabCount > 0 ? (
+            <span {...stylex.props(styles.summaryItem)}>
+              <span {...stylex.props(styles.summaryDot, styles.dotAccent)} />
+              {t('bot.collab.boardSectionTitle', 'Colleague requests')} {activeCollabCount}
+            </span>
+          ) : null}
           {BOT_TASK_BOARD_BUCKETS.map((bucket) => {
             const count = board[bucket].length;
             if (count === 0) return null;
@@ -846,6 +1071,136 @@ export function BotTaskBoardView({
           })}
         </div>
       )}
+
+      {outgoingCollabRequests.length > 0 ? (
+        <section {...stylex.props(styles.section)} data-bot-task-board-collab="">
+          <div {...stylex.props(styles.headingRow)}>
+            <h3 {...stylex.props(styles.heading)}>
+              <span>{t('bot.collab.boardSectionTitle', 'Colleague requests')}</span>
+              <span {...stylex.props(styles.headingCount)}>{outgoingCollabRequests.length}</span>
+            </h3>
+          </div>
+          <div {...stylex.props(styles.cardStack)}>
+            {outgoingCollabRequests.map((item) => {
+              const { request, targetOwnerName, targetAvatarUrl, visibleStatus } = item;
+              const ts = request.updatedAt || request.createdAt;
+              const relTime = formatCompactRelativeTime(ts, nowMs);
+              const isCancelling = cancellingCollabId === request.id;
+              return (
+                <div
+                  key={request.id}
+                  data-bot-task-board-collab-id={request.id}
+                  data-bot-task-board-collab-status={visibleStatus}
+                  {...stylex.props(styles.collabCard)}
+                >
+                  <div {...stylex.props(styles.collabHeader)}>
+                    <div {...stylex.props(styles.collabTitleGroup)}>
+                      <img
+                        src={targetAvatarUrl || coordinatorIdleAvatarUrl}
+                        alt=""
+                        width={20}
+                        height={20}
+                        draggable={false}
+                        {...stylex.props(
+                          styles.collabAvatar,
+                          Boolean(targetAvatarUrl) && styles.collabAvatarCover
+                        )}
+                      />
+                      <span {...stylex.props(styles.collabTitle)}>
+                        {t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
+                          name: targetOwnerName,
+                        })}
+                      </span>
+                    </div>
+                    {visibleStatus === 'pending' ? (
+                      <span {...stylex.props(styles.collabBadge, styles.collabBadgePending)}>
+                        <Clock size={11} aria-hidden="true" />
+                        {t('bot.collab.statusPending', 'Waiting for approval')}
+                      </span>
+                    ) : visibleStatus === 'running' ? (
+                      <span {...stylex.props(styles.collabBadge, styles.collabBadgeRunning)}>
+                        <Spinner size="small" />
+                        {t('bot.collab.statusRunning', 'Approved · Processing')}
+                      </span>
+                    ) : visibleStatus === 'completed' ? (
+                      <span {...stylex.props(styles.collabBadge, styles.collabBadgeCompleted)}>
+                        <CheckCircle2 size={11} aria-hidden="true" />
+                        {t('bot.collab.statusCompleted', 'Replied')}
+                      </span>
+                    ) : visibleStatus === 'rejected' ? (
+                      <span {...stylex.props(styles.collabBadge, styles.collabBadgeRejected)}>
+                        <XCircle size={11} aria-hidden="true" />
+                        {t('bot.collab.statusRejected', 'Declined')}
+                      </span>
+                    ) : visibleStatus === 'failed' ? (
+                      <span {...stylex.props(styles.collabBadge, styles.collabBadgeRejected)}>
+                        <AlertCircle size={11} aria-hidden="true" />
+                        {t('bot.collab.statusFailed', 'Failed')}
+                      </span>
+                    ) : (
+                      <span {...stylex.props(styles.collabBadge, styles.collabBadgeMuted)}>
+                        {t('bot.collab.statusCancelled', 'Cancelled')}
+                      </span>
+                    )}
+                  </div>
+
+                  <div {...stylex.props(styles.collabPrompt)}>{request.prompt}</div>
+
+                  {visibleStatus === 'completed' && request.replyText ? (
+                    <div {...stylex.props(styles.collabReplyPreview)}>{request.replyText}</div>
+                  ) : visibleStatus === 'rejected' ? (
+                    <div {...stylex.props(styles.collabReplyPreview)}>
+                      {request.rejectionReason
+                        ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
+                            name: targetOwnerName,
+                            reason: request.rejectionReason,
+                          })
+                        : t(
+                            'bot.collab.rejectedDefault',
+                            '{{name}} declined this request. Their assistant did not run or read any private data.',
+                            { name: targetOwnerName }
+                          )}
+                    </div>
+                  ) : visibleStatus === 'failed' && request.error ? (
+                    <div {...stylex.props(styles.collabReplyPreview)}>{request.error}</div>
+                  ) : null}
+
+                  <div {...stylex.props(styles.collabFooter)}>
+                    <span {...stylex.props(styles.collabTime)}>{relTime}</span>
+                    <div {...stylex.props(styles.collabFooterActions)}>
+                      {visibleStatus === 'pending' && onCancelCollabRequest ? (
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          disabled={isCancelling}
+                          onClick={() => {
+                            setCancellingCollabId(request.id);
+                            Promise.resolve(onCancelCollabRequest(request)).finally(() => {
+                              setCancellingCollabId((prev) => (prev === request.id ? null : prev));
+                            });
+                          }}
+                        >
+                          {t('bot.collab.cancelAction', 'Cancel')}
+                        </Button>
+                      ) : null}
+                      {onJumpToCollabRequest ? (
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          onClick={() => onJumpToCollabRequest(request.id)}
+                        >
+                          <CornerDownRight size={12} aria-hidden="true" />
+                          {t('bot.needsYouIsland.jumpToMessage', 'Jump to message')}
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       {BOT_TASK_BOARD_BUCKETS.map((bucket) => {
         const rows = board[bucket];

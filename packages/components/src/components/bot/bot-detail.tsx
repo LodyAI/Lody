@@ -1137,6 +1137,7 @@ export function BotDetail({ botId }: BotDetailProps) {
           onOpenPr={(ownerId, pr) => {
             handleOpenOwnedPrTab(ownerId as SessionId, pr);
           }}
+          onJumpToMessage={(turnId) => botChatRef.current?.scrollToMessage(turnId)}
           onSendCoordinatorPrompt={handleSendTaskCardPrompt}
           onPrefillCoordinatorPrompt={handlePrefillTaskCardPrompt}
           hideTitle

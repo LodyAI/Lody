@@ -907,6 +907,9 @@ export interface CombinedMentionTextareaProps
   /** Draft attachments offered as inline `@` mentions when inline-attachments is active. */
   attachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
+  /** Only the user's own Primary Bot composer exposes `@` Bot mentions. */
+  allowBotMentions?: boolean;
+  excludeBotId?: import('@lody/shared').BotId | null;
 }
 
 export const CombinedMentionTextarea = React.forwardRef<
@@ -947,6 +950,8 @@ export const CombinedMentionTextarea = React.forwardRef<
       mentionActionsRef,
       attachmentMentionItems,
       pinAttachmentsOnRoot = true,
+      allowBotMentions = false,
+      excludeBotId = null,
       className,
       xstyle,
       focusRing,
@@ -1045,7 +1050,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const agentRoleItems = useAgentRoleMentionItems(
       (skillAgent?.machineId as MachineId | undefined) ?? null
     );
-    const botItems = useBotMentionItems();
+    const botItems = useBotMentionItems({ enabled: allowBotMentions, excludeBotId });
     // A committed range carries only the Role id, so the caller's chip resolver
     // cannot reach the Role's emoji on its own. The composer already owns the
     // mentionable list, so it upgrades the glyph on the way through.

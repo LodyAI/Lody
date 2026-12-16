@@ -3090,9 +3090,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       expect(ordinaryTools).not.toContain('lody_bot_set_status');
       expect(ordinaryTools).not.toContain('lody_bot_react');
       expect(ordinaryTools).not.toContain('lody_bot_work_item');
-      expect(ordinaryTools).toContain('lody_bot_request');
+      expect(ordinaryTools).not.toContain('lody_bot_request');
 
       const coordinatorTools = (await coordinatorClient.listTools()).tools;
+      expect(coordinatorTools.map((tool) => tool.name)).toContain('lody_bot_request');
       const sendTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_send_message');
       const statusTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_set_status');
       const reactTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_react');
@@ -3123,7 +3124,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         expect(memberToolNames).toContain('lody_bot_set_status');
         expect(memberToolNames).toContain('lody_bot_react');
         expect(memberToolNames).toContain('lody_bot_work_item');
-        expect(memberToolNames).toContain('lody_bot_request');
+        expect(memberToolNames).not.toContain('lody_bot_request');
         expect(memberToolNames).not.toContain('lody_bot_trigger');
       } finally {
         await memberClient.close();
@@ -5225,7 +5226,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       prompt: 'Can you confirm the release date?',
     });
 
-    // Ordinary interactive sessions can also send colleague Bot requests, while trigger contexts remain blocked.
+    // Cross-member colleague Bot requests are restricted to the user's own Primary Bot;
+    // ordinary sessions and background trigger contexts must be rejected.
     const ordinarySessionId = 'sess-ordinary-interactive' as SessionId;
     await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {
       id: ordinarySessionId,
@@ -5242,7 +5244,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         prompt: 'Asked from an ordinary coding session',
       })
     );
-    expect(ordinarySendRes.isError, JSON.stringify(ordinarySendRes.content)).not.toBe(true);
+    expect(ordinarySendRes.isError).toBe(true);
 
     const triggerSessionId = 'sess-trigger-bg' as SessionId;
     await manager.repo.upsertDocMeta(getSessionRoomId(triggerSessionId), {

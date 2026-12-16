@@ -903,6 +903,9 @@ export interface SessionChatInputAreaProps {
   replyTo?: BotReplyRef | null;
   /** Called after an immediate send carrying `replyTo` is accepted. */
   onReplySubmitted?: (submittedReplyTo: BotReplyRef) => void;
+  /** Only the user's own Primary Bot composer exposes `@` mentions for other Bots. */
+  allowBotMentions?: boolean;
+  excludeBotId?: import('@lody/shared').BotId | null;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -1026,6 +1029,8 @@ export const SessionChatInputArea = memo(
       replyBanner = null,
       replyTo = null,
       onReplySubmitted,
+      allowBotMentions = false,
+      excludeBotId = null,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -3053,6 +3058,8 @@ export const SessionChatInputArea = memo(
       skillAgent,
       promptValue: userInput,
       currentSessionId: session.id,
+      allowBotMentions,
+      excludeBotId,
     });
     expandPromptMentionsRef.current = expandPromptMentions;
 
@@ -3528,6 +3535,8 @@ export const SessionChatInputArea = memo(
         commandsEnabled={commandsEnabled}
         skillAgent={skillAgent}
         currentSessionId={session.id}
+        allowBotMentions={allowBotMentions}
+        excludeBotId={excludeBotId}
         promptRef={textareaRef}
         promptValue={submissionPending ? '' : userInput}
         onPromptChange={handleInputChange}

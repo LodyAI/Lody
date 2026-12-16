@@ -372,12 +372,6 @@ import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
-import {
-  extractDirectColleagueBotRequest,
-  resolveWorkspaceMemberDisplayName,
-  submitDirectColleagueBotRequest,
-} from '@/components/bot/bot-collab-request-send';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
@@ -3788,7 +3782,6 @@ export const SessionChatInterface = memo(
       null
     );
     const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
-    const { allBots: workspaceBots } = useWorkspaceBotsCatalog();
     const [pendingOwner, setPendingOwner] = useState<{
       sessionId: SessionId;
       userId: string;
@@ -6223,62 +6216,18 @@ export const SessionChatInterface = memo(
             },
           });
         }
-        const directCollabMatch = extractDirectColleagueBotRequest({
-          inputBlocks,
-          hasAttachments: Boolean(options?.attachments?.length),
-          bots: workspaceBots,
-          currentUserId: pendingSenderUserId,
-          workspaceId,
-        });
-        if (directCollabMatch && runtime && pendingSenderUserId) {
-          try {
-            const toOwnerName = resolveWorkspaceMemberDisplayName(
-              workspaceMembers,
-              directCollabMatch.targetBot.ownerUserId
-            );
-            const fromUserName =
-              pendingSender?.name?.trim() ||
-              resolveWorkspaceMemberDisplayName(workspaceMembers, pendingSenderUserId) ||
-              ownDisplayName(currentUser, pendingSenderUserId) ||
-              undefined;
-            await submitDirectColleagueBotRequest({
-              runtime,
-              match: directCollabMatch,
-              fromUserId: pendingSenderUserId,
-              fromUserName,
-              fromSessionId: session.id,
-              toOwnerName,
-            });
-            return true;
-          } catch (error) {
-            toast.error(
-              t('bot.collab.sendFailed', 'Failed to send request'),
-              error instanceof Error ? { description: error.message } : undefined
-            );
-            return false;
-          }
-        }
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
         buildTurnInputConfig,
-        currentUser,
         dispatchInputBlocks,
-        pendingSender,
-        pendingSenderUserId,
         queuedEdit,
         queuedEditResolved.configOptionValues,
         queuedEditResolved.selectedModeId,
         queuedEditResolved.selectedModelId,
-        runtime,
         saveQueuedMessageEdit,
         session.agentType,
         session.cliType,
-        session.id,
-        t,
-        workspaceBots,
-        workspaceId,
-        workspaceMembers,
       ]
     );
 

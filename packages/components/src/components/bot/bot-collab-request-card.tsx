@@ -2,15 +2,19 @@ import * as stylex from '@stylexjs/stylex';
 import type { BotCollabRequestDoc, BotCollabRequestNoticeMeta } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
-import { AlertCircle, Bot, CheckCircle2, Clock, XCircle } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, XCircle } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
-import { useWorkspaceBotCollabRequest } from '@/hooks/use-workspace-bots-catalog';
+import {
+  useWorkspaceBotById,
+  useWorkspaceBotCollabRequest,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -18,13 +22,9 @@ import { toast } from '@/lib/toast';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
 
 const PENDING_BG = `color-mix(in oklab, transparent, ${colors.warning} 12%)`;
-const PENDING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 40%)`;
 const SUCCESS_BG = `color-mix(in oklab, transparent, ${colors.success} 12%)`;
-const SUCCESS_BORDER = `color-mix(in oklab, transparent, ${colors.success} 35%)`;
 const DANGER_BG = `color-mix(in oklab, transparent, ${colors.destructive} 12%)`;
-const DANGER_BORDER = `color-mix(in oklab, transparent, ${colors.destructive} 35%)`;
 const RUNNING_BG = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
-const RUNNING_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 35%)`;
 
 const styles = stylex.create({
   card: {
@@ -33,25 +33,12 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: 10,
     paddingInline: space[3],
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
     backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
     maxWidth: '100%',
     minWidth: 0,
-  },
-  cardPending: {
-    borderColor: PENDING_BORDER,
-  },
-  cardRunning: {
-    borderColor: RUNNING_BORDER,
-  },
-  cardCompleted: {
-    borderColor: SUCCESS_BORDER,
-  },
-  cardRejected: {
-    borderColor: DANGER_BORDER,
   },
   header: {
     display: 'flex',
@@ -68,16 +55,16 @@ const styles = stylex.create({
     minWidth: 0,
     flex: '1 1 auto',
   },
-  iconBox: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
+  avatar: {
     width: 22,
     height: 22,
-    borderRadius: radius.small,
-    backgroundColor: colors.secondaryBackground,
-    color: colors.accent,
     flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: colors.secondaryBackground,
+    objectFit: 'contain',
+  },
+  avatarCover: {
+    objectFit: 'cover',
   },
   title: {
     fontSize: textScale.footnoteSize,
@@ -169,6 +156,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const currentUserId = useWorkspaceLocalAccountId();
   const { members } = useWorkspaceMembers();
   const liveRequest = useWorkspaceBotCollabRequest(meta.toBotId, meta.requestId);
+  const targetBot = useWorkspaceBotById(meta.toBotId);
   const [cancelling, setCancelling] = useState(false);
 
   const targetName =
@@ -211,19 +199,18 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
       data-testid="bot-collab-request-card"
       data-request-id={meta.requestId}
       data-request-status={visibleStatus}
-      {...stylex.props(
-        styles.card,
-        visibleStatus === 'pending' && styles.cardPending,
-        visibleStatus === 'running' && styles.cardRunning,
-        visibleStatus === 'completed' && styles.cardCompleted,
-        (visibleStatus === 'rejected' || visibleStatus === 'failed') && styles.cardRejected
-      )}
+      {...stylex.props(styles.card)}
     >
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.titleRow)}>
-          <span {...stylex.props(styles.iconBox)} aria-hidden="true">
-            <Bot size={13} />
-          </span>
+          <img
+            src={targetBot?.avatarUrl || coordinatorIdleAvatarUrl}
+            alt=""
+            width={22}
+            height={22}
+            draggable={false}
+            {...stylex.props(styles.avatar, Boolean(targetBot?.avatarUrl) && styles.avatarCover)}
+          />
           <span {...stylex.props(styles.title)}>
             {t('bot.collab.cardTitle', "Request to {{name}}'s assistant", { name: targetName })}
           </span>

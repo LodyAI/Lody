@@ -328,7 +328,6 @@ describe('Lody MCP tool catalog', () => {
     expect([...names].sort()).toEqual([
       'lody_agent_role',
       'lody_automation',
-      'lody_bot_request',
       'lody_catalog',
       'lody_feedback',
       'lody_help',
