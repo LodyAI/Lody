@@ -7,6 +7,7 @@ import {
   ElectronPublicBrowserIdInputSchema,
   ElectronPublicBrowserImportCookiesInputSchema,
   ElectronPublicBrowserNavigateInputSchema,
+  ElectronPublicBrowserRequestExternalAccessInputSchema,
   ElectronPublicBrowserVisibilityInputSchema,
   type ElectronPublicBrowserBoundsInput,
   type ElectronPublicBrowserClearSiteDataInput,
@@ -17,6 +18,8 @@ import {
   type ElectronPublicBrowserImportCookiesResult,
   type ElectronPublicBrowserListProfilesResult,
   type ElectronPublicBrowserNavigateInput,
+  type ElectronPublicBrowserRequestExternalAccessInput,
+  type ElectronPublicBrowserRequestExternalAccessResult,
   type ElectronPublicBrowserResult,
   type ElectronPublicBrowserSnapshotResult,
   type ElectronPublicBrowserVisibilityInput
@@ -146,6 +149,14 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
   @IpcMethod()
   async listExternalProfiles(): Promise<ElectronPublicBrowserListProfilesResult> {
     return await getIpcServiceDeps().browserCookieImportService.listProfiles()
+  }
+
+  @IpcMethod()
+  async requestExternalAccess(
+    raw: ElectronPublicBrowserRequestExternalAccessInput
+  ): Promise<ElectronPublicBrowserRequestExternalAccessResult> {
+    const input = ElectronPublicBrowserRequestExternalAccessInputSchema.parse(raw)
+    return await getIpcServiceDeps().browserCookieImportService.requestExternalAccess(input.source)
   }
 
   @IpcMethod()

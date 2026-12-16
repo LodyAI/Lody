@@ -135,6 +135,12 @@ export const ElectronPublicBrowserImportCookiesInputSchema = z
   })
   .strict();
 
+export const ElectronPublicBrowserRequestExternalAccessInputSchema = z
+  .object({
+    source: ElectronPublicBrowserExternalSourceKindSchema,
+  })
+  .strict();
+
 export const ElectronPublicBrowserClearSiteDataInputSchema = z
   .object({
     browserId: z.string().trim().min(1).max(200),
@@ -161,6 +167,9 @@ export type ElectronPublicBrowserExternalSourceKind = z.infer<
 export type ElectronPublicBrowserImportCookiesInput = z.infer<
   typeof ElectronPublicBrowserImportCookiesInputSchema
 >;
+export type ElectronPublicBrowserRequestExternalAccessInput = z.infer<
+  typeof ElectronPublicBrowserRequestExternalAccessInputSchema
+>;
 export type ElectronPublicBrowserClearSiteDataInput = z.infer<
   typeof ElectronPublicBrowserClearSiteDataInputSchema
 >;
@@ -172,8 +181,28 @@ export type ElectronPublicBrowserExternalProfile = {
   profileName: string;
 };
 
+export type ElectronPublicBrowserBlockedExternalBrowser = {
+  source: ElectronPublicBrowserExternalSourceKind;
+  browserName: string;
+  reason: 'permission_denied';
+};
+
 export type ElectronPublicBrowserListProfilesResult =
-  | { ok: true; profiles: ElectronPublicBrowserExternalProfile[] }
+  | {
+      ok: true;
+      profiles: ElectronPublicBrowserExternalProfile[];
+      blockedBrowsers?: ElectronPublicBrowserBlockedExternalBrowser[];
+    }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserRequestExternalAccessResult =
+  | {
+      ok: true;
+      granted: boolean;
+      openedSystemSettings: boolean;
+      profiles: ElectronPublicBrowserExternalProfile[];
+      blockedBrowsers: ElectronPublicBrowserBlockedExternalBrowser[];
+    }
   | { ok: false; error: string };
 
 export type ElectronPublicBrowserImportCookiesResult =

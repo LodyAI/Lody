@@ -1,14 +1,16 @@
 import { constants as fsConstants } from 'node:fs'
-import { access, copyFile, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { access, copyFile, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import type { CookiesSetDetails } from 'electron'
 import type {
+  ElectronPublicBrowserBlockedExternalBrowser,
   ElectronPublicBrowserExternalProfile,
   ElectronPublicBrowserExternalSourceKind,
   ElectronPublicBrowserImportCookiesResult,
-  ElectronPublicBrowserListProfilesResult
+  ElectronPublicBrowserListProfilesResult,
+  ElectronPublicBrowserRequestExternalAccessResult
 } from '@lody/shared/electron-ipc'
 import { runCommandTextLegacy } from '@lody/shared/node/process'
 import { formatUnknownError } from '../utils'
@@ -133,6 +135,8 @@ export type CookieTargetSession = {
   }
 }
 
+export type PathAccessState = 'readable' | 'permission_denied' | 'missing'
+
 export type BrowserCookieImportServiceOptions = {
   readonly platform?: NodeJS.Platform
   readonly homeDir?: string
@@ -140,15 +144,40 @@ export type BrowserCookieImportServiceOptions = {
   readonly readMacKeychainPassword?: (service: string, account: string) => Promise<string>
   readonly openSqlite?: (filePath: string) => SqliteDatabase
   readonly nowUnixSeconds?: () => number
+  readonly openMacFullDiskAccessSettings?: () => Promise<boolean>
+  readonly probePathAccess?: (
+    targetPath: string,
+    expected: 'dir' | 'file'
+  ) => Promise<PathAccessState>
+  readonly triggerDirectoryRead?: (dirPath: string) => Promise<void>
+}
+
+function isPermissionError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'EPERM' || code === 'EACCES'
+}
+
+async function defaultProbePathAccess(
+  targetPath: string,
+  expected: 'dir' | 'file'
+): Promise<PathAccessState> {
+  let info
+  try {
+    info = await stat(targetPath)
+  } catch (error) {
+    return isPermissionError(error) ? 'permission_denied' : 'missing'
+  }
+  if (expected === 'dir' ? !info.isDirectory() : !info.isFile()) return 'missing'
+  try {
+    await access(targetPath, fsConstants.R_OK)
+    return 'readable'
+  } catch (error) {
+    return isPermissionError(error) ? 'permission_denied' : 'missing'
+  }
 }
 
 async function fileExists(targetPath: string): Promise<boolean> {
-  try {
-    await access(targetPath, fsConstants.R_OK)
-    return true
-  } catch {
-    return false
-  }
+  return (await defaultProbePathAccess(targetPath, 'file')) === 'readable'
 }
 
 function buildScopeSqlWhere(
@@ -280,6 +309,12 @@ export class BrowserCookieImportService {
   private readonly readMacKeychainPassword: (service: string, account: string) => Promise<string>
   private readonly openSqlite: (filePath: string) => SqliteDatabase
   private readonly nowUnixSeconds: () => number
+  private readonly openMacFullDiskAccessSettings: (() => Promise<boolean>) | null
+  private readonly probePathAccess: (
+    targetPath: string,
+    expected: 'dir' | 'file'
+  ) => Promise<PathAccessState>
+  private readonly triggerDirectoryRead: (dirPath: string) => Promise<void>
   private readonly macAesKeyCache = new Map<string, Buffer>()
 
   constructor(options: BrowserCookieImportServiceOptions = {}) {
@@ -290,19 +325,64 @@ export class BrowserCookieImportService {
     this.readMacKeychainPassword = options.readMacKeychainPassword ?? defaultReadMacKeychainPassword
     this.openSqlite = options.openSqlite ?? defaultOpenSqlite
     this.nowUnixSeconds = options.nowUnixSeconds ?? (() => Math.floor(Date.now() / 1000))
+    this.openMacFullDiskAccessSettings = options.openMacFullDiskAccessSettings ?? null
+    this.probePathAccess = options.probePathAccess ?? defaultProbePathAccess
+    this.triggerDirectoryRead =
+      options.triggerDirectoryRead ??
+      (async (dirPath) => {
+        await readdir(dirPath)
+      })
   }
 
   async listProfiles(): Promise<ElectronPublicBrowserListProfilesResult> {
     try {
-      const resolved = await this.discoverProfiles()
+      const discovery = await this.discoverAll()
       return {
         ok: true,
-        profiles: resolved.map(({ source, browserName, profileId, profileName }) => ({
+        profiles: discovery.profiles.map(({ source, browserName, profileId, profileName }) => ({
           source,
           browserName,
           profileId,
           profileName
-        }))
+        })),
+        blockedBrowsers: discovery.blockedBrowsers
+      }
+    } catch (error) {
+      return { ok: false, error: formatUnknownError(error) }
+    }
+  }
+
+  async requestExternalAccess(
+    source: ElectronPublicBrowserExternalSourceKind
+  ): Promise<ElectronPublicBrowserRequestExternalAccessResult> {
+    try {
+      const targetDir = this.getSourceDataDir(source)
+      if (targetDir) {
+        await this.triggerDirectoryRead(targetDir).catch(() => {})
+      }
+      const discovery = await this.discoverAll()
+      const stillBlocked = discovery.blockedBrowsers.some((item) => item.source === source)
+      const hasProfiles = discovery.profiles.some((item) => item.source === source)
+      const granted = !stillBlocked && hasProfiles
+
+      let openedSystemSettings = false
+      if (stillBlocked && this.platform === 'darwin' && this.openMacFullDiskAccessSettings) {
+        openedSystemSettings = await this.openMacFullDiskAccessSettings().catch(() => false)
+      }
+
+      return {
+        ok: true,
+        granted,
+        openedSystemSettings,
+        profiles: discovery.profiles.map(
+          ({ source: itemSource, browserName, profileId, profileName }) => ({
+            source: itemSource,
+            browserName,
+            profileId,
+            profileName
+          })
+        ),
+        blockedBrowsers: discovery.blockedBrowsers
       }
     } catch (error) {
       return { ok: false, error: formatUnknownError(error) }
@@ -322,7 +402,8 @@ export class BrowserCookieImportService {
       return { ok: false, error: 'Cookie import is only available for public web pages.' }
     }
 
-    const profile = (await this.discoverProfiles()).find(
+    const { profiles } = await this.discoverAll()
+    const profile = profiles.find(
       (candidate) => candidate.source === input.source && candidate.profileId === input.profileId
     )
     if (!profile) {
@@ -374,25 +455,71 @@ export class BrowserCookieImportService {
     }
   }
 
-  private async discoverProfiles(): Promise<ResolvedExternalProfile[]> {
-    const results: ResolvedExternalProfile[] = []
+  private getFirefoxBaseDir(): string {
+    return this.platform === 'darwin'
+      ? path.join(this.homeDir, 'Library', 'Application Support', 'Firefox')
+      : this.platform === 'win32'
+        ? path.join(this.appDataDir, 'Mozilla', 'Firefox')
+        : path.join(this.homeDir, '.mozilla', 'firefox')
+  }
+
+  private getSourceDataDir(source: ElectronPublicBrowserExternalSourceKind): string | null {
+    if (source === 'firefox') return this.getFirefoxBaseDir()
+    if (this.platform !== 'darwin') return null
+    const spec = MAC_CHROMIUM_BROWSERS.find((item) => item.source === source)
+    return spec ? path.join(this.homeDir, spec.relativeUserDataDir) : null
+  }
+
+  private async discoverAll(): Promise<{
+    profiles: ResolvedExternalProfile[]
+    blockedBrowsers: ElectronPublicBrowserBlockedExternalBrowser[]
+  }> {
+    const profiles: ResolvedExternalProfile[] = []
+    const blockedBrowsers: ElectronPublicBrowserBlockedExternalBrowser[] = []
+
     if (this.platform === 'darwin') {
       for (const spec of MAC_CHROMIUM_BROWSERS) {
-        results.push(...(await this.discoverMacChromiumProfiles(spec)))
+        const result = await this.discoverMacChromiumProfiles(spec)
+        profiles.push(...result.profiles)
+        if (result.blocked) {
+          blockedBrowsers.push({
+            source: spec.source,
+            browserName: spec.browserName,
+            reason: 'permission_denied'
+          })
+        }
       }
     }
-    results.push(...(await this.discoverFirefoxProfiles()))
-    return results
+
+    const firefox = await this.discoverFirefoxProfiles()
+    profiles.push(...firefox.profiles)
+    if (firefox.blocked) {
+      blockedBrowsers.push({
+        source: 'firefox',
+        browserName: 'Firefox',
+        reason: 'permission_denied'
+      })
+    }
+
+    return { profiles, blockedBrowsers }
   }
 
   private async discoverMacChromiumProfiles(
     spec: MacChromiumBrowserSpec
-  ): Promise<ResolvedMacChromiumProfile[]> {
+  ): Promise<{ profiles: ResolvedMacChromiumProfile[]; blocked: boolean }> {
     const userDataDir = path.join(this.homeDir, spec.relativeUserDataDir)
-    if (!(await fileExists(userDataDir))) return []
+    const dirAccess = await this.probePathAccess(userDataDir, 'dir')
+    if (dirAccess === 'missing') return { profiles: [], blocked: false }
+    if (dirAccess === 'permission_denied') return { profiles: [], blocked: true }
+
+    let entries
+    try {
+      entries = await readdir(userDataDir, { withFileTypes: true })
+    } catch (error) {
+      return { profiles: [], blocked: isPermissionError(error) }
+    }
 
     const names = await readChromiumProfileNames(userDataDir)
-    const entries = await readdir(userDataDir, { withFileTypes: true }).catch(() => [])
     const profileIds = entries
       .filter(
         (entry) =>
@@ -407,10 +534,16 @@ export class BrowserCookieImportService {
             : a.localeCompare(b, undefined, { numeric: true })
       )
 
+    let sawPermissionDenied = false
     const profiles: ResolvedMacChromiumProfile[] = []
     for (const profileId of profileIds) {
       const cookieDbPath = path.join(userDataDir, profileId, 'Cookies')
-      if (!(await fileExists(cookieDbPath))) continue
+      const dbAccess = await this.probePathAccess(cookieDbPath, 'file')
+      if (dbAccess === 'permission_denied') {
+        sawPermissionDenied = true
+        continue
+      }
+      if (dbAccess !== 'readable') continue
       profiles.push({
         source: spec.source,
         browserName: spec.browserName,
@@ -421,40 +554,48 @@ export class BrowserCookieImportService {
         keychainAccount: spec.keychainAccount
       })
     }
-    return profiles
+    return { profiles, blocked: profiles.length === 0 && sawPermissionDenied }
   }
 
-  private async discoverFirefoxProfiles(): Promise<ResolvedFirefoxProfile[]> {
-    const baseDir =
-      this.platform === 'darwin'
-        ? path.join(this.homeDir, 'Library', 'Application Support', 'Firefox')
-        : this.platform === 'win32'
-          ? path.join(this.appDataDir, 'Mozilla', 'Firefox')
-          : path.join(this.homeDir, '.mozilla', 'firefox')
-    if (!(await fileExists(baseDir))) return []
+  private async discoverFirefoxProfiles(): Promise<{
+    profiles: ResolvedFirefoxProfile[]
+    blocked: boolean
+  }> {
+    const baseDir = this.getFirefoxBaseDir()
+    const dirAccess = await this.probePathAccess(baseDir, 'dir')
+    if (dirAccess === 'missing') return { profiles: [], blocked: false }
+    if (dirAccess === 'permission_denied') return { profiles: [], blocked: true }
 
+    let iniText: string
     try {
-      const parsed = parseFirefoxProfilesIni(
-        await readFile(path.join(baseDir, 'profiles.ini'), 'utf8')
-      )
-      parsed.sort((left, right) => Number(right.isDefault) - Number(left.isDefault))
-      const profiles: ResolvedFirefoxProfile[] = []
-      for (const entry of parsed) {
-        const profileDir = entry.isRelative ? path.resolve(baseDir, entry.path) : entry.path
-        const cookieDbPath = path.join(profileDir, 'cookies.sqlite')
-        if (!(await fileExists(cookieDbPath))) continue
-        profiles.push({
-          source: 'firefox',
-          browserName: 'Firefox',
-          profileId: path.basename(profileDir),
-          profileName: entry.name,
-          cookieDbPath
-        })
-      }
-      return profiles
-    } catch {
-      return []
+      iniText = await readFile(path.join(baseDir, 'profiles.ini'), 'utf8')
+    } catch (error) {
+      return { profiles: [], blocked: isPermissionError(error) }
     }
+
+    const parsed = parseFirefoxProfilesIni(iniText)
+    parsed.sort((left, right) => Number(right.isDefault) - Number(left.isDefault))
+
+    let sawPermissionDenied = false
+    const profiles: ResolvedFirefoxProfile[] = []
+    for (const entry of parsed) {
+      const profileDir = entry.isRelative ? path.resolve(baseDir, entry.path) : entry.path
+      const cookieDbPath = path.join(profileDir, 'cookies.sqlite')
+      const dbAccess = await this.probePathAccess(cookieDbPath, 'file')
+      if (dbAccess === 'permission_denied') {
+        sawPermissionDenied = true
+        continue
+      }
+      if (dbAccess !== 'readable') continue
+      profiles.push({
+        source: 'firefox',
+        browserName: 'Firefox',
+        profileId: path.basename(profileDir),
+        profileName: entry.name,
+        cookieDbPath
+      })
+    }
+    return { profiles, blocked: profiles.length === 0 && sawPermissionDenied }
   }
 
   private async getMacChromiumAesKey(service: string, account: string): Promise<Buffer> {

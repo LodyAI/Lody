@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Globe2, KeyRound, Trash2 } from 'lucide-react';
+import { Globe2, KeyRound, Lock, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
@@ -8,7 +8,11 @@ import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
-import type { ElectronPublicBrowserExternalProfile } from '@lody/shared/electron-ipc';
+import type {
+  ElectronPublicBrowserBlockedExternalBrowser,
+  ElectronPublicBrowserExternalProfile,
+  ElectronPublicBrowserExternalSourceKind,
+} from '@lody/shared/electron-ipc';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { toast } from '@/lib/toast';
 
@@ -71,6 +75,19 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   note: { margin: 0, fontSize: '11px', lineHeight: '15px', color: colors.secondaryLabel },
+  noticeBox: {
+    paddingInline: space[2],
+    paddingBlock: '6px',
+    borderRadius: radius.medium,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--accent)) 35%, transparent)',
+    color: colors.label,
+    fontSize: '11.5px',
+    lineHeight: '16px',
+    overflowWrap: 'break-word',
+  },
   errorBox: {
     paddingInline: space[2],
     paddingBlock: '6px',
@@ -111,8 +128,14 @@ export function PublicBrowserSessionMenu({
   const [open, setOpen] = useState(false);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [profiles, setProfiles] = useState<ElectronPublicBrowserExternalProfile[]>([]);
+  const [blockedBrowsers, setBlockedBrowsers] = useState<
+    ElectronPublicBrowserBlockedExternalBrowser[]
+  >([]);
+  const [permissionNotice, setPermissionNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [importingKey, setImportingKey] = useState<string | null>(null);
+  const [requestingSource, setRequestingSource] =
+    useState<ElectronPublicBrowserExternalSourceKind | null>(null);
   const [clearing, setClearing] = useState(false);
 
   const host = useMemo(() => getDisplayHost(url), [url]);
@@ -124,14 +147,17 @@ export function PublicBrowserSessionMenu({
     let cancelled = false;
     setLoadingProfiles(true);
     setError(null);
+    setPermissionNotice(null);
     void bridge.listExternalProfiles().then(
       (result) => {
         if (cancelled) return;
         if (result.ok) {
           setProfiles(result.profiles);
+          setBlockedBrowsers(result.blockedBrowsers ?? []);
         } else {
           setError(result.error);
           setProfiles([]);
+          setBlockedBrowsers([]);
         }
         setLoadingProfiles(false);
       },
@@ -139,6 +165,7 @@ export function PublicBrowserSessionMenu({
         if (cancelled) return;
         setError(err instanceof Error ? err.message : String(err));
         setProfiles([]);
+        setBlockedBrowsers([]);
         setLoadingProfiles(false);
       }
     );
@@ -146,6 +173,41 @@ export function PublicBrowserSessionMenu({
       cancelled = true;
     };
   }, [open]);
+
+  const handleRequestAccess = async (browser: ElectronPublicBrowserBlockedExternalBrowser) => {
+    const bridge = getPublicBrowserBridge();
+    if (!bridge) return;
+    setRequestingSource(browser.source);
+    setError(null);
+    setPermissionNotice(null);
+    try {
+      const result = await bridge.requestExternalAccess(browser.source);
+      if (!result.ok) {
+        setError(result.error);
+        return;
+      }
+      setProfiles(result.profiles);
+      setBlockedBrowsers(result.blockedBrowsers);
+      if (!result.granted) {
+        setPermissionNotice(
+          result.openedSystemSettings
+            ? t(
+                'sessions.browser.session.fullDiskAccessHint',
+                'Allow Lody in System Settings → Privacy & Security → Full Disk Access, then restart Lody.'
+              )
+            : t(
+                'sessions.browser.session.permissionDenied',
+                'Lody does not have permission to read {{browser}} cookies.',
+                { browser: browser.browserName }
+              )
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRequestingSource(null);
+    }
+  };
 
   const handleImport = async (profile: ElectronPublicBrowserExternalProfile) => {
     const bridge = getPublicBrowserBridge();
@@ -216,7 +278,8 @@ export function PublicBrowserSessionMenu({
   };
 
   const triggerLabel = t('sessions.browser.session.buttonLabel', 'Browser login & cookies');
-  const busy = Boolean(importingKey) || clearing;
+  const busy = Boolean(importingKey) || Boolean(requestingSource) || clearing;
+  const hasEntries = profiles.length > 0 || blockedBrowsers.length > 0;
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -263,6 +326,12 @@ export function PublicBrowserSessionMenu({
             </div>
           ) : null}
 
+          {permissionNotice ? (
+            <div role="status" {...stylex.props(styles.noticeBox)}>
+              {permissionNotice}
+            </div>
+          ) : null}
+
           {loadingProfiles ? (
             <div {...stylex.props(styles.stateRow)}>
               <Spinner label={null} size="small" />
@@ -270,7 +339,7 @@ export function PublicBrowserSessionMenu({
                 {t('sessions.browser.session.detecting', 'Detecting local browser profiles…')}
               </span>
             </div>
-          ) : profiles.length > 0 ? (
+          ) : hasEntries ? (
             <div {...stylex.props(styles.list)}>
               {profiles.map((profile) => {
                 const key = `${profile.source}:${profile.profileId}`;
@@ -291,6 +360,34 @@ export function PublicBrowserSessionMenu({
                     <span {...stylex.props(styles.profileText)}>
                       <span {...stylex.props(styles.profileBrowser)}>{profile.browserName}</span>
                       <span {...stylex.props(styles.profileName)}>{profile.profileName}</span>
+                    </span>
+                  </button>
+                );
+              })}
+              {blockedBrowsers.map((browser) => {
+                const isRequesting = requestingSource === browser.source;
+                return (
+                  <button
+                    key={`blocked:${browser.source}`}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleRequestAccess(browser)}
+                    {...stylex.props(styles.profileButton)}
+                    data-testid={`public-browser-blocked-${browser.source}`}
+                  >
+                    {isRequesting ? (
+                      <Spinner label={null} size="small" />
+                    ) : (
+                      <Lock size={14} aria-hidden />
+                    )}
+                    <span {...stylex.props(styles.profileText)}>
+                      <span {...stylex.props(styles.profileBrowser)}>{browser.browserName}</span>
+                      <span {...stylex.props(styles.profileName)}>
+                        {t(
+                          'sessions.browser.session.permissionRequired',
+                          'Permission required — click to grant access'
+                        )}
+                      </span>
                     </span>
                   </button>
                 );

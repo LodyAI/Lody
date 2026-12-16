@@ -388,3 +388,92 @@ void test('BrowserCookieImportService imports only unpartitioned default-contain
     await rm(fixtureRoot, { recursive: true, force: true })
   }
 })
+
+void test('BrowserCookieImportService surfaces permission-blocked browsers instead of hiding them and requests access on demand', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'lody-cookie-perm-test-'))
+  try {
+    const chromeDir = path.join(fixtureRoot, 'Library', 'Application Support', 'Google', 'Chrome')
+    const chromeDefaultDir = path.join(chromeDir, 'Default')
+    await mkdir(chromeDefaultDir, { recursive: true })
+    await writeFile(
+      path.join(chromeDir, 'Local State'),
+      JSON.stringify({ profile: { info_cache: { Default: { name: 'Personal' } } } })
+    )
+    await writeFile(path.join(chromeDefaultDir, 'Cookies'), '')
+
+    const arcDir = path.join(fixtureRoot, 'Library', 'Application Support', 'Arc', 'User Data')
+    const arcDefaultDir = path.join(arcDir, 'Default')
+    await mkdir(arcDefaultDir, { recursive: true })
+    await writeFile(path.join(arcDefaultDir, 'Cookies'), '')
+
+    let chromeBlocked = true
+    let grantOnRead = false
+    const triggeredDirs = []
+    let openedSettingsCount = 0
+
+    const service = new BrowserCookieImportService({
+      platform: 'darwin',
+      homeDir: fixtureRoot,
+      probePathAccess: async (targetPath, expected) => {
+        if (
+          chromeBlocked &&
+          (targetPath === chromeDir || targetPath.startsWith(`${chromeDir}${path.sep}`))
+        ) {
+          return 'permission_denied'
+        }
+        const isDir = targetPath === chromeDir || targetPath === arcDir
+        const isFile =
+          targetPath === path.join(chromeDefaultDir, 'Cookies') ||
+          targetPath === path.join(arcDefaultDir, 'Cookies')
+        if (expected === 'dir' && isDir) return 'readable'
+        if (expected === 'file' && isFile) return 'readable'
+        return 'missing'
+      },
+      triggerDirectoryRead: async (dirPath) => {
+        triggeredDirs.push(dirPath)
+        if (grantOnRead && dirPath === chromeDir) {
+          chromeBlocked = false
+        }
+      },
+      openMacFullDiskAccessSettings: async () => {
+        openedSettingsCount += 1
+        return true
+      }
+    })
+
+    const listed = await service.listProfiles()
+    assert.equal(listed.ok, true)
+    assert.deepEqual(
+      listed.profiles.map((p) => p.source),
+      ['arc']
+    )
+    assert.deepEqual(listed.blockedBrowsers, [
+      { source: 'chrome', browserName: 'Google Chrome', reason: 'permission_denied' }
+    ])
+    assert.deepEqual(triggeredDirs, [])
+
+    const denied = await service.requestExternalAccess('chrome')
+    assert.equal(denied.ok, true)
+    assert.equal(denied.granted, false)
+    assert.equal(denied.openedSystemSettings, true)
+    assert.equal(openedSettingsCount, 1)
+    assert.deepEqual(triggeredDirs, [chromeDir])
+    assert.deepEqual(denied.blockedBrowsers, [
+      { source: 'chrome', browserName: 'Google Chrome', reason: 'permission_denied' }
+    ])
+
+    grantOnRead = true
+    const granted = await service.requestExternalAccess('chrome')
+    assert.equal(granted.ok, true)
+    assert.equal(granted.granted, true)
+    assert.equal(granted.openedSystemSettings, false)
+    assert.equal(openedSettingsCount, 1)
+    assert.deepEqual(granted.blockedBrowsers, [])
+    assert.deepEqual(
+      granted.profiles.map((p) => `${p.source}:${p.profileName}`),
+      ['chrome:Personal', 'arc:Default']
+    )
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})

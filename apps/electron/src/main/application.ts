@@ -12,7 +12,7 @@ import { bindUserShellEnvCacheLegacy, warmupUserShellEnvCacheLegacy } from './se
 import { handleWindowContentReady } from './window-target'
 import { installPowerStateBroadcast } from './power-state-broadcast'
 import { installLocalFileResourceProtocol } from './services/local-file-resource-protocol'
-import { app, BrowserWindow, dialog, safeStorage } from 'electron'
+import { app, BrowserWindow, dialog, safeStorage, shell } from 'electron'
 import { electronApp, is } from '@electron-toolkit/utils'
 import dns from 'node:dns'
 import { writeHeapSnapshot } from 'node:v8'
@@ -308,7 +308,18 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     })
     const windowBadgeService = new WindowBadgeService()
     const publicBrowserService = new PublicBrowserService()
-    const browserCookieImportService = new BrowserCookieImportService()
+    const browserCookieImportService = new BrowserCookieImportService({
+      openMacFullDiskAccessSettings: async () => {
+        try {
+          await shell.openExternal(
+            'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'
+          )
+          return true
+        } catch {
+          return false
+        }
+      }
+    })
     bindWindowBadgeToBrowserWindows(windowBadgeService)
 
     if (!isLocalPlatform() && !safeStorage.isEncryptionAvailable()) {
