@@ -7,6 +7,7 @@ pub mod cloud_config;
 pub mod cloud_link;
 mod cloud_monitor;
 pub mod control_backend;
+pub mod convex_auth;
 pub mod convex_client;
 pub mod e2ee_backend;
 pub mod e2ee_machine_backend;
@@ -39,6 +40,10 @@ pub use cloud_link::{
 pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
     discover_server_profile_blocking,
+};
+pub use convex_auth::{
+    BrokeredConvexAuth, ConvexAuthProvider, ConvexJwtBroker, HostAuthTokenSource,
+    port_err_to_backend_err, with_convex_auth_retry,
 };
 pub use convex_client::{
     CloudCatalogDiscovery, E2eeDowngradeConflict, RemoteCatalogE2eeWorkspace,

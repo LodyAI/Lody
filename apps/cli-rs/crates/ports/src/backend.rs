@@ -5,7 +5,6 @@ use crate::identity::{
     CapabilitySet, LocalProjectId, MachineId, ProfileId, SessionId, UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CANONICAL_LODY_CLOUD_ORIGIN: &str = "https://lody.ai";
@@ -252,38 +251,6 @@ pub trait ControlPlanePort: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobUploadRequest {
-    pub workspace_id: WorkspaceId,
-    pub sha256_hex: String,
-    pub content_type: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "strategy", rename_all = "snake_case")]
-pub enum NegotiatedUploadPlan {
-    SingleStreamPut {
-        upload_url: String,
-        headers: BTreeMap<String, String>,
-    },
-    PresignedMultipart {
-        upload_id: String,
-        part_size_bytes: u64,
-        part_urls: Vec<String>,
-        complete_url: String,
-    },
-    GatewayStagedChunks {
-        stage_url: String,
-        chunk_size_bytes: u64,
-        commit_url: String,
-    },
-}
-
-pub trait BlobTransferPort: Send + Sync {
-    fn negotiate_upload(&self, req: &BlobUploadRequest) -> PortResult<NegotiatedUploadPlan>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "vendor", rename_all = "snake_case")]
 pub enum ScmProviderKind {
     GitHubCloud,
@@ -418,9 +385,6 @@ pub trait BackendPort: Send + Sync {
         &self.profile().discovery.capabilities
     }
     fn control_plane(&self) -> &dyn ControlPlanePort;
-    fn blob_transfer(&self) -> Option<&dyn BlobTransferPort> {
-        None
-    }
     fn scm_provider(&self) -> Option<&dyn ScmProviderPort> {
         None
     }

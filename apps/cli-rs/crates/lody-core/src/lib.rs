@@ -5,10 +5,11 @@
 
 pub mod control_plane;
 pub mod e2ee;
+pub mod fs_util;
 pub mod profile;
 
 pub use control_plane::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
+    AuthAndAccessPort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
     NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort,
     SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
 };

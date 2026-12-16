@@ -2,6 +2,7 @@
 //! `packages/cloud-api/src/e2ee-{workspaces,account-pairing,epoch-staging,device}.ts`.
 
 use crate::cloud_link::SecretString;
+use crate::convex_auth::{ConvexAuthProvider, port_err_to_backend_err};
 use crate::convex_client::{
     ConvexEnvelope, build_async_http_client, build_convex_rpc_url, extract_convex_error_code,
 };
@@ -119,6 +120,7 @@ pub struct ConvexE2eeBackend {
     convex_base_url: String,
     http: reqwest::Client,
     auth_token: RwLock<Option<SecretString>>,
+    auth_provider: Option<Arc<dyn ConvexAuthProvider>>,
     cli_token: RwLock<Option<SecretString>>,
     workspace_credentials: RwLock<BTreeMap<String, SecretString>>,
     credential_resolver: Option<Arc<dyn DeviceCredentialResolver>>,
@@ -136,6 +138,7 @@ impl std::fmt::Debug for ConvexE2eeBackend {
             .field("server_id", &self.profile.server_id.as_str())
             .field("workspace_id", &self.workspace_id)
             .field("has_auth_token", &self.auth_token.read().is_some())
+            .field("has_auth_provider", &self.auth_provider.is_some())
             .field("has_cli_token", &self.cli_token.read().is_some())
             .field(
                 "has_credential_resolver",
@@ -178,6 +181,7 @@ impl ConvexE2eeBackend {
             convex_base_url,
             http,
             auth_token: RwLock::new(sanitize_secret(config.auth_token)),
+            auth_provider: None,
             cli_token: RwLock::new(sanitize_secret(config.cli_token)),
             workspace_credentials: RwLock::new(workspace_credentials),
             credential_resolver: None,
@@ -226,6 +230,14 @@ impl ConvexE2eeBackend {
     #[must_use]
     pub fn with_credential_resolver(mut self, resolver: Arc<dyn DeviceCredentialResolver>) -> Self {
         self.credential_resolver = Some(resolver);
+        self
+    }
+
+    /// Resolves the account bearer from `provider` on every request instead of the static
+    /// token, retrying a `401` once when the provider can mint a fresh bearer.
+    #[must_use]
+    pub fn with_auth_provider(mut self, provider: Arc<dyn ConvexAuthProvider>) -> Self {
+        self.auth_provider = Some(provider);
         self
     }
 
@@ -280,7 +292,7 @@ impl ConvexE2eeBackend {
         &self,
         req: &E2eeWorkspaceCreateRequestDto,
     ) -> Result<E2eeWorkspaceCreateResultDto, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         let val = self
             .call_convex(
                 "action",
@@ -306,7 +318,7 @@ impl ConvexE2eeBackend {
 
     /// Queries `e2eeWorkspaces:describe` for the bound workspace.
     pub async fn describe_workspace(&self) -> Result<Value, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         self.call_convex(
             "query",
             "e2eeWorkspaces:describe",
@@ -318,7 +330,7 @@ impl ConvexE2eeBackend {
 
     /// Queries `e2eeWorkspaces:ledgerHead` (untrusted refresh hint) for the bound workspace.
     pub async fn ledger_head(&self) -> Result<E2eeWorkspaceLedgerHeadDto, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         let val = self
             .call_convex(
                 "query",
@@ -337,8 +349,15 @@ impl ConvexE2eeBackend {
         Ok(parsed)
     }
 
-    pub(crate) fn auth_token(&self) -> Option<SecretString> {
-        self.auth_token.read().clone()
+    pub(crate) async fn auth_token(&self) -> Result<Option<SecretString>, BackendError> {
+        match self.auth_provider {
+            Some(ref provider) => Ok(provider
+                .convex_bearer()
+                .await
+                .map_err(port_err_to_backend_err)?
+                .map(SecretString::new)),
+            None => Ok(self.auth_token.read().clone()),
+        }
     }
 
     pub(crate) fn cli_token(&self) -> Option<SecretString> {
@@ -353,7 +372,7 @@ impl ConvexE2eeBackend {
                 *buf = next;
             }
         }
-        if let Some(ref tok) = self.auth_token() {
+        if let Some(ref tok) = *self.auth_token.read() {
             replace_and_zeroize(&mut text, tok.expose_secret());
         }
         for secret in extra {
@@ -374,8 +393,9 @@ impl ConvexE2eeBackend {
         text
     }
 
-    pub(crate) fn require_auth_token(&self) -> Result<SecretString, BackendError> {
+    pub(crate) async fn require_auth_token(&self) -> Result<SecretString, BackendError> {
         self.auth_token()
+            .await?
             .ok_or_else(|| BackendError::Unauthorized("missing backend auth token".into()))
     }
 
@@ -526,6 +546,35 @@ impl ConvexE2eeBackend {
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
     ) -> Result<Value, BackendError> {
+        let rejected = bearer.clone();
+        let result = self
+            .send_convex_once(kind, path, &args, bearer, redacted_secrets)
+            .await;
+        if let Err(BackendError::Unauthorized(ref reason)) = result
+            && let (Some(provider), Some(rejected)) = (&self.auth_provider, rejected)
+            && provider.invalidate(rejected.expose_secret())
+        {
+            lody_telemetry::tracing::warn!(
+                path,
+                reason = %reason,
+                "e2ee convex RPC returned 401 Unauthorized; cleared cached Convex JWT and retrying once"
+            );
+            let fresh = self.auth_token().await?;
+            return self
+                .send_convex_once(kind, path, &args, fresh, redacted_secrets)
+                .await;
+        }
+        result
+    }
+
+    async fn send_convex_once(
+        &self,
+        kind: &str,
+        path: &str,
+        args: &Value,
+        bearer: Option<SecretString>,
+        redacted_secrets: &[SecretString],
+    ) -> Result<Value, BackendError> {
         let url = build_convex_rpc_url(&self.convex_base_url, kind);
         let mut req = self.http.post(&url).json(&json!({
             "path": path,
@@ -605,7 +654,7 @@ impl ConvexE2eeBackend {
             .resolve_required_credential(&self.workspace_id, Some(&key.genesis))
             .await?;
         let cli_tok = self.cli_token();
-        let auth = self.auth_token();
+        let auth = self.auth_token().await?;
         let args = device_access_args(
             &self.workspace_id,
             &cred,
@@ -649,7 +698,7 @@ impl ConvexE2eeBackend {
             RecordBody::Ordinary { operation, .. } => operation,
         };
 
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         let record_hash = hash_record_bytes(&signed_event_cbor, &self.protocol_profile)
             .map_err(|e| BackendError::Protocol(format!("hash ledger record: {e}")))?;
         let request_id = to_lower_hex(&record_hash);
@@ -745,7 +794,7 @@ impl ConvexE2eeBackend {
             .resolve_required_credential(&self.workspace_id, Some(genesis_hex))
             .await?;
         let cli_tok = self.cli_token();
-        let auth = self.auth_token();
+        let auth = self.auth_token().await?;
         let args = device_access_args(
             &self.workspace_id,
             &cred,
@@ -786,7 +835,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         after_seq: u64,
         limit: u32,
     ) -> Result<LedgerPage, BackendError> {
-        let auth = self.auth_token();
+        let auth = self.auth_token().await?;
         let expected_genesis = to_lower_hex(group);
         let cred = self
             .resolve_optional_credential(&self.workspace_id, Some(&expected_genesis))
@@ -937,7 +986,7 @@ impl E2eeBackend for ConvexE2eeBackend {
             .resolve_required_credential(&self.workspace_id, Some(&expected_genesis))
             .await?;
         let cli_tok = self.cli_token();
-        let auth = self.auth_token();
+        let auth = self.auth_token().await?;
 
         let (epoch, inner_cursor): (u32, Option<String>) = match cursor {
             None => {
@@ -1070,7 +1119,7 @@ impl E2eeBackend for ConvexE2eeBackend {
             .resolve_required_credential(&self.workspace_id, Some(&staged.genesis))
             .await?;
         let cli_tok = self.cli_token();
-        let auth = self.auth_token();
+        let auth = self.auth_token().await?;
 
         self.observe_epoch(core_group.key.epoch);
 
@@ -1210,7 +1259,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         &self,
         req: AccountPairingSubmitRequest,
     ) -> Result<AccountPairingSummary, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         let args = serde_json::to_value(req)
             .map_err(|e| BackendError::Protocol(format!("serialize pairing_submit: {e}")))?;
         self.call_typed("mutation", "e2eeAccountPairing:submit", args, Some(token))
@@ -1218,7 +1267,7 @@ impl E2eeBackend for ConvexE2eeBackend {
     }
 
     async fn pairing_list_pending(&self) -> Result<Vec<AccountPairingSummary>, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         self.call_typed(
             "query",
             "e2eeAccountPairing:pending",
@@ -1232,7 +1281,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         &self,
         lookup_id: &str,
     ) -> Result<Option<AccountPairingRequestRecord>, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         let rec: Option<AccountPairingRequestRecord> = self
             .call_typed(
                 "query",
@@ -1258,7 +1307,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         &self,
         request_id: &str,
     ) -> Result<AccountPairingDeclineReply, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         self.call_typed(
             "mutation",
             "e2eeAccountPairing:decline",
@@ -1272,7 +1321,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         &self,
         req: AccountPairingPublishRequest,
     ) -> Result<AccountPairingPublishReply, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         let cli_tok = self.cli_token();
 
         let mut invitations = Vec::with_capacity(req.invitations.len());
@@ -1317,7 +1366,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         &self,
         lookup_id: &str,
     ) -> Result<Option<AccountPairingClaimReply>, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         self.call_typed(
             "query",
             "e2eeAccountPairing:claim",
@@ -1332,7 +1381,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         vault_id: &str,
         entry: RecoveryVaultCiphertextDto,
     ) -> Result<(), BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         validate_vault_hex_32(vault_id, "vault_id")?;
         drop(entry.to_core()?);
         let reply: OkReplyDto = self
@@ -1356,7 +1405,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         vault_id: &str,
         entry_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         validate_vault_hex_32(vault_id, "vault_id")?;
         validate_vault_hex_32(entry_id, "entry_id")?;
         self.call_typed(
@@ -1372,7 +1421,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         &self,
         vault_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         validate_vault_hex_32(vault_id, "vault_id")?;
         self.call_typed(
             "query",
@@ -1390,7 +1439,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         next: RecoveryVaultCiphertextDto,
         referenced_entry_ids: Vec<String>,
     ) -> Result<RecoveryVaultCasOutcome, BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         validate_vault_hex_32(vault_id, "vault_id")?;
         drop(next.digest_hex()?);
         if let Some(ref exp) = expected {
@@ -1421,7 +1470,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         entry_id: &str,
         expected_index: RecoveryVaultIndexVersionDto,
     ) -> Result<(), BackendError> {
-        let token = self.require_auth_token()?;
+        let token = self.require_auth_token().await?;
         validate_vault_hex_32(vault_id, "vault_id")?;
         validate_vault_hex_32(entry_id, "entry_id")?;
         validate_vault_hex_32(&expected_index.digest, "expected_index.digest")?;

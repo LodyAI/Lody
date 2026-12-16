@@ -5,20 +5,20 @@ use crate::convex_client::{
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BlobStorePort, E2eeControlPort, EntitlementControlPort,
+    AuthAndAccessPort, BackendCapabilities, E2eeControlPort, EntitlementControlPort,
     LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
     ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest, SessionShareRecord,
     SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
     normalize_server_origin,
 };
 use lody_ports::{
-    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest,
-    CapabilitySet, ClockPort, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+    ClockPort, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
     CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
     ControlPlanePort, EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
-    MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan, PlatformCapability,
-    PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
-    ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    MachineAccessCheck, MachineAccessDecision, MachineId, PlatformCapability, PortError,
+    PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
+    SessionId, StreamsSyncToken, UserId, WorkspaceId,
 };
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -885,23 +885,6 @@ impl E2eeControlPort for ConvexControlBackend {
 }
 
 #[async_trait]
-impl BlobStorePort for ConvexControlBackend {
-    async fn negotiate_upload(&self, req: &BlobUploadRequest) -> PortResult<NegotiatedUploadPlan> {
-        let blob_url = self
-            .profile
-            .blob_service_url()
-            .ok_or_else(|| PortError::capability_unavailable("blob_service"))?;
-        self.post_service_json(
-            blob_url,
-            "/v1/blobs/negotiate-upload",
-            req,
-            "blob negotiate upload",
-        )
-        .await
-    }
-}
-
-#[async_trait]
 impl ScmControlPort for ConvexControlBackend {
     fn provider_kind(&self) -> &ScmProviderKind {
         &self.scm_provider_kind
@@ -1142,10 +1125,6 @@ impl LodyControlBackend for ConvexControlBackend {
         (self.profile.supports(PlatformCapability::CloudSync)
             || self.profile.iroh_relays().is_some())
         .then_some(self)
-    }
-
-    fn blobs(&self) -> Option<&dyn BlobStorePort> {
-        self.profile.blob_service_url().is_some().then_some(self)
     }
 
     fn scm(&self) -> Option<&dyn ScmControlPort> {
@@ -1679,24 +1658,6 @@ mod tests {
         })))
     }
 
-    async fn mock_negotiate_blob(
-        State(st): State<Arc<MockConvexState>>,
-        headers: HeaderMap,
-    ) -> Result<Json<Value>, StatusCode> {
-        let auth = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if auth != format!("Bearer {}", st.expected_token) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok(Json(json!({
-            "strategy": "single_stream_put",
-            "upload_url": format!("{}/blobs/put/abc", st.origin),
-            "headers": { "x-amz-acl": "private" }
-        })))
-    }
-
     async fn mock_preview_verify(
         State(st): State<Arc<MockConvexState>>,
         headers: HeaderMap,
@@ -1777,7 +1738,6 @@ mod tests {
             .route("/api/mutation", post(mock_convex_rpc))
             .route("/api/action", post(mock_convex_rpc))
             .route("/api/loro-streams/token", post(mock_streams_token))
-            .route("/v1/blobs/negotiate-upload", post(mock_negotiate_blob))
             .route("/v1/preview/verify-control", post(mock_preview_verify))
             .route(
                 "/api/session-preview/verify",
@@ -1872,20 +1832,6 @@ mod tests {
             .expect("mint e2ee content token");
         assert_eq!(e2ee_tok.token, "e2ee_stream_tok");
         assert_eq!(e2ee_tok.sync_url, format!("{origin}/e2ee-streams"));
-
-        // BlobStorePort
-        let plan = backend
-            .blobs()
-            .expect("blob port enabled")
-            .negotiate_upload(&BlobUploadRequest {
-                workspace_id: WorkspaceId("ws_1".to_string()),
-                sha256_hex: "deadbeef".to_string(),
-                content_type: "application/octet-stream".to_string(),
-                size_bytes: 128,
-            })
-            .await
-            .expect("negotiate upload");
-        assert!(matches!(plan, NegotiatedUploadPlan::SingleStreamPut { .. }));
 
         // ScmControlPort
         let scm = backend.scm().expect("scm port enabled");
@@ -2014,7 +1960,6 @@ mod tests {
         )
         .unwrap();
         assert!(minimal_backend.e2ee_control().is_none());
-        assert!(minimal_backend.blobs().is_none());
         assert!(minimal_backend.scm().is_none());
         assert!(minimal_backend.preview_tunnel().is_none());
         assert!(minimal_backend.session_sharing().is_none());
