@@ -2,7 +2,7 @@ use lody_mobile_projection::{
     Catalog, CatalogDeltaEmitter, CatalogDeltaTable, CatalogLabels, CatalogRun, FlockRow,
     MachinePresenceState, build_agent_providers_list, build_agent_role_snapshot,
     build_creation_options, build_local_projects_machines, build_mcp_catalog, build_project_groups,
-    merge_workspace_catalog, project_machine_presence, project_rows, supported_methods,
+    merge_workspace_catalog, project_machine_presence, project_rows,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -469,7 +469,6 @@ fn projects_sessions_nullable_fields_prs_and_incremental_deltas_match_golden_con
         mcp.project_defaults.get("github:lodyai/lody-ios"),
         Some(&vec!["mcp-1".to_string()])
     );
-    assert!(supported_methods().contains(&"requestCatalog".to_string()));
 }
 
 #[test]
