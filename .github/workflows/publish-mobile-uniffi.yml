@@ -33,7 +33,7 @@ jobs:
   build-ios:
     name: Build iOS staticlib XCFramework
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -131,7 +131,7 @@ jobs:
   build-android:
     name: Build Android NDK jniLibs
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
