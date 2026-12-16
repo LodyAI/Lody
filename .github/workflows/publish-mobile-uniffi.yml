@@ -30,10 +30,99 @@ env:
   GIT_TERMINAL_PROMPT: '0'
 
 jobs:
+  build-ios-slice:
+    name: Build iOS slice (${{ matrix.target }})
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-ios
+          - aarch64-apple-ios-sim
+          - x86_64-apple-ios
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check loro-dev App credential availability
+        id: loro-app-creds
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+
+      - name: Configure git credentials for loro-dev repositories
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        run: |
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust dependencies and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/cli-rs
+          key: ios-mobile-uniffi-${{ matrix.target }}
+          cache-on-failure: 'true'
+
+      - name: Build lody-mobile-uniffi (${{ matrix.target }})
+        shell: bash
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '16.4'
+        run: |
+          cd apps/cli-rs
+          cargo build --locked --release -p lody-mobile-uniffi --target ${{ matrix.target }}
+
+      - name: Upload iOS target slice
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ios-slice-${{ matrix.target }}-${{ github.run_id }}
+          path: |
+            apps/cli-rs/target/${{ matrix.target }}/release/liblody_mobile_uniffi.a
+            apps/cli-rs/target/${{ matrix.target }}/release/liblody_mobile_uniffi.dylib
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Clean up git credential rewrite
+        if: always()
+        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
+
   build-ios:
     name: Build iOS staticlib XCFramework
+    needs:
+      - build-ios-slice
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -99,20 +188,39 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
           rustc --version
           cargo --version
 
-      - name: Cache Rust dependencies and build
+      - name: Cache Rust dependencies for uniffi-bindgen
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/cli-rs
-          key: ios-mobile-uniffi
+          key: ios-mobile-uniffi-bindgen
+          cache-on-failure: 'true'
+
+      - name: Download aarch64-apple-ios slice
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ios-slice-aarch64-apple-ios-${{ github.run_id }}
+          path: apps/cli-rs/target/aarch64-apple-ios/release
+
+      - name: Download aarch64-apple-ios-sim slice
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ios-slice-aarch64-apple-ios-sim-${{ github.run_id }}
+          path: apps/cli-rs/target/aarch64-apple-ios-sim/release
+
+      - name: Download x86_64-apple-ios slice
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ios-slice-x86_64-apple-ios-${{ github.run_id }}
+          path: apps/cli-rs/target/x86_64-apple-ios/release
 
       - name: Package iOS staticlib XCFramework and dSYMs
         shell: bash
         run: |
           bash apps/cli-rs/scripts/mobile/package-mobile-uniffi.sh ios \
+            --skip-build \
             --tag "${{ steps.resolve.outputs.tag }}" \
             --out-dir dist/mobile-uniffi
 
@@ -216,8 +324,9 @@ jobs:
             fi
           fi
           test -d "${ndk_home}"
-          llvm_strip="$(command -v llvm-strip || find "${ndk_home}/toolchains/llvm/prebuilt" -type f -name llvm-strip 2>/dev/null | head -n 1 || true)"
-          test -n "${llvm_strip}" && test -x "${llvm_strip}"
+          llvm_strip="$(command -v llvm-strip || find "${ndk_home}/toolchains/llvm/prebuilt" \( -type f -o -type l \) -name llvm-strip 2>/dev/null | head -n 1 || true)"
+          test -n "${llvm_strip}"
+          test -x "${llvm_strip}"
           echo "ANDROID_NDK_HOME=${ndk_home}" >> "$GITHUB_ENV"
 
       - name: Set up Rust and cargo-ndk
@@ -237,6 +346,7 @@ jobs:
         with:
           workspaces: apps/cli-rs
           key: android-mobile-uniffi
+          cache-on-failure: 'true'
 
       - name: Package Android jniLibs, unstripped symbols, and Kotlin bindings
         shell: bash

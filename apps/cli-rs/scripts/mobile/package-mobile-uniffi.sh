@@ -66,8 +66,15 @@ find_android_llvm_strip() {
   local ndk_dir
   for ndk_dir in "${ndk_candidates[@]}"; do
     [[ -d "$ndk_dir" ]] || continue
+    local direct_hit
+    for direct_hit in "$ndk_dir"/toolchains/llvm/prebuilt/*/bin/llvm-strip; do
+      if [[ -x "$direct_hit" ]]; then
+        echo "$direct_hit"
+        return 0
+      fi
+    done
     local hit=""
-    hit="$(find "$ndk_dir/toolchains/llvm/prebuilt" -type f -name llvm-strip 2>/dev/null | head -n 1 || true)"
+    hit="$(find "$ndk_dir/toolchains/llvm/prebuilt" \( -type f -o -type l \) -name llvm-strip 2>/dev/null | head -n 1 || true)"
     if [[ -n "$hit" && -x "$hit" ]]; then
       echo "$hit"
       return 0
@@ -158,8 +165,9 @@ EOF
     require_cmd "$cmd"
   done
 
-  local installed_targets
-  installed_targets="$(rustup target list --installed)"
+  mkdir -p "$out_dir"
+  out_dir="$(cd "$out_dir" && pwd)"
+
   local ios_targets=()
   if [[ "$sim_only" -eq 1 ]]; then
     ios_targets=("aarch64-apple-ios-sim")
@@ -170,17 +178,19 @@ EOF
       "x86_64-apple-ios"
     )
   fi
-  for target in "${ios_targets[@]}"; do
-    if ! grep -qx "$target" <<<"$installed_targets"; then
-      echo "ERROR: Rust target '$target' is not installed. Run: rustup target add $target" >&2
-      exit 1
-    fi
-  done
 
   cd "$CLI_RS_DIR"
   export IPHONEOS_DEPLOYMENT_TARGET="$deployment_target"
 
   if [[ "$skip_build" -eq 0 ]]; then
+    local installed_targets
+    installed_targets="$(rustup target list --installed)"
+    for target in "${ios_targets[@]}"; do
+      if ! grep -qx "$target" <<<"$installed_targets"; then
+        echo "ERROR: Rust target '$target' is not installed. Run: rustup target add $target" >&2
+        exit 1
+      fi
+    done
     for target in "${ios_targets[@]}"; do
       echo "==> Building lody-mobile-uniffi (--profile $profile, $target, iOS $deployment_target)..."
       cargo build --locked ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} -p lody-mobile-uniffi --target "$target"
@@ -388,6 +398,7 @@ EOF
   local unstripped_dir="$work_dir/unstripped"
   local android_pkg_dir="$work_dir/android-pkg"
   mkdir -p "$unstripped_dir/jniLibs" "$android_pkg_dir/jniLibs" "$out_dir"
+  out_dir="$(cd "$out_dir" && pwd)"
 
   cd "$CLI_RS_DIR"
 
