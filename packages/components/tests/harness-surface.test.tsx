@@ -956,6 +956,38 @@ describe('harness permissions and plugins pages', () => {
     });
     expect(card('Automatic review').disabled).toBe(true);
     expect(card('Full access').disabled).toBe(false);
+    expect(container.textContent).toContain('Sandbox unavailable on machine-a');
+    expect(container.textContent).toContain('sessions run without sandboxing');
+    expect(container.textContent).toContain('Requires OS sandboxing on this device.');
+  });
+
+  it('does not show the sandbox-unavailable notice when all modes are offered or under an ask-only ceiling', async () => {
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(container.textContent).not.toContain('Sandbox unavailable');
+
+    capabilities.current = {
+      ...capabilities.current,
+      capability: sorbetEntry({
+        configOptions: [
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            type: 'select',
+            currentValue: 'ask',
+            options: [{ value: 'ask', name: 'Ask' }],
+          },
+        ],
+      }),
+    };
+    await act(async () => {
+      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+    });
+    expect(card('Automatic review').disabled).toBe(true);
+    expect(card('Full access').disabled).toBe(true);
+    expect(container.textContent).not.toContain('Sandbox unavailable');
+    expect(container.textContent).toContain('Not offered by this device’s agent.');
   });
 
   it('attaches a workspace MCP server to new conversations by default', async () => {
@@ -1113,7 +1145,11 @@ describe('harness permissions and plugins pages', () => {
       harness.applyHostSettings(
         {
           sandboxMode: 'workspace-write',
-          network: { mode: 'allowlist', allowedDomains: ['api.github.com'], allowLocalBinding: true },
+          network: {
+            mode: 'allowlist',
+            allowedDomains: ['api.github.com'],
+            allowLocalBinding: true,
+          },
         },
         true
       );
@@ -1134,8 +1170,10 @@ describe('harness permissions and plugins pages', () => {
     );
     expect(domainInput).not.toBeNull();
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
-        ?.set;
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
       setter?.call(domainInput, 'https://Registry.npmjs.org/packages');
       domainInput?.dispatchEvent(new Event('input', { bubbles: true }));
     });

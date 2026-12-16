@@ -1408,10 +1408,14 @@ export class AgentClient {
 
       if (update.sessionUpdate === 'notice') {
         if (update.severity === 'warning' || update.severity === 'error') {
-          const message = update.description
-            ? `${update.title}: ${update.description}`
-            : update.title;
-          this.options.onAgentWarning?.({ message, source: 'agentNotice' });
+          const structuredNotice = decodeNoticeFromSessionInfoMeta(
+            update._meta as Record<string, unknown> | null | undefined
+          );
+          const source = structuredNotice?.source ?? 'agentNotice';
+          const message =
+            structuredNotice?.message ??
+            (update.description ? `${update.title}: ${update.description}` : update.title);
+          this.options.onAgentWarning?.({ message, source });
         }
         return;
       }

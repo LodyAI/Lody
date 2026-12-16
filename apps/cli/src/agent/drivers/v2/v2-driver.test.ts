@@ -2742,4 +2742,80 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('preserves structured _meta.lody.notice source and message on V2 notice updates and falls back to agentNotice', async () => {
+    const warnings: Array<{ message: string; source?: string }> = [];
+    const agent = v2
+      .agent({ name: 'v2-notice-agent', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-notice-agent', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-notice-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        queueMicrotask(() => {
+          void (async () => {
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'notice',
+                severity: 'warning',
+                title: 'Sandbox unavailable',
+                description: 'Missing bwrap',
+                _meta: {
+                  lody: {
+                    notice: {
+                      level: 'warning',
+                      source: 'sandboxUnavailable',
+                      message: 'OS sandboxing is unavailable (missing bwrap)',
+                    },
+                  },
+                },
+              },
+            });
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'notice',
+                severity: 'warning',
+                title: 'Heads up',
+                description: 'Plain warning',
+              },
+            });
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            });
+          })();
+        });
+        return { messageId: 'msg-notice-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'sess-v2-notice' as SessionId,
+        onAgentWarning: (warning) => {
+          warnings.push({ message: warning.message, source: warning.source });
+        },
+      },
+      async ({ client, clientStream }) => {
+        const started = await client.startSession(clientStream, '/workspace');
+        await client.prompt(started.sessionId, [{ type: 'text', text: 'check notices' }]);
+      }
+    );
+
+    expect(warnings).toEqual([
+      {
+        source: 'sandboxUnavailable',
+        message: 'OS sandboxing is unavailable (missing bwrap)',
+      },
+      {
+        source: 'agentNotice',
+        message: 'Heads up: Plain warning',
+      },
+    ]);
+  });
 });
