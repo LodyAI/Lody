@@ -5176,6 +5176,7 @@ export async function sendSessionChatResult(
           userId: requesterUserId,
           timestamp: userTurn.timestamp,
           inputConfig,
+          timeoutMs: client.sessionSteerTimeoutMs ?? 5_000,
         });
       }
     );
