@@ -141,15 +141,27 @@ test('E3 encrypted attachment, remote file preview and Today persistence', async
   expect(d.transfers.uploads).toBeGreaterThan(0)
   expect(d.transfers.downloads).toBeGreaterThan(0)
   const sessionId = new URL(d.page.url()).hash.split('?')[0].split('/').at(-1)!
-  const response = await d.preview(workspaceId, sessionId, 'preview.txt')
+  const { e2eeRpcRequestStream } =
+    await import('../../../packages/loro-streams-rpc/src/e2ee-resource.ts')
+  const requestStream = e2eeRpcRequestStream(workspaceId, d.server.readyInfo.machineId)
+  const sent = d.page.waitForRequest(
+    (req) =>
+      req.method() === 'POST' &&
+      decodeURIComponent(new URL(req.url()).pathname) === '/ds/lody-ec/' + requestStream,
+    { timeout: 20000 }
+  )
+  const [response] = await Promise.all([
+    d.page.evaluate(
+      (id) => Reflect.get(window, '__LODY_E2E_BRIDGE__').openRemoteText(id, 'preview.txt'),
+      sessionId
+    ),
+    sent
+  ])
   expect(response).toMatchObject({
-    ok: true,
-    result: {
-      status: 'ok',
-      path: 'preview.txt',
-      digest: 'sha256:' + createHash('sha256').update(content).digest('hex'),
-      text: { text: content }
-    }
+    status: 'ok',
+    path: 'preview.txt',
+    digest: 'sha256:' + createHash('sha256').update(content).digest('hex'),
+    text: { text: content }
   })
   await navigate(d, '/desktop-core/today')
   const section = d.page.locator('[data-today-date]').first()

@@ -125,6 +125,7 @@ export function createEncryptedDispatchLegacy(options: {
             return yield* makeEncryptedStreamsChannel<Call, Reply>({
               workspaceId: options.workspaceId,
               requesterDevice: prepared.requesterDevice,
+              requesterDeviceId: prepared.requesterDeviceId,
               client,
               acceptResponse: async (original, call, frame) => {
                 if (call.kind === 'dispatch')

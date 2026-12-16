@@ -28,13 +28,12 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   `e2ee_member_removed`; never as generic `e2ee_rpc_denied`.
 - Encrypted dispatch retains exact frames across retry/fallback. Receipt ACK never
   completes the shared execution claim. [Ownership/close](README.md#encrypted-dispatch).
-- Request stream ids are workspace/machine scoped:
-  `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
+- Encrypted Streams replies use the verified request signer’s ledger device ID.
+- Ordinary `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
   `<workspaceId>:rpc:req:<machineId>`.
-- New Web runtime clients share one workspace-level response stream per runtime:
-  `getLoroWorkspaceRpcResponseStreamId(workspaceId)` returns `<workspaceId>:rpc:res`,
-  and the runtime appends `:<uuid>` before sending that exact stream id in each
-  request `replyTo`.
+- Web runtimes share one response stream per workspace. Append `:<uuid>` to
+  `getLoroWorkspaceRpcResponseStreamId(workspaceId)` (`<workspaceId>:rpc:res`)
+  and send that exact ID in each request’s `replyTo`.
 - `getLoroMachineRpcResponseStreamId(workspaceId, machineId)` remains the legacy
   response stream base for direct `LoroStreamsMachineRpcClient` construction and
   old clients. Servers must continue to append to the request's `replyTo` and accept

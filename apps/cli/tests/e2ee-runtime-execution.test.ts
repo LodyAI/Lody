@@ -4613,6 +4613,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           >({
             workspaceId: 'workspace',
             requesterDevice: hex(fixture.owner.publicKey.toBytes()),
+            requesterDeviceId: hex(fixture.owner.deviceId),
             client: streamsClient as unknown as Parameters<
               typeof makeEncryptedRpcListener
             >[0]['client'],
