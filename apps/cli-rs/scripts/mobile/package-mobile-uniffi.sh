@@ -421,9 +421,9 @@ EOF
       -t arm64-v8a \
       -t armeabi-v7a \
       -t x86_64 \
-      -p "$min_sdk" \
+      --platform "$min_sdk" \
       -o "$unstripped_dir/jniLibs" \
-      build --locked --release -p lody-mobile-uniffi
+      build --locked --release --package lody-mobile-uniffi
   else
     local target_dir="${CARGO_TARGET_DIR:-$CLI_RS_DIR/target}"
     local abi_map=(
