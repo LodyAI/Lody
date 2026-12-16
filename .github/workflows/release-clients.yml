@@ -125,7 +125,6 @@ jobs:
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
       LODY_REQUIRE_RUST_CLI: '1'
-      LODY_RUST_CLI_STAGE_DIR: ${{ runner.temp }}/lody-rust-cli
       CARGO_TERM_COLOR: always
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       GIT_TERMINAL_PROMPT: '0'
@@ -292,7 +291,6 @@ jobs:
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
       LODY_REQUIRE_RUST_CLI: '1'
-      LODY_RUST_CLI_STAGE_DIR: ${{ runner.temp }}/lody-rust-cli
       CARGO_TERM_COLOR: always
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       GIT_TERMINAL_PROMPT: '0'
@@ -415,7 +413,6 @@ jobs:
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
       LODY_REQUIRE_RUST_CLI: '1'
-      LODY_RUST_CLI_STAGE_DIR: ${{ runner.temp }}/lody-rust-cli
       CARGO_TERM_COLOR: always
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       GIT_TERMINAL_PROMPT: '0'
@@ -496,6 +493,7 @@ jobs:
           PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
         shell: bash
         run: |
+          echo "LODY_RUST_CLI_STAGE_DIR=${RUNNER_TEMP}/lody-rust-cli" >> "$GITHUB_ENV"
           if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
@@ -818,7 +816,6 @@ jobs:
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
       LODY_REQUIRE_RUST_CLI: '1'
-      LODY_RUST_CLI_STAGE_DIR: ${{ runner.temp }}/lody-rust-cli
       CARGO_TERM_COLOR: always
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       GIT_TERMINAL_PROMPT: '0'
