@@ -21,9 +21,8 @@ use lody_mobile_projection::{
     StatusViewCommandResult,
 };
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEventKindV2, MobileClientEventV2,
-    MobileEventListenerV2, MobileExternalDocUpdate, MobileProductionConfig,
-    open_mobile_lody_client_production,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileEventListener, MobileProductionConfig, open_mobile_lody_client_production,
 };
 use lody_ports::{
     DataPlaneSyncPort, LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision,
@@ -1407,12 +1406,12 @@ impl MobileAuthBridge for StubAuthBridge {
 }
 
 #[derive(Default)]
-struct CapturingListenerV2 {
-    events: Mutex<Vec<MobileClientEventV2>>,
+struct CapturingListener {
+    events: Mutex<Vec<MobileClientEvent>>,
     notify: Condvar,
 }
 
-impl CapturingListenerV2 {
+impl CapturingListener {
     fn wait_for<F>(&self, timeout_dur: Duration, mut pred: F) -> Vec<RuntimeEventEnvelope>
     where
         F: FnMut(&[RuntimeEventEnvelope]) -> bool,
@@ -1422,7 +1421,7 @@ impl CapturingListenerV2 {
             let envs: Vec<RuntimeEventEnvelope> = guard
                 .iter()
                 .filter_map(|ev| match &ev.kind {
-                    MobileClientEventKindV2::Runtime { event_json } => {
+                    MobileClientEventKind::Runtime { event_json } => {
                         serde_json::from_str::<RuntimeEventEnvelope>(event_json).ok()
                     }
                     _ => None,
@@ -1440,7 +1439,7 @@ impl CapturingListenerV2 {
                 return guard
                     .iter()
                     .filter_map(|ev| match &ev.kind {
-                        MobileClientEventKindV2::Runtime { event_json } => {
+                        MobileClientEventKind::Runtime { event_json } => {
                             serde_json::from_str::<RuntimeEventEnvelope>(event_json).ok()
                         }
                         _ => None,
@@ -1451,24 +1450,18 @@ impl CapturingListenerV2 {
     }
 }
 
-impl MobileEventListenerV2 for CapturingListenerV2 {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
+impl MobileEventListener for CapturingListener {
+    fn on_client_event(&self, event: MobileClientEvent) {
         let mut guard = self.events.lock().expect("events lock");
         guard.push(event);
         self.notify.notify_all();
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
-struct ListenerAdapter(Arc<CapturingListenerV2>);
-impl MobileEventListenerV2 for ListenerAdapter {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
-        self.0.on_client_event_v2(event);
-    }
-
-    fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-        self.0.on_external_doc_update(update);
+struct ListenerAdapter(Arc<CapturingListener>);
+impl MobileEventListener for ListenerAdapter {
+    fn on_client_event(&self, event: MobileClientEvent) {
+        self.0.on_client_event(event);
     }
 }
 
@@ -1508,15 +1501,15 @@ fn uniffi_production_client_s3_s4_runtime_calls_and_events_end_to_end() {
     })
     .expect("open_mobile_lody_client_production");
 
-    let listener = Arc::new(CapturingListenerV2::default());
+    let listener = Arc::new(CapturingListener::default());
     client
-        .start_v2(
+        .start(
             Box::new(StubAuthBridge),
             None,
             None,
             Box::new(ListenerAdapter(listener.clone())),
         )
-        .expect("start_v2");
+        .expect("start");
     client
         .verify_plaintext_workspace(ws_id.to_string())
         .expect("verify plaintext");

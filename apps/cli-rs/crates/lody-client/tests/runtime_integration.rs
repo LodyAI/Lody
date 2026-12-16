@@ -1791,16 +1791,10 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Some(proj) = runtime.projection_snapshot(&ws)
-                && proj.sessions.contains_key("sess-2")
-            {
+            if runtime.cached_session_title(&ws, "sess-2").as_deref() == Some("Remote Session") {
                 assert!(
-                    !proj.sessions.contains_key("comment-legacy"),
+                    !runtime.has_cached_session(&ws, "comment-legacy"),
                     "legacy session-comment-* must never project as a session"
-                );
-                assert_eq!(
-                    proj.sessions["sess-2"].title.as_deref(),
-                    Some("Remote Session")
                 );
                 break;
             }

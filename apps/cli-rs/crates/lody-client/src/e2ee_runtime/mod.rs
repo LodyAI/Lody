@@ -1,9 +1,11 @@
-//! Real E2EE 0.21 client runtime split along deep information-hiding boundaries:
-//! - [`binding`]: account, workspace, `RepoClient`, and store lifecycle binding + content I/O gates
-//! - [`pairing`]: account-device pairing initiation, approval, completion, pending list, withdraw, decline
-//! - [`recovery`]: Recovery Vault (file, password, typed Passkey PRF) and KEK rewrap
-//! - [`projection`]: single-oracle `status_snapshot()` projection, notification subkeys, `rpc-secret v2`,
-//!   `machine/agent-config`, and `${workspaceId}:dn` device notes.
+//! Real E2EE 0.21 client runtime split along deep domain boundaries:
+//! - [`custody`]: unified single-unwrap workspace custody unsealing & KEK-sealed local state
+//! - [`lifecycle`]: explicit [`WorkspaceE2eeSlot`] lifecycle, `RepoClient` I/O gates, ledger/epoch ops
+//! - [`pairing`]: account-device pairing, member admission, and remote machine offer lifecycle
+//! - [`recovery`]: Recovery Vault (`E2eeCloudRpcPort` + `E2eeRuntime` commands) & v2 JSON bundles
+//! - [`ops`]: S5 RPC dispatch, workspace status/refresh/create, member invites, machine sharing
+//! - [`pins`]: persistent `WorkspaceModePins` quarantine (`R46`)
+//! - [`projection`]: single-oracle `status_snapshot()`, notification keys, `rpc-secret v2`, device notes
 //!
 //! Hard invariants (`apps/cli-rs/AGENTS.md`):
 //! - Credential non-leakage & AAD binding: never expose 32B device credentials to Streams/`RepoClient`/logs;
@@ -11,35 +13,35 @@
 //! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
 //! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
 
-mod binding;
-mod custody_state;
-mod legacy;
-mod machine_admission;
+mod custody;
+mod lifecycle;
+mod ops;
 mod pairing;
 mod pins;
 mod projection;
 mod recovery;
-mod s5_members_and_recovery;
-mod s5_ops;
-mod s5_recovery;
 
-pub use binding::encode_key_bundle_cbor;
+pub use custody::encode_key_bundle_cbor;
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
-use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort, E2eeStateV2};
+use crate::e2ee::{
+    ClientE2eeEngine, E2eeCloudRpcPort, E2eeStateV2, ExportedNotificationKey, ListedDeviceEntry,
+    PendingPairingEntryDto,
+};
 use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 use crate::host_bridge::{ClientHostBridge, RemoteMachineRpcPort};
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
-use binding::WorkspaceEntry;
+use lifecycle::WorkspaceE2eeSlot;
 use lody_core::LodyControlBackend;
 use lody_mobile_projection::{E2eeAutoPairRecord, E2eeStateEvent};
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::GroupId;
+use loro_e2ee::loro_e2ee_core::protocol::vault::RecoveryVault;
 use loro_e2ee::{
-    CoreLedgerVerifier, E2eeBackend, E2eeRuntimeConfig, E2eeStore, LedgerVerifier,
+    AccountPairingStatus, CoreLedgerVerifier, E2eeBackend, E2eeStore, LedgerVerifier,
     RepoClientKeyringSync, RepoClientNamespaceWiper,
 };
 use loro_repo_client::RepoClient;
@@ -154,17 +156,16 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: WorkspaceModePins,
-    content_remotes: RwLock<BTreeSet<WorkspaceId>>,
-    pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
-    pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
+    pub(super) workspaces: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
     pub(super) pending_machine_offers:
-        AsyncMutex<BTreeMap<String, s5_ops::PendingMachineOfferState>>,
-    pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, s5_ops::StoredLinkSecret>>,
+        AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
+    pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
     pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
     pending_pairing_codes: AsyncMutex<BTreeMap<String, Zeroizing<String>>>,
     pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
-    pending_member_joins: AsyncMutex<BTreeMap<String, custody_state::PersistedPendingJoin>>,
-    cached_vault_state: AsyncMutex<Option<custody_state::PersistedVaultState>>,
+    pending_member_joins: AsyncMutex<BTreeMap<String, custody::PersistedPendingJoin>>,
+    cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
+    pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
 }
@@ -211,9 +212,7 @@ impl LoroE2eeRuntimeEngine {
             runtime_event_sink: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
-            content_remotes: RwLock::new(BTreeSet::new()),
-            unlocked_workspaces: RwLock::new(BTreeSet::new()),
-            workspaces: AsyncMutex::new(BTreeMap::new()),
+            workspaces: RwLock::new(BTreeMap::new()),
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
@@ -221,6 +220,7 @@ impl LoroE2eeRuntimeEngine {
             pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
             pending_member_joins: AsyncMutex::new(BTreeMap::new()),
             cached_vault_state: AsyncMutex::new(None),
+            cached_recovery_vault: AsyncMutex::new(None),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
         }
@@ -283,7 +283,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         expected_genesis_hex: Option<&str>,
     ) -> PortResult<zeroize::Zeroizing<String>> {
-        binding::resolve_active_device_credential_hex(self, workspace_id, expected_genesis_hex)
+        custody::resolve_active_device_credential_hex(self, workspace_id, expected_genesis_hex)
             .await
     }
 
@@ -332,7 +332,7 @@ impl LoroE2eeRuntimeEngine {
 
     /// Returns `true` when `workspace_id` has an authenticated content remote ready.
     pub(super) fn has_content_remote(&self, workspace_id: &WorkspaceId) -> bool {
-        self.content_remotes.read().contains(workspace_id)
+        self.has_slot_content_remote(workspace_id)
     }
 
     pub(super) fn kek_adapter(
@@ -347,21 +347,12 @@ impl LoroE2eeRuntimeEngine {
         )
     }
 
-    pub(super) fn build_runtime_config(
-        &self,
-        workspace_id: &WorkspaceId,
-        key_id: &str,
-        writer: &str,
-    ) -> E2eeRuntimeConfig {
-        binding::build_runtime_config(self, workspace_id, key_id, writer)
-    }
-
     pub(super) async fn resolve_runtime_for_command(
         &self,
         workspace_id: &WorkspaceId,
         group_id: Option<GroupId>,
     ) -> PortResult<Arc<loro_e2ee::E2eeRuntime>> {
-        binding::resolve_runtime_for_command(self, workspace_id, group_id).await
+        lifecycle::resolve_runtime_for_command(self, workspace_id, group_id).await
     }
 
     pub(super) fn active_remote_rpc(&self) -> PortResult<&dyn RemoteMachineRpcPort> {
@@ -375,16 +366,11 @@ impl LoroE2eeRuntimeEngine {
 #[async_trait]
 impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     fn set_content_remote_ready(&self, workspace: &WorkspaceId, ready: bool) {
-        let mut remotes = self.content_remotes.write();
-        if ready {
-            remotes.insert(workspace.clone());
-        } else {
-            remotes.remove(workspace);
-        }
+        self.set_slot_content_remote_ready(workspace, ready);
     }
 
     fn clear_content_remotes(&self) {
-        self.content_remotes.write().clear();
+        self.clear_slot_content_remotes();
     }
 
     async fn content_grant(
@@ -439,6 +425,12 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         next_mode: &WorkspaceSecurityMode,
     ) -> PortResult<()> {
+        if matches!(next_mode, WorkspaceSecurityMode::Unknown) {
+            self.workspaces
+                .write()
+                .entry(workspace_id.clone())
+                .or_insert(WorkspaceE2eeSlot::Isolated);
+        }
         let proof =
             VerifiedPinProof::from_host_pin_assertion(workspace_id.clone(), next_mode.clone())?;
         self.commit_verified_pin(proof)
@@ -449,7 +441,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         plaintext: &[u8],
     ) -> PortResult<Vec<u8>> {
-        binding::seal_outbound_bytes(self, workspace_id, plaintext).await
+        lifecycle::seal_outbound_bytes(self, workspace_id, plaintext).await
     }
 
     async fn open_inbound_bytes(
@@ -457,7 +449,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &[u8],
     ) -> PortResult<Vec<u8>> {
-        binding::open_inbound_bytes(self, workspace_id, payload).await
+        lifecycle::open_inbound_bytes(self, workspace_id, payload).await
     }
 
     fn engine_mode_name(&self) -> &'static str {
@@ -482,6 +474,125 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
         Box::pin(self.handle_s5_rpc(method, params)).await
+    }
+
+    async fn export_notification_keys_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        max_count: usize,
+    ) -> PortResult<Vec<ExportedNotificationKey>> {
+        let (keys, _state) = self
+            .export_notification_keys_typed(workspace_id, max_count)
+            .await?;
+        Ok(keys)
+    }
+
+    async fn rpc_secret_send_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        method: &str,
+        secret: &str,
+        payload: Value,
+    ) -> PortResult<Value> {
+        self.rpc_secret_send_typed(workspace_id, machine_id, method, secret, &payload)
+            .await
+    }
+
+    async fn agent_config_rpc_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        operation: &str,
+        payload: Value,
+    ) -> PortResult<Value> {
+        self.agent_config_rpc_typed(workspace_id, machine_id, operation, &payload)
+            .await
+    }
+
+    async fn pair_list_pending_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<PendingPairingEntryDto>> {
+        let entries = LoroE2eeRuntimeEngine::pair_list_pending_typed(self, workspace_id).await?;
+        Ok(entries
+            .into_iter()
+            .map(|e| PendingPairingEntryDto {
+                request_id: e.request_id,
+                status: match e.status {
+                    AccountPairingStatus::Pending => "pending",
+                    AccountPairingStatus::Approved => "approved",
+                    AccountPairingStatus::Declined => "declined",
+                    AccountPairingStatus::Withdrawn => "withdrawn",
+                    AccountPairingStatus::Expired => "expired",
+                }
+                .to_string(),
+                device_name: e.device_name,
+                approximate_location: e.approximate_location,
+                requested_at_ms: e.created_at_ms,
+                expires_at_ms: e.expires_at_ms,
+            })
+            .collect())
+    }
+
+    async fn pair_withdraw_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        lookup_id: Option<&str>,
+    ) -> PortResult<Value> {
+        let (resolved_lookup, status) =
+            LoroE2eeRuntimeEngine::pair_withdraw_typed(self, workspace_id, lookup_id).await?;
+        let state = self.refresh_and_emit_status(workspace_id).await?;
+        Ok(serde_json::json!({
+            "workspaceId": workspace_id.0,
+            "lookupId": resolved_lookup,
+            "status": status,
+            "state": state,
+        }))
+    }
+
+    async fn pair_decline_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        request_id: &str,
+    ) -> PortResult<Value> {
+        let status =
+            LoroE2eeRuntimeEngine::pair_decline_typed(self, workspace_id, request_id).await?;
+        let state = self.refresh_and_emit_status(workspace_id).await?;
+        Ok(serde_json::json!({
+            "workspaceId": workspace_id.0,
+            "requestId": request_id,
+            "status": status,
+            "state": state,
+        }))
+    }
+
+    async fn list_devices_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<ListedDeviceEntry>> {
+        let (devices, _state) =
+            LoroE2eeRuntimeEngine::list_devices_typed(self, workspace_id).await?;
+        Ok(devices)
+    }
+
+    async fn write_device_note_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &str,
+        label: &str,
+        by: Option<&str>,
+    ) -> PortResult<bool> {
+        let (_dev, _lbl, written, _state) = LoroE2eeRuntimeEngine::write_device_note_typed(
+            self,
+            workspace_id,
+            device_id,
+            Some(label),
+            by.unwrap_or("approver"),
+            None,
+        )
+        .await?;
+        Ok(written)
     }
 
     async fn execute_e2ee_command(

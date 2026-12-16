@@ -2,7 +2,8 @@ use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::port::ClientEventKind;
 use crate::rooms::{
-    DEFAULT_REMOTE_ID, json_from_wire_value, machine_flock_id, session_doc_id, workspace_flock_id,
+    DEFAULT_REMOTE_ID, json_from_wire_value, machine_flock_id, parse_session_id_from_doc_id,
+    session_doc_id, workspace_flock_id,
 };
 use lody_mobile_projection::{
     Catalog, CatalogDeltaEmitter, CatalogLabels, FlockRow, MachinePresence, Project,
@@ -14,8 +15,8 @@ use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, EphemeralEntryWire, FlockEntry, FlockPageCursor, FlockReadBudget,
-    FlockScanQuery, FlockStateEntry, RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId,
+    ClientRequest, FlockEntry, FlockPageCursor, FlockReadBudget, FlockScanQuery, FlockStateEntry,
+    RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId,
 };
 use loro_repo_client::{FlockStateDelta, Namespace, Observed, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
@@ -155,17 +156,6 @@ fn apply_flock_snapshot_entries_into_map(
     Ok(())
 }
 
-fn wire_entries_to_ephemeral_rows(entries: &[EphemeralEntryWire]) -> Vec<(String, Value)> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            serde_json::to_value(&entry.value)
-                .ok()
-                .map(|val| (entry.key.clone(), val))
-        })
-        .collect()
-}
-
 /// Snapshot of synced raw Meta/Workspace/Machine Flocks and presence needed
 /// to evaluate all S1 projections (`requestCatalog`, `creationOptions`, etc.).
 #[derive(Clone)]
@@ -259,6 +249,106 @@ impl WorkspaceCatalogData {
             &CatalogLabels::default(),
         );
         meta.machine_ids.into_iter().collect()
+    }
+}
+
+/// Legacy catalog view projected from [`WorkspaceCatalogData`] for `ClientCommand` queries.
+pub(crate) struct LegacyCatalogSnapshot {
+    pub(crate) sessions: Vec<lody_mobile_projection::Session>,
+    pub(crate) projects: BTreeMap<String, Value>,
+    pub(crate) mcp_servers: BTreeMap<String, Value>,
+    pub(crate) agent_roles: BTreeMap<String, Value>,
+    pub(crate) pin_sections: BTreeMap<String, Value>,
+    pub(crate) git_identities: BTreeMap<String, Value>,
+    pub(crate) project_mcp_defaults: BTreeMap<String, Value>,
+    pub(crate) stale: bool,
+}
+
+impl WorkspaceCatalogCoordinator {
+    pub(crate) fn status_summary(&self) -> (bool, usize) {
+        let data = self.data.lock();
+        let meta = project_rows(
+            &map_to_flock_rows(&data.meta_rows),
+            "meta",
+            &CatalogLabels::default(),
+        );
+        (!data.baseline_ready, meta.sessions.len())
+    }
+
+    pub(crate) fn legacy_catalog_snapshot(&self) -> LegacyCatalogSnapshot {
+        let data = self.data.lock();
+        let meta = project_rows(
+            &map_to_flock_rows(&data.meta_rows),
+            "meta",
+            &CatalogLabels::default(),
+        );
+        let mut projects = BTreeMap::new();
+        let mut mcp_servers = BTreeMap::new();
+        let mut agent_roles = BTreeMap::new();
+        let mut pin_sections = BTreeMap::new();
+        let mut git_identities = BTreeMap::new();
+        let mut project_mcp_defaults = BTreeMap::new();
+        for (key, val) in data.workspace_rows.values() {
+            let [family, id] = key.as_slice() else {
+                continue;
+            };
+            let (Some(family), Some(id)) = (family.as_str(), id.as_str()) else {
+                continue;
+            };
+            let target = match family {
+                "project" => &mut projects,
+                "mcpServer" => &mut mcp_servers,
+                "agentRole" => &mut agent_roles,
+                "pinSection" => &mut pin_sections,
+                "gitId" => &mut git_identities,
+                "projectMcpDefault" => &mut project_mcp_defaults,
+                _ => continue,
+            };
+            target.insert(id.to_string(), val.clone());
+        }
+        LegacyCatalogSnapshot {
+            sessions: meta.sessions,
+            projects,
+            mcp_servers,
+            agent_roles,
+            pin_sections,
+            git_identities,
+            project_mcp_defaults,
+            stale: !data.baseline_ready,
+        }
+    }
+
+    pub(crate) fn search_session_ids(&self, query: &str) -> Vec<String> {
+        let needle = query.trim().to_ascii_lowercase();
+        let data = self.data.lock();
+        let meta = project_rows(
+            &map_to_flock_rows(&data.meta_rows),
+            "meta",
+            &CatalogLabels::default(),
+        );
+        let mut matched = BTreeSet::new();
+        for s in &meta.sessions {
+            let raw_title = data.meta_rows.values().find_map(|(k, v)| {
+                let [h, doc_id, field] = k.as_slice() else {
+                    return None;
+                };
+                if h.as_str() == Some("m")
+                    && field.as_str() == Some("title")
+                    && doc_id.as_str().and_then(parse_session_id_from_doc_id) == Some(s.id.as_str())
+                {
+                    v.as_str()
+                } else {
+                    None
+                }
+            });
+            if needle.is_empty()
+                || s.id.to_ascii_lowercase().contains(&needle)
+                || raw_title.is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+            {
+                matched.insert(s.id.clone());
+            }
+        }
+        matched.into_iter().collect()
     }
 }
 
@@ -591,7 +681,7 @@ impl WorkspaceCatalogCoordinator {
             .ephemeral(RoomKey::meta(), "presence")
             .read()
             .await
-            .map(|entries| wire_entries_to_ephemeral_rows(&entries))
+            .map(|entries| crate::rooms::PresenceRows::from_wire_entries(&entries))
             .unwrap_or_default();
 
         let now_ms = self.clock.now_epoch_ms().as_u64();

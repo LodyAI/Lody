@@ -87,10 +87,8 @@ impl RawRoostTurn {
         }
         let content = if let Some(raw_json) = turn.get("content_json").and_then(Value::as_str) {
             serde_json::from_str::<Value>(raw_json).ok()?
-        } else if let Some(direct) = turn.get("content") {
-            direct.clone()
         } else {
-            return None;
+            turn.get("content")?.clone()
         };
         Some(Self {
             turn_id,
@@ -304,11 +302,10 @@ fn parse_patch_path(val: &Value) -> Option<Vec<PatchSegment>> {
         }
         if let Some(key) = obj.get("key").and_then(Value::as_str) {
             out.push(PatchSegment::Key(key.to_string()));
-        } else if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+        } else {
+            let idx = obj.get("index").and_then(Value::as_u64)?;
             let idx_usize = usize::try_from(idx).ok()?;
             out.push(PatchSegment::Index(idx_usize));
-        } else {
-            return None;
         }
     }
     Some(out)

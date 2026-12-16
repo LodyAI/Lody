@@ -10,7 +10,7 @@ use crate::today::types::{
 use lody_mobile_projection::doc_fields_from_meta;
 use lody_ports::{PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::RoomKey;
-use loro_repo_client::{NamespaceConfig, ReadMode, RepoClient};
+use loro_repo_client::{ReadMode, RepoClient};
 use parking_lot::RwLock;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -31,14 +31,6 @@ where
         },
         Err(_) => handle.block_on(fut),
     }
-}
-
-fn namespace_config_for(
-    e2ee_engine: Option<&Arc<dyn ClientE2eeEngine>>,
-    workspace_id: &WorkspaceId,
-    remote_id: Option<String>,
-) -> PortResult<NamespaceConfig> {
-    crate::runtime::namespace_config_for_engine(e2ee_engine, workspace_id, remote_id, false)
 }
 
 /// Persistent `:meta` Flock store for registered non-empty Today dates (`["e", docId]`, `["m", docId]`).
@@ -95,8 +87,13 @@ impl RepoTodayMetaStore {
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
-        let cfg = namespace_config_for(e2ee.as_ref(), &ws, remote_id)?;
-        let ns = self.repo_client.namespace(&ws.0, cfg);
+        let ns = crate::util::open_guarded_namespace_for_engine(
+            &self.repo_client,
+            e2ee.as_ref(),
+            &ws,
+            remote_id,
+            false,
+        )?;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
         let scan = scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await?;
         let prefix = get_today_doc_id_prefix(user_id);
@@ -150,8 +147,13 @@ impl RepoTodayMetaStore {
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
-        let cfg = namespace_config_for(e2ee.as_ref(), &ws, remote_id)?;
-        let ns = self.repo_client.namespace(&ws.0, cfg);
+        let ns = crate::util::open_guarded_namespace_for_engine(
+            &self.repo_client,
+            e2ee.as_ref(),
+            &ws,
+            remote_id,
+            false,
+        )?;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
         let scan = scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await?;
         let mut has_m = false;
@@ -194,8 +196,13 @@ impl RepoTodayMetaStore {
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
-        let cfg = namespace_config_for(e2ee.as_ref(), &ws, remote_id)?;
-        let ns = self.repo_client.namespace(&ws.0, cfg);
+        let ns = crate::util::open_guarded_namespace_for_engine(
+            &self.repo_client,
+            e2ee.as_ref(),
+            &ws,
+            remote_id,
+            false,
+        )?;
         let ops = vec![flock_put(&["e", &doc_id], &Value::Bool(true))?];
         ns.meta().batch(ops, None).await.map_err(map_client_err)?;
         Ok(true)
@@ -264,14 +271,20 @@ impl MetaSessionTitleResolver {
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|rt| Arc::clone(rt.e2ee_engine()));
-        let cfg = match namespace_config_for(e2ee.as_ref(), &ws, None) {
-            Ok(c) => c,
+        let cfg = match crate::util::open_guarded_namespace_for_engine(
+            &self.repo_client,
+            e2ee.as_ref(),
+            &ws,
+            None,
+            false,
+        ) {
+            Ok(ns) => ns,
             Err(err) => {
                 drop(err);
                 return None;
             }
         };
-        let ns = self.repo_client.namespace(&ws.0, cfg);
+        let ns = cfg;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
         let scan = match scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await {
             Ok(s) => s,
@@ -323,14 +336,19 @@ impl MetaSessionTitleResolver {
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|rt| Arc::clone(rt.e2ee_engine()));
-        let cfg = match namespace_config_for(e2ee.as_ref(), &ws, None) {
-            Ok(c) => c,
+        let _ns = match crate::util::open_guarded_namespace_for_engine(
+            &self.repo_client,
+            e2ee.as_ref(),
+            &ws,
+            None,
+            false,
+        ) {
+            Ok(ns) => ns,
             Err(err) => {
                 drop(err);
                 return None;
             }
         };
-        let _ns = self.repo_client.namespace(&ws.0, cfg);
         let scan = match scan_flock_room_all(
             &self.repo_client,
             &ws,
@@ -370,14 +388,9 @@ impl TodayTitleResolverPort for MetaSessionTitleResolver {
     fn resolve_session_title(&self, workspace_id: &str, session_id: &str) -> Option<String> {
         let ws = WorkspaceId(workspace_id.to_string());
         if let Some(rt) = self.runtime.read().as_ref().and_then(Weak::upgrade)
-            && let Some(proj) = rt.projection_snapshot(&ws)
-            && let Some(sess) = proj.sessions.get(session_id)
-            && let Some(raw_title) = sess.title.as_deref()
+            && let Some(title) = rt.cached_session_title(&ws, session_id)
         {
-            let title = raw_title.trim();
-            if !title.is_empty() {
-                return Some(title.to_string());
-            }
+            return Some(title);
         }
         block_on_tokio(
             &self.runtime_handle,

@@ -247,8 +247,8 @@ impl LodyExternalDocBridge {
             }
         };
         let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
-        let config = crate::runtime::namespace_config_for_mode(workspace_id, &mode, remote_id)?;
-        let ns = self.repo_client.namespace(&workspace_id.0, config);
+        let ns =
+            crate::util::open_guarded_namespace(&self.repo_client, workspace_id, &mode, remote_id)?;
         Ok(ns.doc(raw_doc_id, None))
     }
 

@@ -1,8 +1,7 @@
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
-    MobileExternalDocUpdate, MobileProductionConfig, MobileTodayCommand, MobileTodayEvent,
-    MobileTodayEventListener, MobileTodayPasteKind, MobileTodaySetTodoState,
-    open_mobile_lody_client_production,
+    MobileProductionConfig, MobileTodayCommand, MobileTodayEvent, MobileTodayEventListener,
+    MobileTodayPasteKind, MobileTodaySetTodoState, open_mobile_lody_client_production,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +17,6 @@ impl MobileAuthBridge for DummyAuth {
 struct DummyListener;
 impl MobileEventListener for DummyListener {
     fn on_client_event(&self, _event: MobileClientEvent) {}
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 #[derive(Default)]

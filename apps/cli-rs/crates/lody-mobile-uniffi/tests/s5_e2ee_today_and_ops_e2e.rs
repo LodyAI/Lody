@@ -18,10 +18,10 @@ use lody_mobile_projection::{
     RuntimeEventTopic, is_s5_supported_method, s5_supported_methods, supported_methods,
 };
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKindV2,
-    MobileClientEventV2, MobileEventListener, MobileEventListenerV2, MobileExternalDocUpdate,
-    MobileKekCustodyBridge, MobileProductionConfig, MobileTodayCommand, MobileTodaySetTodoState,
-    open_mobile_lody_client_production,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileEventListener, MobileKekCustodyBridge, MobileProductionConfig, MobileTodayCommand,
+    MobileTodaySetTodoState, open_encrypted_attachment, open_mobile_lody_client_production,
+    seal_encrypted_attachment,
 };
 use lody_ports::{
     ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind,
@@ -106,22 +106,19 @@ struct NoopListener;
 
 impl MobileEventListener for NoopListener {
     fn on_client_event(&self, _event: MobileClientEvent) {}
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 #[derive(Default)]
-struct RecordingEventsV2 {
-    events: Mutex<Vec<MobileClientEventV2>>,
+struct RecordingEvents {
+    events: Mutex<Vec<MobileClientEvent>>,
     notify: std::sync::Condvar,
 }
 
-impl MobileEventListenerV2 for RecordingEventsV2 {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
+impl MobileEventListener for RecordingEvents {
+    fn on_client_event(&self, event: MobileClientEvent) {
         self.events.lock().expect("events lock").push(event);
         self.notify.notify_all();
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 struct MockWorkspaceLedger {
@@ -945,7 +942,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     let admin_dir = fresh_disk_dir("e2ee-admin");
     let joiner_dir = fresh_disk_dir("e2ee-joiner");
 
-    let events_capture = Arc::new(RecordingEventsV2::default());
+    let events_capture = Arc::new(RecordingEvents::default());
     let admin = open_mobile_lody_client_production(MobileProductionConfig {
         server_id: "srv-e2ee-s5".to_string(),
         base_data_dir: admin_dir.to_string_lossy().to_string(),
@@ -959,13 +956,13 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     })
     .expect("open admin prod");
     admin
-        .start_v2(
+        .start(
             Box::new(StaticAuthBridge("sess-tok-admin".to_string())),
             Some(Box::new(MemoryKekBridge)),
             None,
-            Box::new(RecordingEventsV2Proxy(Arc::clone(&events_capture))),
+            Box::new(RecordingEventsProxy(Arc::clone(&events_capture))),
         )
-        .expect("start admin v2");
+        .expect("start admin");
 
     // 1. e2eeCreateWorkspace + verify e2eeStateChanged emitted
     let created_json = admin
@@ -1013,14 +1010,14 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     .expect("parse refresh");
     assert_eq!(ref_val["state"], "unlocked");
 
-    // Verify at least one RuntimeContract.Event.e2eeStateChanged was emitted onto ClientEventBus -> MobileEventListenerV2!
+    // Verify at least one RuntimeContract.Event.e2eeStateChanged was emitted onto ClientEventBus -> MobileEventListener!
     let runtime_events: Vec<Value> = events_capture
         .events
         .lock()
         .expect("events")
         .iter()
         .filter_map(|e| match &e.kind {
-            MobileClientEventKindV2::Runtime { event_json } => {
+            MobileClientEventKind::Runtime { event_json } => {
                 serde_json::from_str::<Value>(event_json).ok()
             }
             _ => None,
@@ -1130,7 +1127,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         .expect("inviteUrl")
         .to_string();
 
-    let joiner_events = Arc::new(RecordingEventsV2::default());
+    let joiner_events = Arc::new(RecordingEvents::default());
     let joiner = open_mobile_lody_client_production(MobileProductionConfig {
         server_id: "srv-e2ee-joiner".to_string(),
         base_data_dir: joiner_dir.to_string_lossy().to_string(),
@@ -1144,11 +1141,11 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     })
     .expect("open joiner");
     joiner
-        .start_v2(
+        .start(
             Box::new(StaticAuthBridge("sess-tok-joiner".to_string())),
             Some(Box::new(MemoryKekBridge)),
             None,
-            Box::new(RecordingEventsV2Proxy(Arc::clone(&joiner_events))),
+            Box::new(RecordingEventsProxy(Arc::clone(&joiner_events))),
         )
         .expect("start joiner");
 
@@ -1606,41 +1603,38 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         big_plaintext.push(((i * 31 + 7) % 251) as u8);
     }
 
-    let sealed = admin
-        .seal_encrypted_attachment(
-            ws_id.clone(),
-            "sess-att-1".to_string(),
-            "file".to_string(),
-            "large-trace.bin".to_string(),
-            "application/octet-stream".to_string(),
-            big_plaintext.clone(),
-        )
-        .expect("seal >4 MiB attachment via UniFFI");
+    let sealed = seal_encrypted_attachment(
+        ws_id.clone(),
+        "sess-att-1".to_string(),
+        "file".to_string(),
+        "large-trace.bin".to_string(),
+        "application/octet-stream".to_string(),
+        big_plaintext.clone(),
+    )
+    .expect("seal >4 MiB attachment via UniFFI");
     assert_eq!(
         sealed.chunks.len(),
         2,
         "must chunk >4 MiB into 2 AES-GCM parts"
     );
 
-    let opened_bytes = admin
-        .open_encrypted_attachment(
-            ws_id.clone(),
-            "sess-att-1".to_string(),
-            sealed.manifest_json.clone(),
-            sealed.chunks.clone(),
-        )
-        .expect("open >4 MiB attachment via UniFFI");
+    let opened_bytes = open_encrypted_attachment(
+        ws_id.clone(),
+        "sess-att-1".to_string(),
+        sealed.manifest_json.clone(),
+        sealed.chunks.clone(),
+    )
+    .expect("open >4 MiB attachment via UniFFI");
     assert_eq!(opened_bytes, big_plaintext);
 
     // Wrong session AAD MUST fail authentication.
-    let aad_err = admin
-        .open_encrypted_attachment(
-            ws_id.clone(),
-            "wrong-session".to_string(),
-            sealed.manifest_json.clone(),
-            sealed.chunks.clone(),
-        )
-        .expect_err("wrong session AAD must fail closed");
+    let aad_err = open_encrypted_attachment(
+        ws_id.clone(),
+        "wrong-session".to_string(),
+        sealed.manifest_json.clone(),
+        sealed.chunks.clone(),
+    )
+    .expect_err("wrong session AAD must fail closed");
     assert!(matches!(
         aad_err,
         MobileClientError::Failed { ref code, .. } if code == "unauthorized"
@@ -1649,14 +1643,13 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     // Tampered ciphertext byte MUST fail AES-GCM tag verification.
     let mut tampered = sealed.chunks.clone();
     tampered[0].ciphertext[0] ^= 0xFF;
-    admin
-        .open_encrypted_attachment(
-            ws_id.clone(),
-            "sess-att-1".to_string(),
-            sealed.manifest_json,
-            tampered,
-        )
-        .expect_err("tampered ciphertext must fail authentication");
+    open_encrypted_attachment(
+        ws_id.clone(),
+        "sess-att-1".to_string(),
+        sealed.manifest_json,
+        tampered,
+    )
+    .expect_err("tampered ciphertext must fail authentication");
 
     // Also verify lody-client direct `encrypt_attachment_bytes` / `decrypt_attachment_bytes`.
     let pkg = encrypt_attachment_bytes(
@@ -1685,10 +1678,10 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     assert_eq!(retired["ok"], true);
 
     let state_events: Vec<Value> = {
-        let parse_events = |evs: &[MobileClientEventV2]| -> Vec<Value> {
+        let parse_events = |evs: &[MobileClientEvent]| -> Vec<Value> {
             evs.iter()
                 .filter_map(|e| match &e.kind {
-                    MobileClientEventKindV2::Runtime { event_json } => {
+                    MobileClientEventKind::Runtime { event_json } => {
                         serde_json::from_str::<Value>(event_json).ok()
                     }
                     _ => None,
@@ -1724,14 +1717,12 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
     drop(std::fs::remove_dir_all(&joiner_dir));
 }
 
-struct RecordingEventsV2Proxy(Arc<RecordingEventsV2>);
+struct RecordingEventsProxy(Arc<RecordingEvents>);
 
-impl MobileEventListenerV2 for RecordingEventsV2Proxy {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
-        self.0.on_client_event_v2(event);
+impl MobileEventListener for RecordingEventsProxy {
+    fn on_client_event(&self, event: MobileClientEvent) {
+        self.0.on_client_event(event);
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 struct OpsBackendAuth;
@@ -2602,11 +2593,11 @@ fn e2ee_encrypted_workspace_today_persists_across_cold_restart_without_writer_no
         })
         .expect("open e2ee today client 1");
         client
-            .start_v2(
+            .start(
                 Box::new(StaticAuthBridge("tok-e2ee-today".to_string())),
                 Some(Box::new(MemoryKekBridge)),
                 None,
-                Box::new(RecordingEventsV2::default()),
+                Box::new(RecordingEvents::default()),
             )
             .expect("start e2ee today 1");
 
@@ -2673,11 +2664,11 @@ fn e2ee_encrypted_workspace_today_persists_across_cold_restart_without_writer_no
         })
         .expect("open e2ee today client 2");
         client2
-            .start_v2(
+            .start(
                 Box::new(StaticAuthBridge("tok-e2ee-today".to_string())),
                 Some(Box::new(MemoryKekBridge)),
                 None,
-                Box::new(RecordingEventsV2::default()),
+                Box::new(RecordingEvents::default()),
             )
             .expect("start e2ee today 2");
 
@@ -2751,11 +2742,11 @@ fn workspace_read_only_allows_e2ee_unlock_and_sync_while_blocking_writes() {
         })
         .expect("open owner");
         owner
-            .start_v2(
+            .start(
                 Box::new(StaticAuthBridge("tok-ro".to_string())),
                 Some(Box::new(MemoryKekBridge)),
                 None,
-                Box::new(RecordingEventsV2::default()),
+                Box::new(RecordingEvents::default()),
             )
             .expect("start owner");
         let created: Value = serde_json::from_str(
@@ -2795,11 +2786,11 @@ fn workspace_read_only_allows_e2ee_unlock_and_sync_while_blocking_writes() {
         assert!(viewer.workspace_read_only());
 
         viewer
-            .start_v2(
+            .start(
                 Box::new(StaticAuthBridge("tok-ro".to_string())),
                 Some(Box::new(MemoryKekBridge)),
                 None,
-                Box::new(RecordingEventsV2::default()),
+                Box::new(RecordingEvents::default()),
             )
             .expect("start viewer");
 
@@ -2909,11 +2900,11 @@ fn offline_cold_start_unlocked_e2ee_workspace_opens_local_and_recovers_remote_on
         })
         .expect("open r18 1");
         client1
-            .start_v2(
+            .start(
                 Box::new(StaticAuthBridge("tok-r18".to_string())),
                 Some(Box::new(MemoryKekBridge)),
                 None,
-                Box::new(RecordingEventsV2::default()),
+                Box::new(RecordingEvents::default()),
             )
             .expect("start r18 1");
         let created: Value = serde_json::from_str(
@@ -2963,11 +2954,11 @@ fn offline_cold_start_unlocked_e2ee_workspace_opens_local_and_recovers_remote_on
         })
         .expect("open r18 2");
         client2
-            .start_v2(
+            .start(
                 Box::new(StaticAuthBridge("tok-r18".to_string())),
                 Some(Box::new(MemoryKekBridge)),
                 None,
-                Box::new(RecordingEventsV2::default()),
+                Box::new(RecordingEvents::default()),
             )
             .expect("start r18 2");
 

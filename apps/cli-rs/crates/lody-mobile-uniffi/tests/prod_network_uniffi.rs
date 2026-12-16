@@ -6,8 +6,8 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEventV2, MobileClientStatus,
-    MobileEventListenerV2, MobileExternalDocUpdate, MobileKekCustodyBridge, MobileProductionConfig,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientStatus,
+    MobileEventListener, MobileKekCustodyBridge, MobileProductionConfig,
     open_mobile_lody_client_production,
 };
 use serde_json::{Value, json};
@@ -188,16 +188,14 @@ impl MobileAuthBridge for DynamicAuthBridge {
 }
 
 #[derive(Default)]
-struct CapturingListenerV2 {
-    events: Mutex<Vec<MobileClientEventV2>>,
+struct CapturingListener {
+    events: Mutex<Vec<MobileClientEvent>>,
 }
 
-impl MobileEventListenerV2 for CapturingListenerV2 {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
+impl MobileEventListener for CapturingListener {
+    fn on_client_event(&self, event: MobileClientEvent) {
         self.events.lock().expect("events lock").push(event);
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -231,20 +229,20 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
     let dynamic_token = Arc::new(Mutex::new(Some("host-bearer-v1".to_string())));
 
     client
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&dynamic_token),
             }),
             None,
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start production client #1");
     assert!(matches!(client.status(), MobileClientStatus::Ready { .. }));
     let host_bridge = client
         .host_bridge_adapter()
         .expect("host_bridge_adapter lock")
-        .expect("host_bridge_adapter attached after start_v2");
+        .expect("host_bridge_adapter attached after start");
     assert!(
         host_bridge.remote_machine_rpc().is_some(),
         "production MobileLodyClient must wire StreamsRemoteMachineRpc into MobileHostBridgeAdapter"
@@ -360,13 +358,13 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
     let reopened = open_mobile_lody_client_production(prod_config)
         .expect("reopen production client immediately after stop() with zero lock conflict");
     reopened
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&dynamic_token),
             }),
             None,
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start reopened production client #2");
     reopened
@@ -579,13 +577,13 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
     let client = open_mobile_lody_client_production(prod_config).expect("open client");
     let token = Arc::new(Mutex::new(Some("better-auth-live-1".to_string())));
     client
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge { token }),
             None,
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
-        .expect("start_v2");
+        .expect("start");
 
     // 1. Unified runtime_call: hello / ping / capabilities
     let hello_json = client
@@ -1064,13 +1062,13 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     .expect("open dual origin client");
     let token = Arc::new(Mutex::new(Some("session-tok-dual".to_string())));
     client
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&token),
             }),
             Some(Box::new(TestKekBridge)),
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start dual origin client");
 
@@ -1183,13 +1181,13 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     })
     .expect("open 410 client");
     client_410
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&token),
             }),
             Some(Box::new(TestKekBridge)),
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start 410 client");
     let err_410 = client_410
@@ -1226,11 +1224,11 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     })
     .expect("open 404 client");
     client_404
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge { token }),
             Some(Box::new(TestKekBridge)),
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start 404 client");
     let err_404 = client_404

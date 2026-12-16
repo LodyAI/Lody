@@ -196,6 +196,41 @@ impl VerifiedNamespaceEncryption {
     }
 }
 
+/// Derived `notification-v1` push subkey returned by `export_notification_keys_typed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedNotificationKey {
+    pub epoch: u32,
+    pub subkey_hex: String,
+}
+
+/// Pending account-device pairing entry returned by `pair_list_pending_typed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPairingEntryDto {
+    pub request_id: String,
+    pub status: String,
+    pub device_name: String,
+    pub approximate_location: Option<String>,
+    pub requested_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Verified ledger device enriched with optional decrypted `${workspaceId}:dn` note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedDeviceEntry {
+    pub device_id: String,
+    pub membership_id: String,
+    pub machine_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub note_unverified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<u64>,
+}
+
 /// Cloud RPC transport port for user-authenticated E2EE Convex endpoints.
 #[async_trait]
 pub trait E2eeCloudRpcPort: Send + Sync {
@@ -295,6 +330,83 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.
     async fn execute_s5_rpc(&self, _method: &str, _params: Value) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed notification subkey export avoiding JSON command serialization roundtrips.
+    async fn export_notification_keys_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _max_count: usize,
+    ) -> PortResult<Vec<ExportedNotificationKey>> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed `rpc-secret v2` send avoiding JSON envelope packing/re-parsing.
+    async fn rpc_secret_send_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _method: &str,
+        _secret: &str,
+        _payload: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed `machine/agent-config` RPC avoiding JSON envelope packing/re-parsing.
+    async fn agent_config_rpc_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _operation: &str,
+        _payload: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed pending account pairing list avoiding JSON extraction.
+    async fn pair_list_pending_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<PendingPairingEntryDto>> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed pairing withdraw avoiding `ClientCommand::E2ee` JSON wrapper roundtrip.
+    async fn pair_withdraw_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _lookup_id: Option<&str>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed pairing decline avoiding `ClientCommand::E2ee` JSON wrapper roundtrip.
+    async fn pair_decline_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _request_id: &str,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed device listing enriched with `${workspaceId}:dn` notes without JSON decoding.
+    async fn list_devices_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<ListedDeviceEntry>> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Typed device note write without JSON packing/unpacking.
+    async fn write_device_note_typed(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _device_id: &str,
+        _label: &str,
+        _by: Option<&str>,
+    ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
 }

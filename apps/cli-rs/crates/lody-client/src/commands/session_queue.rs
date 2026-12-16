@@ -744,7 +744,6 @@ pub(super) async fn create_session(
         initial_meta,
     )
     .await?;
-    runtime.ensure_session_observers(workspace_id, sid, ns);
     if meta_updated {
         drop(runtime.event_bus().emit(ClientEventKind::Catalog(
             CatalogEvent::SessionListUpdated {

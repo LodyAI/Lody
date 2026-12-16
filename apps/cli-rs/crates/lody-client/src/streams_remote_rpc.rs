@@ -79,12 +79,6 @@ fn rejected() -> PortError {
 fn invalid() -> PortError {
     PortError::new(PortErrorKind::Unavailable, "invalid_remote_rpc_response")
 }
-fn random<const N: usize>() -> PortResult<[u8; N]> {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| PortError::new(PortErrorKind::Unavailable, "rpc_random_unavailable"))?;
-    Ok(bytes)
-}
 
 fn remote_error(code: Option<&str>) -> PortError {
     let code = code
@@ -196,7 +190,11 @@ impl StreamsRemoteMachineRpc {
             crypto = Some(sealed.0);
             (req, res, sealed.1)
         } else {
-            let res = format!("{}:rpc:res:{}", ws.0, hex::encode(random::<16>()?));
+            let res = format!(
+                "{}:rpc:res:{}",
+                ws.0,
+                hex::encode(crate::util::random_bytes::<16>()?)
+            );
             let params = if let Some(owner) = &call.owner {
                 OwnerCipher::new(owner)?.seal(&call.params)?
             } else {
@@ -391,7 +389,7 @@ impl<'a> OwnerCipher<'a> {
         })
     }
     fn seal(&self, value: &Value) -> PortResult<Value> {
-        let iv = random::<12>()?;
+        let iv = crate::util::random_bytes::<12>()?;
         let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| invalid())?);
         let encrypted = self
             .cipher
@@ -552,7 +550,7 @@ impl EncryptedCall {
         };
         let request_key = derive(ContentPurpose::RpcRequest)?;
         let response_key = derive(ContentPurpose::RpcResponse)?;
-        let id_bytes = random::<16>()?;
+        let id_bytes = crate::util::random_bytes::<16>()?;
         let id = hex::encode(id_bytes);
         let mut request = json!({"workspaceId":call.ws.0,"machineId":call.mid.0,"method":call.method,"params":call.params});
         if let Some(owner) = &call.owner {
@@ -594,7 +592,7 @@ impl EncryptedCall {
                 &signer,
                 &[],
                 &body,
-                &random()?,
+                &crate::util::random_bytes()?,
             )
             .map_err(|_| rejected())?;
             digest.update((frame.len() as u32).to_be_bytes());

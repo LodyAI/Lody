@@ -12,8 +12,8 @@ use lody_client::{
 };
 use lody_core::ServerProfile;
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEventV2, MobileEventListenerV2,
-    MobileExternalDocUpdate, MobileProductionConfig,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
+    MobileProductionConfig,
     callbacks::{MobileHostBridgeAdapter, MobileRpcHttp},
     open_mobile_lody_client_production,
 };
@@ -160,12 +160,7 @@ async fn attached_mobile_port_roundtrips_and_rejects_unknown_or_untrusted_routes
     let backend = Arc::new(
         ConvexControlBackend::from_profile(profile, Some("host".into()), clock.clone()).unwrap(),
     );
-    let host = Arc::new(MobileHostBridgeAdapter::new(
-        Arc::new(Auth),
-        None,
-        None,
-        None,
-    ));
+    let host = Arc::new(MobileHostBridgeAdapter::new(Arc::new(Auth), None, None));
     let (io, _peer) = tokio::io::duplex(4096);
     let repo = RepoClient::new(
         Box::new(FramedStreamTransport::new(io)),
@@ -280,9 +275,8 @@ fn production_factory_wires_streams_remote_machine_rpc_and_roundtrips() {
     });
 
     struct NoopListener;
-    impl MobileEventListenerV2 for NoopListener {
-        fn on_client_event_v2(&self, _: MobileClientEventV2) {}
-        fn on_external_doc_update(&self, _: MobileExternalDocUpdate) {}
+    impl MobileEventListener for NoopListener {
+        fn on_client_event(&self, _: MobileClientEvent) {}
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -299,7 +293,7 @@ fn production_factory_wires_streams_remote_machine_rpc_and_roundtrips() {
     })
     .unwrap();
     client
-        .start_v2(Box::new(Auth), None, None, Box::new(NoopListener))
+        .start(Box::new(Auth), None, None, Box::new(NoopListener))
         .unwrap();
 
     let host_bridge = client
