@@ -24,10 +24,10 @@ use lody_ports::{
 };
 use lody_runtime::e2ee_gateway::{
     ContinuationSourceTurn, DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor,
-    HumanExecutionRoot, LedgerE2eeWorkspaceTrust, MachineKeyProvider, MachineSharingReadPort,
-    MemberDerivationReservation, RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord,
-    RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot,
-    VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
+    HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust, MachineKeyProvider,
+    MachineSharingReadPort, MemberDerivationReservation, RealtimeClaimPermit, RealtimeClaimResult,
+    RealtimeJournalRecord, RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey,
+    VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
 };
 use lody_runtime::{
     ContinuationProvenancePort, DaemonRuntime, E2eeWorkspaceTrustPort, MemberDerivationQuota,
@@ -46,6 +46,7 @@ use loro_e2ee::loro_e2ee_core::content::{
     CONTENT_NONCE_BYTES, ContentError, ContentErrorKind, ContentPurpose, derive_content_key_v1,
     open_content_v1, parse_p384_signing_key, seal_content_v1_with_nonce,
 };
+use loro_e2ee_core::protocol::ledger::Role;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1163,18 +1164,23 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
         }
         let requester_device_id = meta.signer_pubkey;
         let requester_device_id_hex = hex::encode(requester_device_id);
-        let e2ee_intent = extract_e2ee_intent(&req_body.params);
+        let Ok(e2ee_intent) = extract_e2ee_intent(&req_body.params) else {
+            return Ok(None);
+        };
 
-        // An unsigned write is a permanent request rejection. Do not report it
-        // as a Streams credential failure and retry the same page indefinitely.
+        // The gateway's device projection has no role. Check write authority against
+        // the same verified snapshot used to authenticate this frame.
         use lody_core::e2ee::rpc_secret::{E2eeRpcLane, e2ee_rpc_policy};
-        if req_body.feature
-            && e2ee_intent.is_none()
-            && e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Write)
+        if e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Write)
+            && !snap
+                .ledger
+                .devices
+                .get(&requester_device_id)
+                .and_then(|device| snap.ledger.members.get(&device.membership_id))
+                .is_some_and(|member| {
+                    matches!(member.role, Role::Owner | Role::Admin | Role::Member)
+                })
         {
-            lody_telemetry::tracing::warn!(
-                "rejecting encrypted feature write without ExecutionIntentV2"
-            );
             return Ok(None);
         }
         let envelope = RemoteE2eeRpcEnvelope {
@@ -1221,7 +1227,11 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             .runtime
             .e2ee_gateway()
             .authorize_and_execute_idempotent_async(
-                envelope,
+                if feature {
+                    JournaledRpc::Feature(envelope)
+                } else {
+                    JournaledRpc::Direct(envelope)
+                },
                 &self.journal,
                 journal_request,
                 local_now_ms,
@@ -1371,15 +1381,15 @@ pub fn rpc_resource_id(machine_id: &str) -> String {
     format!("rpc:{}", URL_SAFE_NO_PAD.encode(machine_id.as_bytes()))
 }
 
-fn extract_e2ee_intent(params: &Value) -> Option<String> {
-    params
-        .get("e2eeIntent")
-        .or_else(|| params.get("e2ee_intent"))
-        .and_then(|v| match v {
-            Value::String(s) => Some(s.clone()),
-            other if !other.is_null() => serde_json::to_string(other).ok(),
-            _ => None,
-        })
+fn extract_e2ee_intent(params: &Value) -> Result<Option<String>, ()> {
+    match (params.get("e2eeIntent"), params.get("e2ee_intent")) {
+        (None, None) => Ok(None),
+        (Some(Value::String(intent)), None) | (None, Some(Value::String(intent))) => {
+            Ok(Some(intent.clone()))
+        }
+        // An explicit null, wrong type or ambiguous pair must never become an omission.
+        _ => Err(()),
+    }
 }
 
 fn decode_rpc_request_body(
@@ -1444,7 +1454,21 @@ fn decode_rpc_request_body(
     let params = if feature {
         let mut input: Value = serde_json::from_slice(&params_raw[8..]).map_err(|_| invalid())?;
         let request = &input["request"];
-        if input["requestId"] != hex::encode(request_id)
+        if input.as_object().is_none_or(|fields| fields.len() != 2)
+            || input["requestId"] != hex::encode(request_id)
+            || request.as_object().is_none_or(|fields| {
+                fields.keys().any(|field| {
+                    !matches!(
+                        field.as_str(),
+                        "workspaceId"
+                            | "machineId"
+                            | "method"
+                            | "params"
+                            | "ownerSessionId"
+                            | "timeoutMs"
+                    )
+                })
+            })
             || request["workspaceId"] != workspace
             || request["machineId"] != machine
             || request["method"] != method

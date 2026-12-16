@@ -15,11 +15,12 @@ use lody_ports::{
 use lody_runtime::e2ee_gateway::{
     ContinuationClaimInput, ContinuationProvenancePort, ContinuationSourceTurn,
     E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort, HumanExecutionRoot,
-    InMemoryMemberDerivationQuotaStore, InMemoryRealtimeJournalStore, LedgerE2eeWorkspaceTrust,
-    MachineExecutionIntentAuthority, MachineKeyProvider, MachineSharingReadPort,
-    MemberDerivationQuota, MemberDerivationQuotaStorePort, MemberDerivationRootKey,
-    RealtimeJournal, RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey,
-    VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
+    InMemoryMemberDerivationQuotaStore, InMemoryRealtimeJournalStore, JournaledRpc,
+    LedgerE2eeWorkspaceTrust, MachineExecutionIntentAuthority, MachineKeyProvider,
+    MachineSharingReadPort, MemberDerivationQuota, MemberDerivationQuotaStorePort,
+    MemberDerivationRootKey, RealtimeJournal, RealtimeJournalRequest, RealtimeJournalState,
+    RealtimeRequestKey, VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource,
+    VerifiedWorkspaceLifecycle,
 };
 use lody_runtime::sorbet_bridge::DaemonStoreMirrorSink;
 use lody_runtime::workspace::FleetWorkspaceTable;
@@ -833,6 +834,97 @@ fn owner_status_request(fixture: &TrustFixture, request_id: &str) -> RemoteE2eeR
         requester_device_id_hex: hex::encode(fixture.owner.key_set.device_id),
         e2ee_intent: None,
     }
+}
+
+#[tokio::test]
+async fn e2ee_gateway_feature_write_requires_a_live_bound_original_and_replays_only_its_reply() {
+    let fixture = trust_fixture();
+    let (trust, _) = make_trust(&fixture);
+    let gateway = build_gateway(&fixture, trust);
+    let journal = RealtimeJournal::new(Arc::new(InMemoryRealtimeJournalStore::new()));
+    let request = RemoteE2eeRpcEnvelope {
+        method: "session/preview-status".into(),
+        params: json!({"sessionId": "preview"}),
+        ..owner_status_request(&fixture, "preview-request")
+    };
+    let original = journal_request(&fixture, &request.request_id, 910_000);
+    let reject = |_, _| async { panic!("unexpected execution") };
+    for (rpc, expiry, kind) in [
+        (
+            JournaledRpc::Direct(request.clone()),
+            910_000,
+            PortErrorKind::Unauthorized,
+        ),
+        (
+            JournaledRpc::Feature(request.clone()),
+            0,
+            PortErrorKind::Conflict,
+        ),
+        (
+            JournaledRpc::Feature(request.clone()),
+            900_000,
+            PortErrorKind::Conflict,
+        ),
+        (
+            JournaledRpc::Feature(request.clone()),
+            3_000_001,
+            PortErrorKind::Conflict,
+        ),
+    ] {
+        let mut frame = original.clone();
+        frame.expires_at_ms = expiry;
+        let error = gateway
+            .authorize_and_execute_idempotent_async(
+                rpc,
+                &journal,
+                frame,
+                900_000,
+                Some(900_000),
+                reject,
+            )
+            .await
+            .expect_err("direct or out-of-window request");
+        assert_eq!(error.kind, kind);
+        assert!(journal.read(&original.key).unwrap().is_none());
+    }
+    let result = gateway
+        .authorize_and_execute_idempotent_async(
+            JournaledRpc::Feature(request.clone()),
+            &journal,
+            original.clone(),
+            900_000,
+            Some(900_000),
+            |_, _| async { Ok(vec![0xA1]) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, vec![0xA1]);
+    let replay = gateway
+        .authorize_and_execute_idempotent_async(
+            JournaledRpc::Feature(request.clone()),
+            &journal,
+            original.clone(),
+            900_001,
+            Some(900_001),
+            reject,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, result);
+    let mut changed = original;
+    changed.encrypted_frame.push(1);
+    let conflict = gateway
+        .authorize_and_execute_idempotent_async(
+            JournaledRpc::Feature(request),
+            &journal,
+            changed,
+            900_001,
+            Some(900_001),
+            reject,
+        )
+        .await
+        .expect_err("a changed original must not get the cached response");
+    assert_eq!(conflict.kind, PortErrorKind::Conflict);
 }
 
 #[tokio::test]

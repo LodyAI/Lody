@@ -393,6 +393,26 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
     }
 }
 
+/// The authenticated body format is determined by the transport, never by a JSON field.
+/// Only a fully bound feature page may rely on the device signature in place of an intent.
+pub enum JournaledRpc {
+    Direct(RemoteE2eeRpcEnvelope),
+    Feature(RemoteE2eeRpcEnvelope),
+}
+
+impl From<RemoteE2eeRpcEnvelope> for JournaledRpc {
+    fn from(request: RemoteE2eeRpcEnvelope) -> Self {
+        Self::Direct(request)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RpcAdmission {
+    Direct,
+    JournaledDirect,
+    JournaledFeature,
+}
+
 /// Verified identity and policy context produced by [`E2eeRemoteRpcGateway`].
 #[derive(Debug, Clone)]
 pub struct AuthorizedRemoteE2eeRequest {
@@ -1030,6 +1050,20 @@ impl E2eeRemoteRpcGateway {
                 Some(LocalProjectId(local_project_id.clone()))
             }
             E2eeFeatureTarget::Session { session_id }
+                if device.membership_id != trust_state.owner_membership_id
+                    && local_project_id_override.is_none() =>
+            {
+                // A failed scope lookup cannot turn project work into a team-wide grant.
+                let meta = self
+                    .engine
+                    .read_session_meta(workspace_id, &SessionId(session_id.clone()))?
+                    .filter(|meta| !meta.deleted && meta.owner_machine_id == self.machine_id)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::Forbidden, "unknown shared session target")
+                    })?;
+                meta.local_project_id
+            }
+            E2eeFeatureTarget::Session { session_id }
             | E2eeFeatureTarget::SessionRead { session_id } => {
                 local_project_id_override.cloned().or_else(|| {
                     self.engine
@@ -1067,14 +1101,14 @@ impl E2eeRemoteRpcGateway {
         &self,
         request: &RemoteE2eeRpcEnvelope,
     ) -> PortResult<AuthorizedRemoteE2eeRequest> {
-        self.authorize_request_with_replay_async(request, true)
+        self.authorize_request_with_replay_async(request, RpcAdmission::Direct)
             .await
     }
 
     async fn authorize_request_with_replay_async(
         &self,
         request: &RemoteE2eeRpcEnvelope,
-        record_signed_replay: bool,
+        admission: RpcAdmission,
     ) -> PortResult<AuthorizedRemoteE2eeRequest> {
         if request.machine_id != self.machine_id {
             return Err(PortError::with_code(
@@ -1186,22 +1220,38 @@ impl E2eeRemoteRpcGateway {
 
         let target = e2ee_feature_target(&request.method, &request.params);
 
-        // Decision 1A Step 2: verify ExecutionIntentV2 (mandatory for Write lane) + ledger position.
-        if policy.lane == E2eeRpcLane::Write && request.e2ee_intent.is_none() {
+        // Feature writes still claim the realtime journal. Sorbet administration and
+        // direct writes retain the additional signed execution-intent requirement.
+        let feature = admission == RpcAdmission::JournaledFeature;
+        if feature && policy.scope == E2eeRpcScope::Session {
+            // Bind authorization and dispatch to the same session even if a
+            // deserializer would otherwise ignore a second target field.
+            let (required, unexpected) = if request.method == "session/fork" {
+                ("sourceSessionId", "sessionId")
+            } else {
+                ("sessionId", "sourceSessionId")
+            };
+            if request.params.get(unexpected).is_some()
+                || request.params[required]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
+            {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing or ambiguous feature session target",
+                ));
+            }
+        }
+        if policy.lane == E2eeRpcLane::Write
+            && (!feature || request.method.starts_with("sorbet/"))
+            && request.e2ee_intent.is_none()
+        {
             return Err(PortError::new(
                 PortErrorKind::Unauthorized,
                 format!(
-                    "write-lane remote E2EE RPC '{}' requires ExecutionIntentV2",
+                    "remote E2EE RPC '{}' requires ExecutionIntentV2",
                     request.method
                 ),
-            ));
-        }
-        if (policy.lane == E2eeRpcLane::Write || request.e2ee_intent.is_some())
-            && request.request_id.trim().is_empty()
-        {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "signed remote E2EE RPC requires a non-empty requestId",
             ));
         }
         if let Some(intent_b64) = &request.e2ee_intent {
@@ -1212,10 +1262,9 @@ impl E2eeRemoteRpcGateway {
                     "ExecutionIntentV2 signerDeviceId does not match requester device",
                 ));
             }
-            if !matches!(
-                intent.kind,
-                IntentKind::MemberMessage | IntentKind::PermissionResponse
-            ) {
+            if intent.kind != IntentKind::MemberMessage
+                && (feature || intent.kind != IntentKind::PermissionResponse)
+            {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "ExecutionIntentV2 kind is not valid for member remote RPC",
@@ -1275,6 +1324,19 @@ impl E2eeRemoteRpcGateway {
             )
             .await?;
 
+        // TS routes machine writes through authorizeOwnedExecution. A team grant
+        // for session/project work cannot authorize a machine-wide feature write.
+        if feature
+            && policy.lane == E2eeRpcLane::Write
+            && policy.scope == E2eeRpcScope::Machine
+            && sharing_reason != MachineExecutionAllowReason::Owner
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_machine_not_owned",
+            ));
+        }
+
         // Machine owner-only administrative surfaces (10 sorbet/* commands and machine/agent-config)
         // must never be admitted via SharingV4::Team even when shared_with_team is enabled.
         if (request.method.starts_with("sorbet/") || request.method == "machine/agent-config")
@@ -1290,7 +1352,7 @@ impl E2eeRemoteRpcGateway {
         }
 
         // X-04: fail-closed replay protection for verified signed write requests.
-        if record_signed_replay
+        if admission == RpcAdmission::Direct
             && (policy.lane == E2eeRpcLane::Write || request.e2ee_intent.is_some())
         {
             self.signed_replay_cache.lock().record_or_reject(
@@ -1325,7 +1387,7 @@ impl E2eeRemoteRpcGateway {
     /// effect and returns the exact already-encrypted response frame to retain.
     pub async fn authorize_and_execute_idempotent_async<F, Fut>(
         &self,
-        request: RemoteE2eeRpcEnvelope,
+        request: impl Into<JournaledRpc>,
         journal: &RealtimeJournal,
         journal_request: RealtimeJournalRequest,
         local_now_ms: u64,
@@ -1336,9 +1398,30 @@ impl E2eeRemoteRpcGateway {
         F: FnOnce(AuthorizedRemoteE2eeRequest, RemoteE2eeRpcEnvelope) -> Fut,
         Fut: Future<Output = PortResult<Vec<u8>>>,
     {
+        let (request, admission) = match request.into() {
+            JournaledRpc::Direct(request) => (request, RpcAdmission::JournaledDirect),
+            JournaledRpc::Feature(request) => (request, RpcAdmission::JournaledFeature),
+        };
         let authorized = self
-            .authorize_request_with_replay_async(&request, false)
+            .authorize_request_with_replay_async(&request, admission)
             .await?;
+        if admission == RpcAdmission::JournaledFeature {
+            // Match openFeature's signed TTL plus sender and receiver skew budgets.
+            // Zero is reserved for durable inputs and bypasses the journal clock.
+            let ttl_ms = match authorized.policy.lane {
+                E2eeRpcLane::Read => 60_000,
+                E2eeRpcLane::Write => 900_000,
+            };
+            let latest = local_now_ms.saturating_add(ttl_ms + 2 * REALTIME_CLOCK_SKEW_LIMIT_MS);
+            if journal_request.expires_at_ms <= local_now_ms
+                || journal_request.expires_at_ms > latest
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_feature_expiry",
+                ));
+            }
+        }
         let trust = Arc::clone(&self.trust.read());
         let current = trust
             .workspace_trust(&request.workspace_id)?
@@ -1807,6 +1890,32 @@ mod tests {
             .await
             .expect("content-v1 MachineSharingV4 succeeds");
         assert_eq!(auth.sharing_reason, MachineExecutionAllowReason::Team);
+
+        let member_write = RemoteE2eeRpcEnvelope {
+            workspace_id: ctx.ws.clone(),
+            machine_id: ctx.machine.clone(),
+            request_id: "req-team-write".to_string(),
+            method: "code-collab/save-text".to_string(),
+            params: json!({"sessionId": "shared"}),
+            requester_device_id_hex: hex::encode(ctx.member.device_id),
+            e2ee_intent: None,
+        };
+        let denied = ctx
+            .gateway
+            .authorize_request_with_replay_async(&member_write, RpcAdmission::JournaledFeature)
+            .await
+            .expect_err("team sharing cannot authorize a machine-wide write");
+        assert_eq!(denied.kind, PortErrorKind::Forbidden);
+        let unknown_session = RemoteE2eeRpcEnvelope {
+            method: "session/preview-status".to_string(),
+            ..member_write
+        };
+        let denied = ctx
+            .gateway
+            .authorize_request_with_replay_async(&unknown_session, RpcAdmission::JournaledFeature)
+            .await
+            .expect_err("a missing session cannot inherit a team-wide grant");
+        assert_eq!(denied.kind, PortErrorKind::Forbidden);
     }
 
     #[tokio::test]
@@ -1903,6 +2012,25 @@ mod tests {
             assert_eq!(err.kind, PortErrorKind::Forbidden, "method={method}");
 
             let owner_rid = format!("req-owner-allow-{idx}");
+            if method.starts_with("sorbet/") {
+                let missing = ctx
+                    .gateway
+                    .authorize_request_with_replay_async(
+                        &RemoteE2eeRpcEnvelope {
+                            workspace_id: ctx.ws.clone(),
+                            machine_id: ctx.machine.clone(),
+                            request_id: owner_rid.clone(),
+                            method: (*method).to_string(),
+                            params: params.clone(),
+                            requester_device_id_hex: hex::encode(ctx.owner.device_id),
+                            e2ee_intent: None,
+                        },
+                        RpcAdmission::JournaledFeature,
+                    )
+                    .await
+                    .expect_err("feature framing cannot bypass Sorbet intent verification");
+                assert_eq!(missing.kind, PortErrorKind::Unauthorized, "method={method}");
+            }
             let owner_intent = sign_for(&ctx.owner, &owner_rid, method, params);
             let ok = ctx
                 .gateway
