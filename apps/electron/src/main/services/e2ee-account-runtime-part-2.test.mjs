@@ -802,6 +802,7 @@ void test('30ms local dispatch stays fast with an 800ms credential reply', async
     frameHex: '0b'.repeat(300),
     targetMachineId: 'machine',
     requesterDevice: '0c'.repeat(32),
+    requesterDeviceId: 'ad'.repeat(32),
     expiresAt: 4_102_444_800_000
   }
   const input = {
@@ -900,9 +901,9 @@ void test('30ms local dispatch stays fast with an 800ms credential reply', async
     },
     client: async () => ({
       ensureJsonStream: async () => {},
-      readJsonLive: (_stream, _state, batch, options) => {
+      readJsonLive: (stream, _state, batch, options) => {
         onBatch = batch
-        readerReady.resolve()
+        readerReady.resolve(stream)
         return new Promise((resolve) => options.signal.addEventListener('abort', resolve))
       },
       appendJson: async (_stream, frame) => {
@@ -956,6 +957,10 @@ void test('30ms local dispatch stays fast with an 800ms credential reply', async
     assert.ok(returnedAt < 200, 'prepared frame must arrive before the renderer deadline')
     assert.equal(reports.at(-1)?.effects.turnStarts, 1)
     assert.equal(responseFulfilled, 1, 'real dispatchResponse boundary fulfilled')
+    assert.equal(
+      await readerReady.promise,
+      `${workspaceId}:e2ee-rpc:res:${original.requesterDeviceId}`
+    )
     assert.equal(frames.length, 1)
     assert.equal(meta.latestUserMsgId, input.userTurnId, 'normal durable activation is retained')
     await run(TestClock.adjust('700 millis'))

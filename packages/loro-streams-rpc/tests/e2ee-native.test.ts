@@ -191,6 +191,10 @@ describe('trusted-host encrypted dispatch originals', () => {
     expect(await Effect.runPromise(f.native('owner').prepareFeature(input))).toEqual(original);
     const opened = await Effect.runPromise(f.receiver.openFeature(f.machineId, original.frameHex));
     if (!opened) throw new Error('missing request');
+    const id = Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex');
+    expect(original.requesterDeviceId).toBe(id);
+    expect(original.requesterDevice).not.toBe(id);
+    expect(f.receiver.responseStream(opened)).toBe(`${f.workspaceId}:e2ee-rpc:res:${id}`);
     await Effect.runPromise(f.receiver.retainFeatureRequest(f.machineId, opened));
     await Effect.runPromise(f.receiver.retainFeatureRequest(f.machineId, opened));
     await expect(

@@ -1114,6 +1114,7 @@ export async function startMobileSelfhostServer(
       enableStreamsWebSocket: true,
       proxyPresenceToRiverrun: true,
       resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
+      verifyConvexToken: (token) => verifyJwt(token) !== null,
       isAuthorizedAccount: (accountId) => authUsers.has(accountId),
       isValidCliToken: (tok) => cliTokens.get(tok) ?? null,
       onWorkspaceCreated: ({ workspaceId: wsId, accountId, name, slug, genesisHash }) => {

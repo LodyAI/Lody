@@ -382,7 +382,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
         });
         yield* options.native.verifyFeatureRequest(opened);
         if (!sink && !delivery) return yield* Effect.fail(new Error('e2ee_rpc_unavailable'));
-        const stream = options.native.responseStream(opened.requesterDevice);
+        const stream = options.native.responseStream(opened);
         if (!sink) yield* delivery!.ensure(stream);
         for (const frame of refusal) {
           if (!options.isOpen() || (yield* Clock.currentTimeMillis) >= opened.expiresAt)
@@ -570,7 +570,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
         return yield* Effect.void;
       yield* options.native.verifyFeatureRequest(opened);
       if (!sink && !delivery) return yield* Effect.fail(new Error('e2ee_rpc_unavailable'));
-      const stream = options.native.responseStream(opened.requesterDevice);
+      const stream = options.native.responseStream(opened);
       if (!sink) yield* delivery!.ensure(stream);
       for (const frame of frames) {
         // Metadata can change without a ledger/policy revision (for example an
