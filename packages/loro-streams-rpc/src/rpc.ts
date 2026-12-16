@@ -1555,7 +1555,10 @@ export function createLoroStreamsJsonStreamClient(options: {
 
         const cacheTtlMs =
           requestedTtlSeconds !== undefined
-            ? Math.min(ENSURED_STREAM_MAX_TTL_MS, Math.max(1_000, Math.floor((requestedTtlSeconds * 1000) / 2)))
+            ? Math.min(
+                ENSURED_STREAM_MAX_TTL_MS,
+                Math.max(1_000, Math.floor((requestedTtlSeconds * 1000) / 2))
+              )
             : ENSURED_STREAM_MAX_TTL_MS;
         if (ensuredStreams.size >= ENSURED_STREAM_CACHE_LIMIT && !ensuredStreams.has(ensureKey)) {
           const oldestKey = ensuredStreams.keys().next().value;
@@ -3369,6 +3372,8 @@ export class LoroStreamsMachineRpcClient {
       workspaceId: string;
       machineId: string;
       streamClient?: LoroStreamsJsonStreamClient;
+      /** Sign the final ordinary envelope. Proxying would replace the signed request id. */
+      signSessionControl?: (intent: string, requestId: string) => Promise<string>;
       /** Native-authorized encrypted read transport; ordinary Streams are never opened. */
       encryptedQuery?: (
         method: string,
@@ -4016,7 +4021,8 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionSteerResponse | null> {
     return (await this.sendRequest({
       method: 'session/steer',
-      timeoutMs: options.timeoutMs ?? 5_000,
+      // Allow the host's 15s adapter verdict plus cloud authorization and transport.
+      timeoutMs: options.timeoutMs ?? (this.options.signSessionControl ? 30_000 : 5_000),
       params: {
         sessionId: options.sessionId,
         expectedTurnId: options.expectedTurnId,
@@ -5542,7 +5548,13 @@ export class LoroStreamsMachineRpcClient {
             });
           return;
         }
-        if (this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
+        const sign = this.options.signSessionControl;
+        const signedControl =
+          sign &&
+          (request.method === 'session/cancel' ||
+            request.method === 'session/steer' ||
+            request.method === 'session/withdraw-input');
+        if (!signedControl && this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
           const outcome = await this.options.proxyCall(request.method, request.params, timeoutMs);
           if (outcome !== 'fallback') {
             if (outcome && !this.stopped) {
@@ -5573,6 +5585,23 @@ export class LoroStreamsMachineRpcClient {
         }
         const streamClient = this.options.streamClient;
         if (!streamClient) throw new Error('RPC transport unavailable');
+        if (signedControl) {
+          const intent = JSON.stringify(request);
+          const requestToken = await sign(intent, requestId);
+          if (
+            this.stopped ||
+            Date.now() - startedAtMs >= timeoutMs ||
+            (this.options.now?.() ?? Date.now()) >= request.expiresAt
+          )
+            return;
+          await streamClient.appendJson(this.requestStreamId, {
+            ...envelope,
+            method: request.method,
+            params: { intent, requestToken },
+          });
+          this.responseDispatcher.markAppendFinished(requestId);
+          return;
+        }
         const retryDelays = TRANSIENT_APPEND_RETRY_METHODS.has(request.method)
           ? TRANSIENT_GATEWAY_RETRY_DELAYS_MS
           : [];

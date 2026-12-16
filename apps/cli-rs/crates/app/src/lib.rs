@@ -1567,6 +1567,19 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+    /// Ordinary cloud control after request-bound authorization by the sync bridge.
+    fn verified_session_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _ws: &WorkspaceId,
+        _method: &str,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "session control unavailable",
+        ))
+    }
     fn has_web_preview(&self) -> bool {
         false
     }

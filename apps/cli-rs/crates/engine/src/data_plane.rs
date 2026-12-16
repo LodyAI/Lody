@@ -259,6 +259,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "machineDiskStatus": 1,
         "managedDaemonUpdates": 1,
         "sessionInputWithdraw": 1,
+        "verifiedSessionControl": 1,
         "sessionInputAcceptance": 1,
         "sessionInputDispatch": 1,
         "sessionHistory": 5,

@@ -186,6 +186,7 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
     let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: PathBuf::from("/nonexistent-synth-dir"),

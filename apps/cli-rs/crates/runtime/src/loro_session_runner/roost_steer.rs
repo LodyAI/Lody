@@ -46,6 +46,16 @@ impl LoroSessionRunner {
         session_id: &str,
         invocation: FrozenTurnInvocation,
     ) -> PortResult<SteerVerdict> {
+        self.steer_session_targeted(workspace_id, session_id, invocation, None)
+            .await
+    }
+    async fn steer_session_targeted(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        invocation: FrozenTurnInvocation,
+        expected: Option<&str>,
+    ) -> PortResult<SteerVerdict> {
         let targets = self.existing_targets(workspace_id, session_id);
         let Some((_, slot)) = targets.into_iter().next() else {
             return Err(PortError::new(
@@ -54,11 +64,24 @@ impl LoroSessionRunner {
             ));
         };
         let (actions, port) = {
-            let guard = slot.lock();
+            let mut guard = slot.lock();
+            // Session state may change while the peer obtains and verifies its proof.
+            // Test the active turn and reserve the steer in the same critical section.
+            if let Some(expected) = expected {
+                let SessionPhase::Running(running) = &guard.state.phase else {
+                    return Ok(SteerVerdict::NotApplied);
+                };
+                if !expected_turn_matches_active(
+                    Some(expected),
+                    &running.invocation.turn_id,
+                    guard.active_assistant_id.as_deref(),
+                ) {
+                    return Ok(SteerVerdict::NotApplied);
+                }
+            }
             let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
-            drop(guard);
-            let actions = self.step_slot(
-                &slot,
+            let actions = self.step_locked(
+                &mut guard,
                 session_id,
                 KernelEvent::RequestSteer { invocation },
                 "request_steer",
@@ -199,7 +222,7 @@ impl LoroSessionRunner {
                 from_inbox: false,
             };
             return SessionSteerRpcOutcome::from_unowned_verdict_result(
-                self.steer_session(&resolved_ws, session_id, invocation)
+                self.steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
                     .await,
             );
         }
@@ -341,7 +364,7 @@ impl LoroSessionRunner {
                     from_inbox: false,
                 };
                 match self
-                    .steer_session(&resolved_ws, session_id, invocation)
+                    .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
                     .await
                 {
                     Ok(SteerVerdict::Applied) => {

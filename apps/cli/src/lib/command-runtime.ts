@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
@@ -428,6 +429,7 @@ export async function withMachineRpcClient<T>(
     workspaceId: WorkspaceId;
     machineId: MachineId;
     localIpcOptions?: LocalIpcDiscoveryOptions;
+    control?: { session: SessionMeta; manager: LoroDocumentManager };
   },
   fn: (client: LoroStreamsMachineRpcClient) => Promise<T>
 ): Promise<T> {
@@ -486,11 +488,54 @@ export async function withMachineRpcClient<T>(
       await (await getDirectStreamClient()).readJsonLive(streamId, state, onBatch, liveOptions),
   };
 
+  const control = args.control;
+  const machine =
+    control && (await control.manager.repo.getDocMeta(getMachineRoomId(args.machineId)));
+  const signSessionControl =
+    control &&
+    machineSupportsProtocolCapability(
+      machine?.meta as MachineMeta | undefined,
+      'verifiedSessionControl'
+    )
+      ? async (intent: string, requestId: string) => {
+          const child = control.session;
+          const parent = child.parentSessionId
+            ? await control.manager.repo.getDocMeta(getSessionRoomId(child.parentSessionId))
+            : undefined;
+          const parentMeta =
+            parent && !parent.deleted
+              ? { ...(parent.meta as SessionMeta), id: child.parentSessionId! }
+              : undefined;
+          const root = parentMeta && isContainedSession(child, parentMeta) ? parentMeta : child;
+          return mintCliSessionHistoryReadProof({
+            token: args.auth.token,
+            authBaseUrl: LODY_AUTH_URL,
+            authSiteUrl: LODY_AUTH_SITE_URL,
+            logger,
+            workspaceId: args.workspaceId,
+            machineId: args.machineId,
+            sessionId: child.id,
+            sourceMachineId: args.auth.machineId,
+            rootSessionId: root.id,
+            sessionOwnerUserId: root.userId,
+            localProjectId:
+              child.project?.kind === 'local' ? child.project.localProjectId : undefined,
+            requester: getSessionHistoryRequester(),
+            edit: true,
+            requestId,
+            intentDigest: createHash('sha256')
+              .update('lody.session-control.v1\0')
+              .update(intent)
+              .digest('hex'),
+          });
+        }
+      : undefined;
   let daemonUnavailable = false;
   const client = new LoroStreamsMachineRpcClient({
     workspaceId: args.workspaceId,
     machineId: args.machineId,
     streamClient: lazyDirectStreamClient,
+    signSessionControl,
     proxyCall: async (method, params, timeoutMs) => {
       if (daemonUnavailable || !isDaemonRpcProxyEligibleMethod(method)) {
         return 'fallback';

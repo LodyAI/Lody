@@ -90,6 +90,13 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     let suffix = reply.strip_prefix(&prefix)?;
     if !suffix.is_empty()
         && !suffix.strip_prefix(':').is_some_and(|s| {
+            // Direct CLI clients append a client nonce to the machine response
+            // stream, whereas a shared dispatcher appends just the nonce.
+            let s = match s.split_once(':') {
+                Some((machine, nonce)) if machine == mid => nonce,
+                Some(_) => return false,
+                None => s,
+            };
             !s.is_empty()
                 && s.len() <= 128
                 && s.bytes()
@@ -653,9 +660,27 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                // Ordinary Streams RPC cannot authenticate the claimed session author.
-                // Reply explicitly without forwarding any parameters to a write handler.
                 "session/cancel" | "session/steer" | "session/withdraw-input" => {
+                    if req["params"]["requestToken"].is_string()
+                        && let Ok(slot) = preview_slots.clone().try_acquire_owned()
+                    {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = slot;
+                            if let Some(result) = owner.run_session_control(&scope, &req).await {
+                                response["result"] = result;
+                            } else {
+                                response["error"] = json!({
+                                    "code": "request_failed",
+                                    "message": "Session control not confirmed. Check session state."
+                                });
+                            }
+                            owner.send_provider_result(&scope, &target, &response).await;
+                        });
+                        continue;
+                    }
                     response["error"] = json!({
                         "code": "method_unavailable",
                         "message": "Use the session host for this action. This connection cannot verify the requester."
@@ -822,6 +847,22 @@ mod tests {
             );
         }
 
+        let mut control = json!({"jsonrpc":"2.0","rpcVersion":"1","method":"session/cancel",
+          "machineId":"m_1","workspaceId":"ws_1","expiresAt":now+10_000,"id":"req-cli",
+          "replyTo":"ws_1:rpc:res:m_1:client-a"});
+        assert_eq!(
+            response_target(&control, "ws_1", "m_1", now),
+            Some("ws_1:rpc:res:m_1:client-a")
+        );
+        for bad in [
+            "ws_1:rpc:res:m_2:client-a",
+            "ws_1:rpc:res:m_1:",
+            "ws_1:rpc:res:m_1:a:b",
+            "other:rpc:res:m_1:a",
+        ] {
+            control["replyTo"] = json!(bad);
+            assert_eq!(response_target(&control, "ws_1", "m_1", now), None);
+        }
         let disallowed_cleanup = json!({
             "jsonrpc": "2.0",
             "rpcVersion": "1",
@@ -1051,6 +1092,7 @@ mod tests {
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
             ctx: RemoteSyncContext {
+                session_control: None,
                 preview_control: Some(Arc::new(|ws, method, params| {
                     Ok(json!({
                         "type": format!("{method}_response"),

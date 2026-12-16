@@ -69,9 +69,9 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   Stop fences queued handlers; retain started work until its raw completion.
 - Ordinary history proofs require both proxy principals; encrypted reads retain exact-session fences through sending. Writes require intent-bound editing proofs and durable claims until proof expiry; uncertain outcomes never replay. Recheck cancellation and deadlines after authorization and persistence.
 - Keep precondition refusals until expiry. Conflicting IDs and unavailable request state fail closed. Details: [history readiness](../../.agents/docs/rpc-loro-streams-rpc.md#history-readiness-and-error-provenance).
-- Session orchestration authorization is checked source-side with the source CLI
+- Session orchestration authorization uses the source CLI
   token because workspace RPC cannot authenticate a claimed requester identity.
-  Automation controls require target-verified operation-bound proof.
+  [Session](../../.agents/docs/rpc-loro-streams-rpc.md#ordinary-session-control) and automation controls require target-verified operation-bound proof.
   `session/live-status` reads the target
   daemon's active-presence controller and must not infer liveness from durable
   `SessionMeta.status` or message pointers.

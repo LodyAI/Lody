@@ -166,10 +166,12 @@ fn dispatch(
             workspace_id,
             params,
         ),
-        "session/cancel" => session_cancel(&context.service, principal, workspace_id, params),
-        "session/steer" => session_steer(&context.service, principal, workspace_id, params),
+        "session/cancel" => {
+            session_cancel(context.service.as_ref(), principal, workspace_id, params)
+        }
+        "session/steer" => session_steer(context.service.as_ref(), principal, workspace_id, params),
         "session/withdraw-input" => {
-            session_withdraw_input(&context.service, principal, workspace_id, params)
+            session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
         }
         "session/fork" => session_fork(&context.service, principal, workspace_id, params),
         "session/generate-title" => {
@@ -326,8 +328,8 @@ struct SessionCancelParams {
     subagent_task_id: Option<String>,
 }
 
-fn session_cancel(
-    service: &Arc<dyn ApplicationService>,
+pub(crate) fn session_cancel(
+    service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
     params: &Value,
@@ -352,6 +354,13 @@ fn session_cancel(
         pause_inbox,
     };
     match service.execute(principal, command) {
+        Ok(lody_app::AppResponse::SessionCancelled { applied: false, .. })
+            if matches!(principal, VerifiedPrincipal::ConnectedMember { .. }) =>
+        {
+            Ok(json!({
+                "type": "session/cancel_response", "sessionId": session_id.0, "success": false, "error":"No active turn matched"
+            }))
+        }
         Ok(_) => Ok(json!({
             "type": "session/cancel_response",
             "sessionId": session_id.0,
@@ -377,8 +386,8 @@ struct SessionSteerParams {
     input_config: Value,
 }
 
-fn session_steer(
-    service: &Arc<dyn ApplicationService>,
+pub(crate) fn session_steer(
+    service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
     params: &Value,
@@ -484,8 +493,8 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn session_withdraw_input(
-    service: &Arc<dyn ApplicationService>,
+pub(crate) fn session_withdraw_input(
+    service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
     params: &Value,
