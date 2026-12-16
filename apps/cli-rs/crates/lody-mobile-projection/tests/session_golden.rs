@@ -9,44 +9,10 @@ use lody_mobile_projection::{
     SessionLiveReason, SessionLiveSource, SessionLiveState, SessionLiveStatusParams,
     SessionProjectionInput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
     build_item_detail, inspect_session_live_status, next_older_window_start,
-    project_session_snapshot, resolve_session_presence_detail, s2_supported_methods,
-    session_cache_event_envelope, session_event_envelope, session_subscriptions_envelope,
+    project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
+    session_event_envelope, session_subscriptions_envelope,
 };
 use serde_json::json;
-
-#[test]
-fn supported_methods_includes_all_s2_and_excludes_s3_s5_mutations() {
-    let methods = s2_supported_methods();
-    for expected in [
-        "openSession",
-        "closeSession",
-        "ensureSession",
-        "loadOlderSession",
-        "restoreSessions",
-        "releaseReserve",
-        "itemDetail",
-        "sessionLiveStatus",
-    ] {
-        assert!(
-            methods.contains(&expected.to_string()),
-            "missing S2 method {expected}"
-        );
-    }
-    for future_method in [
-        "sendTurn",
-        "controlTurn",
-        "respondPermission",
-        "createSession",
-        "editSession",
-        "forkSession",
-        "manageMessageQueue",
-    ] {
-        assert!(
-            !methods.contains(&future_method.to_string()),
-            "S3-S5 method {future_method} must not be exposed in S2"
-        );
-    }
-}
 
 #[test]
 fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_errors() {

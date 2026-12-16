@@ -444,3 +444,106 @@ impl KekCustody for HostBridgeKekAdapter {
             .map_err(map_port_err_to_kek)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_bridge::KekCustodyPort;
+    use lody_core::ServerId;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Host custody double: `native_wrap` returns the KEK as its own "wrapped" form so
+    /// the adapter's key-id-bound AEAD layer is the only thing standing between keys.
+    #[derive(Default)]
+    struct HostKeys {
+        native_wrap: bool,
+        stored: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl KekCustodyPort for HostKeys {
+        async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+            let stored = self.stored.lock().expect("host keys");
+            Ok(stored.get(&(namespace.into(), key_id.into())).cloned())
+        }
+        async fn store_kek(&self, namespace: &str, key_id: &str, kek: &[u8]) -> PortResult<()> {
+            let mut stored = self.stored.lock().expect("host keys");
+            stored.insert((namespace.into(), key_id.into()), kek.to_vec());
+            Ok(())
+        }
+        async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
+            let mut stored = self.stored.lock().expect("host keys");
+            stored.remove(&(namespace.into(), key_id.into()));
+            Ok(())
+        }
+        async fn wrap_kek(&self, _: &str, _: &str, kek: &[u8]) -> PortResult<Option<Vec<u8>>> {
+            Ok(self.native_wrap.then(|| kek.to_vec()))
+        }
+        async fn unwrap_kek(
+            &self,
+            _: &str,
+            _: &str,
+            wrapped: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            Ok(self.native_wrap.then(|| wrapped.to_vec()))
+        }
+    }
+
+    struct Host(HostKeys);
+
+    #[async_trait]
+    impl ClientHostBridge for Host {
+        async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(&self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn host_kek_envelope_binds_aad_key_id_and_provider_and_never_debugs_secrets() {
+        let dek = [0x42u8; 32];
+        for native_wrap in [false, true] {
+            let host = Arc::new(Host(HostKeys {
+                native_wrap,
+                ..HostKeys::default()
+            }));
+            let custody = HostBridgeKekAdapter::new(host, "srv/ws-aad", "lody-host-kek");
+            let blob = custody
+                .wrap_kek("k1", b"aad-group-1", &dek)
+                .await
+                .expect("wrap");
+            assert!(!blob.ciphertext.windows(dek.len()).any(|w| w == dek));
+            let opened = custody
+                .unwrap_kek("k1", b"aad-group-1", &blob)
+                .await
+                .expect("unwrap");
+            assert_eq!(*opened, dek);
+
+            let wrong_aad = custody.unwrap_kek("k1", b"aad-group-2", &blob).await;
+            assert!(matches!(wrong_aad, Err(KekError::UnwrapFailed(_))));
+
+            let foreign = WrappedKekBlob {
+                provider_id: "other-provider".into(),
+                ciphertext: blob.ciphertext.clone(),
+            };
+            let mismatch = custody.unwrap_kek("k1", b"aad-group-1", &foreign).await;
+            assert!(matches!(mismatch, Err(KekError::UnwrapFailed(_))));
+
+            let debug = format!("{custody:?}");
+            assert!(!debug.contains("66, 66") && !debug.contains("0x42"));
+        }
+
+        // Native-wrap envelopes carry the KEK, so only the key-id-bound AAD separates key slots.
+        let host = Arc::new(Host(HostKeys {
+            native_wrap: true,
+            ..HostKeys::default()
+        }));
+        let custody = HostBridgeKekAdapter::new(host, "srv/ws-aad", "lody-host-kek");
+        let blob = custody.wrap_kek("k1", b"aad", &dek).await.expect("wrap");
+        let other_slot = custody.unwrap_kek("k2", b"aad", &blob).await;
+        assert!(matches!(other_slot, Err(KekError::UnwrapFailed(_))));
+    }
+}

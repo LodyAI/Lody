@@ -25,6 +25,7 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Do not write exhaustive tests covering every capability. Write tests only for explicit business or logical assumptions independent of implementation mechanics—such as assumed maximum bounds, mutual-exclusion invariants where two states or events must never co-occur, or network-independence assumptions—and omit routine capability tests.
 - Conformance sandboxes drive targets through external process boundaries with isolated `LODY_DATA_DIR` and `HOME` directories, use explicit file barriers instead of sleeps, and terminate spawned processes before teardown completes.
 - `parity-e2e/mobile-selfhost-server.mts` is the single authoritative Tier-2 self-host backend for mobile and E2EE end-to-end tests; extend it (or the `fake-cloud.mts` / `fake-e2ee-cloud.mts` layers it composes) instead of adding another hand-written fake cloud or standalone journey runner.
+- Mobile and E2EE client crates keep two test tiers: fast in-crate pure tests without servers or network, and `lody-mobile-uniffi/tests/selfhost_e2e.rs` against that backend; do not add mid-tier integration tests built on hand-written mock HTTP servers.
 
 ## Pre-push checks and targeted testing
 

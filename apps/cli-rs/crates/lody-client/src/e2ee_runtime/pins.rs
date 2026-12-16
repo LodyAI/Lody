@@ -626,4 +626,91 @@ mod tests {
             })
         );
     }
+
+    fn encrypted(genesis_hash: String) -> WorkspaceSecurityMode {
+        WorkspaceSecurityMode::Encrypted { genesis_hash }
+    }
+
+    fn pins_doc(server_id: &str, pins: Value) -> Vec<u8> {
+        serde_json::to_vec(
+            &json!({ "v": PINS_SCHEMA_VERSION, "server_id": server_id, "pins": pins }),
+        )
+        .expect("encode pins doc")
+    }
+
+    #[test]
+    fn r46_corrupt_entry_is_isolated_without_erasing_valid_pins_or_blocking_plaintext() {
+        let enc = encrypted("ab".repeat(32));
+        let bytes = pins_doc(
+            "srv",
+            json!({
+                "ws-enc": serde_json::to_value(&enc).expect("encode mode"),
+                "ws-plain": serde_json::to_value(WorkspaceSecurityMode::Plaintext).expect("encode"),
+                "ws-corrupt": { "corrupt": true },
+                // R47: a non-canonical genesis hash is isolated, never trusted.
+                "ws-upper": serde_json::to_value(encrypted("AB".repeat(32))).expect("encode"),
+            }),
+        );
+        let (pins, isolation) = parse_disk_pins(&bytes, Path::new("pins.json"), "srv");
+        assert_eq!(pins.get(&WorkspaceId("ws-enc".into())), Some(&enc));
+        assert_eq!(pins.len(), 2);
+        assert!(isolation.whole_file_error.is_none());
+        let isolation = RwLock::new(isolation);
+        for ws in ["ws-enc", "ws-plain", "ws-new"] {
+            check_pin_isolation_for_workspace(&isolation, &WorkspaceId(ws.into()), false)
+                .expect("valid and unknown workspaces stay usable");
+        }
+        for ws in ["ws-corrupt", "ws-upper"] {
+            let err = check_pin_isolation_for_workspace(&isolation, &WorkspaceId(ws.into()), false)
+                .expect_err("corrupt entry fails closed");
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+            assert!(err.message.starts_with("pin_entry_isolated"));
+        }
+    }
+
+    #[test]
+    fn r46_whole_file_corruption_or_foreign_server_never_fails_open_to_plaintext() {
+        for bytes in [
+            b"{not valid json!!!".to_vec(),
+            b"[]".to_vec(),
+            pins_doc("other-server", json!({})),
+            serde_json::to_vec(&json!({ "v": 99, "server_id": "srv", "pins": {} }))
+                .expect("encode"),
+        ] {
+            let (pins, isolation) = parse_disk_pins(&bytes, Path::new("pins.json"), "srv");
+            assert!(pins.is_empty());
+            let isolation = RwLock::new(isolation);
+            let err =
+                check_pin_isolation_for_workspace(&isolation, &WorkspaceId("ws-any".into()), false)
+                    .expect_err("whole-file corruption isolates every workspace");
+            assert!(err.message.starts_with("pin_store_isolated"));
+        }
+    }
+
+    #[test]
+    fn r46_load_and_bind_never_rewrites_a_corrupt_pin_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lody-pins-r46-{}-{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create pins dir");
+        let target = dir.join(WORKSPACE_MODE_PINS_FILE);
+        let corrupt = b"{not valid json!!!";
+        fs::write(&target, corrupt).expect("write corrupt pins");
+
+        let pins = WorkspaceModePins::new();
+        pins.load_and_bind(&dir, "srv")
+            .expect("bind isolates instead of failing");
+        let proof = VerifiedPinProof::from_verified_workspace_create(
+            WorkspaceId("ws-new".into()),
+            GenesisHash::parse_lowercase_hex(&"cd".repeat(32)).expect("genesis"),
+        );
+        let err = pins
+            .commit_verified_pin("srv", proof)
+            .expect_err("isolated store rejects writes");
+        assert!(err.message.contains("pin_store_isolated"));
+        assert_eq!(fs::read(&target).expect("read pins"), corrupt);
+        fs::remove_dir_all(&dir).expect("cleanup pins dir");
+    }
 }

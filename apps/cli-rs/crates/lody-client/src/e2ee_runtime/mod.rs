@@ -129,6 +129,17 @@ pub(super) fn account_id_from_ledger_user_id(
     (encode_account_id_bytes(&output).as_ref() == Some(user_id)).then_some(output)
 }
 
+/// A content grant is a scoped Streams bearer: never empty, never the raw device
+/// credential (`token != credential`, invariant 3), and not already expired.
+fn is_usable_content_grant(
+    grant: &lody_ports::StreamsSyncToken,
+    credential: &str,
+    now_epoch_ms: u64,
+) -> bool {
+    let token = grant.token.trim();
+    !token.is_empty() && token != credential && grant.expires_at_epoch_ms > now_epoch_ms
+}
+
 pub(super) type E2eeEventSink = Arc<dyn Fn(E2eeState) + Send + Sync>;
 pub(super) type E2eeEventSinkV2 = Arc<dyn Fn(E2eeStateV2) + Send + Sync>;
 pub(super) type E2eeRuntimeEventSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>;
@@ -388,10 +399,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         let grant = port
             .mint_encrypted_content_token(workspace, credential.as_str())
             .await?;
-        if grant.token.trim().is_empty()
-            || grant.token.trim() == credential.as_str()
-            || grant.expires_at_epoch_ms <= self.clock.now_epoch_ms().as_u64()
-        {
+        if !is_usable_content_grant(&grant, &credential, self.clock.now_epoch_ms().as_u64()) {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "invalid encrypted content grant",
@@ -654,5 +662,86 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             schema_version: REPLY_SCHEMA_VERSION,
             data,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frozen cross-language vectors shared with `packages/e2ee-core/test/foundation.test.ts`.
+    const CROCKFORD_VECTORS: [(&str, &str); 2] = [
+        (
+            "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
+            "1f1711181f262d343b424950575e656c737a4473000000000000000000000000",
+        ),
+        (
+            "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj",
+            "25ffffffff07a5acb3bac1c8cfd6dde4ebf2f900070e1ca90000000000000000",
+        ),
+    ];
+
+    #[test]
+    fn crockford_account_ids_match_ts_golden_vectors_and_reject_non_canonical_input() {
+        for (account_id, expected_hex) in CROCKFORD_VECTORS {
+            let user_id = ledger_user_id_from_account_id(account_id).expect("canonical id");
+            assert_eq!(hex::encode(user_id), expected_hex, "{account_id}");
+            assert_eq!(
+                account_id_from_ledger_user_id(&user_id).as_deref(),
+                Some(account_id)
+            );
+        }
+        let too_long = "0".repeat(50);
+        for bad in ["", "2W8HG", "ilou", "abc-d", too_long.as_str()] {
+            assert!(ledger_user_id_from_account_id(bad).is_err(), "{bad:?}");
+        }
+        let mut trailing_bits = ledger_user_id_from_account_id("zz").expect("canonical id");
+        trailing_bits[31] = 1;
+        assert_eq!(account_id_from_ledger_user_id(&trailing_bits), None);
+        assert_eq!(account_id_from_ledger_user_id(&[0u8; 32]), None);
+    }
+
+    #[test]
+    fn content_grant_is_never_the_raw_credential_empty_or_expired() {
+        let credential = "ab".repeat(32);
+        let grant = |token: &str, expires_at_epoch_ms| lody_ports::StreamsSyncToken {
+            token: token.to_string(),
+            sync_url: "https://streams.invalid".to_string(),
+            expires_at_epoch_ms,
+        };
+        assert!(is_usable_content_grant(
+            &grant("grant-1", 2_000),
+            &credential,
+            1_000
+        ));
+        for rejected in [
+            grant(&credential, 2_000),
+            grant(&format!(" {credential}\n"), 2_000),
+            grant("  ", 2_000),
+            grant("grant-1", 1_000),
+        ] {
+            assert!(!is_usable_content_grant(&rejected, &credential, 1_000));
+        }
+    }
+
+    #[test]
+    fn e2ee_runtime_reaches_convex_only_through_typed_endpoints() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/e2ee_runtime");
+        let mut typed_calls = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read e2ee_runtime") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read source");
+            let raw_call = ["call_", "convex("].concat();
+            assert!(
+                !src.contains(&raw_call),
+                "raw Convex call in {}",
+                path.display()
+            );
+            typed_calls += src.matches(&["call_e2ee_", "endpoint("].concat()).count();
+        }
+        assert!(typed_calls > 0);
     }
 }
