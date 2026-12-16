@@ -4080,6 +4080,11 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionWithdrawInputResponse | null;
   }
 
+  get sessionSteerTimeoutMs(): number {
+    // Signed requests include cloud verification and a 15s adapter verdict.
+    return this.options.signSessionControl ? 30_000 : 5_000;
+  }
+
   async requestSessionSteer(options: {
     sessionId: string;
     expectedTurnId: string;
@@ -4091,8 +4096,7 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionSteerResponse | null> {
     return (await this.sendRequest({
       method: 'session/steer',
-      // Allow the host's 15s adapter verdict plus cloud authorization and transport.
-      timeoutMs: options.timeoutMs ?? (this.options.signSessionControl ? 30_000 : 5_000),
+      timeoutMs: options.timeoutMs ?? this.sessionSteerTimeoutMs,
       params: {
         sessionId: options.sessionId,
         expectedTurnId: options.expectedTurnId,
