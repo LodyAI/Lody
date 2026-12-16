@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { FloatingFocusManager, useFloating } from '@floating-ui/react';
 import * as stylex from '@stylexjs/stylex';
@@ -23,12 +31,13 @@ import {
   canCopyImagePreview,
   canShareImagePreview,
   prepareImagePreviewFile,
+  resolveImageFileNameFromSrc,
   runTouchImagePreviewAction,
   getImagePreviewExportBridge,
   runImagePreviewContextMenu,
   type ImagePreviewExportOutcome,
 } from '@/lib/image-preview-export';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import 'react-photo-view/dist/react-photo-view.css';
 import './zoomable-image-viewer.css';
 
@@ -176,6 +185,90 @@ export function ZoomableImageViewer({
 /** The photo react-photo-view renders, via our `photoClassName`. */
 const PHOTO_SELECTOR = 'img.lody-photo-slider-image';
 
+function reportImagePreviewExportOutcome(
+  t: ReturnType<typeof useTranslation>['t'],
+  outcome: ImagePreviewExportOutcome
+) {
+  switch (outcome.kind) {
+    case 'copied':
+      toast.success(t('sessions.imagePreview.copied', 'Image copied'));
+      return;
+    case 'saved':
+      toast.success(t('sessions.imagePreview.saved', 'Image saved'));
+      return;
+    case 'copy-failed':
+      toast.error(t('sessions.imagePreview.copyFailed', 'Could not copy the image'), {
+        description: outcome.error,
+      });
+      return;
+    case 'save-failed':
+      toast.error(t('sessions.imagePreview.saveFailed', 'Could not save the image'), {
+        description: outcome.error,
+      });
+      return;
+    default:
+      // Dismissing the menu and canceling the save dialog are both choices,
+      // not failures.
+      return;
+  }
+}
+
+/**
+ * Right-click handler for inline images outside the open viewer.
+ * Electron main yields all `mediaType === 'image'` clicks to the renderer;
+ * without the preload bridge this returns without `preventDefault()` so web
+ * keeps the browser's own image menu. Read-only views suppress export everywhere.
+ */
+export function useImageExportContextMenu({
+  src,
+  resolveSrc,
+  fileName,
+  allowExport = true,
+  disabled = false,
+}: {
+  readonly src?: string | undefined;
+  readonly resolveSrc?: (() => Promise<string>) | undefined;
+  readonly fileName?: string | undefined;
+  readonly allowExport?: boolean;
+  readonly disabled?: boolean;
+}): (event: ReactMouseEvent<HTMLElement>) => void {
+  const { t } = useTranslation();
+  const latestRef = useRef({ src, resolveSrc, fileName, allowExport, disabled });
+  latestRef.current = { src, resolveSrc, fileName, allowExport, disabled };
+
+  return useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      const current = latestRef.current;
+      if (current.disabled || (!current.src && !current.resolveSrc)) {
+        return;
+      }
+      if (!current.allowExport) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (!getImagePreviewExportBridge()) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      void runImagePreviewContextMenu({
+        src: current.src,
+        resolveSrc: current.resolveSrc,
+        fileName: current.fileName,
+        items: [
+          { action: 'copy', label: t('sessions.imagePreview.copy', 'Copy Image') },
+          { action: 'save', label: t('sessions.imagePreview.save', 'Save Image As…') },
+        ],
+      })
+        .then((outcome) => reportImagePreviewExportOutcome(t, outcome))
+        .catch(console.error);
+    },
+    [t]
+  );
+}
+
 /**
  * Right-click on the previewed photo → the desktop app's native Copy / Save
  * menu. Electron renders no context menu of its own, so without this a
@@ -202,31 +295,6 @@ function useImagePreviewContextMenu(
       return undefined;
     }
 
-    const reportOutcome = (outcome: ImagePreviewExportOutcome) => {
-      switch (outcome.kind) {
-        case 'copied':
-          toast.success(t('sessions.imagePreview.copied', 'Image copied'));
-          return;
-        case 'saved':
-          toast.success(t('sessions.imagePreview.saved', 'Image saved'));
-          return;
-        case 'copy-failed':
-          toast.error(t('sessions.imagePreview.copyFailed', 'Could not copy the image'), {
-            description: outcome.error,
-          });
-          return;
-        case 'save-failed':
-          toast.error(t('sessions.imagePreview.saveFailed', 'Could not save the image'), {
-            description: outcome.error,
-          });
-          return;
-        default:
-          // Dismissing the menu and canceling the save dialog are both choices,
-          // not failures.
-          return;
-      }
-    };
-
     const handleContextMenu = (event: MouseEvent) => {
       const target = event.target;
       if (!isDomElement(target)) {
@@ -243,13 +311,13 @@ function useImagePreviewContextMenu(
       const item = imagesRef.current.find((candidate) => candidate.src === src);
       void runImagePreviewContextMenu({
         src,
-        fileName: item?.fileName,
+        fileName: item?.fileName ?? resolveImageFileNameFromSrc(src),
         items: [
           { action: 'copy', label: t('sessions.imagePreview.copy', 'Copy Image') },
           { action: 'save', label: t('sessions.imagePreview.save', 'Save Image As…') },
         ],
       })
-        .then(reportOutcome)
+        .then((outcome) => reportImagePreviewExportOutcome(t, outcome))
         .catch(console.error);
     };
 

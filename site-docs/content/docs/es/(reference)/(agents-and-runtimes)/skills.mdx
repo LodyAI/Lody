@@ -20,6 +20,8 @@ En móvil, abre el proyecto, cambia a **Configuración** y elige **Skills del pr
 La lista se agrupa por ruta de origen y muestra los metadatos disponibles, como el nombre, la descripción, la versión,
 el autor, el alcance y el estado de los enlaces simbólicos. Abre un Skill para leer el contenido renderizado de su archivo `SKILL.md`.
 
+Puedes añadir `display_name: Revisión de código` junto a `name: code-review` en el nivel superior de los metadatos de `SKILL.md`. Si la máquina admite nombres para mostrar, la lista muestra «Revisión de código». La mención sigue siendo `$code-review`.
+
 ## Skills de proyecto y globales
 
 - Los **Skills de proyecto** provienen de directorios de Skills reconocidos dentro de un proyecto local o de la rama
@@ -34,7 +36,7 @@ también puede ofrecer Skills globales compatibles desde la máquina seleccionad
 
 1. Selecciona un proyecto y un Agent Config para la conversación.
 2. Escribe `$` en el compositor.
-3. Sigue escribiendo para filtrar por nombre del Skill.
+3. Escribe parte del nombre del Skill o de su nombre visible para filtrar la lista.
 4. Usa las teclas de flecha y presiona `Enter`, o haz clic en el Skill.
 
 El compositor conserva un token legible `$skill-name`. Cuando se envía el mensaje, Lody expande la

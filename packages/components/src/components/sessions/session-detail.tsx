@@ -1,5 +1,5 @@
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
 import { usePluginSessionSwitch } from '../../plugins/use-session-events';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
@@ -4745,7 +4745,13 @@ const SessionDetail = ({
             })
           : resolveDirectMarkdownFileOpenTarget(filePath);
       if (!target) {
-        void writeTextToClipboard(filePath).then((copied) => {
+        const ownerWindow =
+          destination.kind === 'detached'
+            ? detachedPanels.detachedWindows.find(
+                (entry) => entry.tabId === destination.windowTabId
+              )?.popup
+            : undefined;
+        void writeTextToClipboard(filePath, ownerWindow).then((copied) => {
           if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
           if (copied) toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
           else toast.error(t('sessions.fileViewer.pathCopyFailed', 'Failed to copy file path'));
@@ -5079,11 +5085,17 @@ const SessionDetail = ({
   });
 
   const handleForkDestination = useCallback(
-    (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
+    (
+      source: SessionMeta,
+      turnId: string,
+      destination: SessionForkDestination = 'shared',
+      draft?: string
+    ) => {
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab'
+        destination === 'new-worktree' ? 'worktree' : 'tab',
+        { draft }
       );
     },
     [forkController.startFork]
@@ -6684,7 +6696,11 @@ const SessionDetail = ({
     ]
   );
 
-  const { currentUserId: myAccountId, ownedMachineIds } = useMySessionScope();
+  const {
+    currentUserId: myAccountId,
+    ownedMachineIds,
+    openLocalProjectMachineIds,
+  } = useMySessionScope();
   const visibleMachineIds = useMemo(
     () => new Set(sharingMachineAccessById.keys()),
     [sharingMachineAccessById]
@@ -6712,6 +6728,7 @@ const SessionDetail = ({
       localProjectVisibilityLoading,
       currentUserId: myAccountId,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       workspaceId: currentWorkspaceId,
     });
   }, [
@@ -6727,6 +6744,7 @@ const SessionDetail = ({
     visibleLocalProjectKeys,
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
   ]);
 
@@ -7639,8 +7657,8 @@ const SessionDetail = ({
                     changesDiffStat={changesDiffStat}
                     onForkLastAssistant={
                       canForkSession(tabSession) && !isOptimisticTarget
-                        ? (turnId, destination) =>
-                            handleForkDestination(tabSession, turnId, destination)
+                        ? (turnId, destination, draft) =>
+                            handleForkDestination(tabSession, turnId, destination, draft)
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
@@ -8489,7 +8507,8 @@ const SessionDetail = ({
               changesDiffStat={changesDiffStat}
               onForkLastAssistant={
                 canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
-                  ? (turnId, destination) => handleForkDestination(tabSession, turnId, destination)
+                  ? (turnId, destination, draft) =>
+                      handleForkDestination(tabSession, turnId, destination, draft)
                   : undefined
               }
               forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}

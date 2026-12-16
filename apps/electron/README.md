@@ -214,6 +214,12 @@ are development dependencies because Vite ships their code in renderer assets.
 Keep Devframe resource loaders, native addons, and their runtime dependencies in
 production dependencies; Cloud composition also consumes this manifest.
 
+Both builder configs exclude dependency type declarations, the Convex CLI and
+its source tree, and the Windows Nightly installer icon from runtime files.
+The main process keeps its own unpacked SQLite package. Each platform selects
+its binding by target architecture before ASAR creation, independently of CLI
+staging. Electron's Linux targets use glibc.
+
 Run `node apps/electron/scripts/verify-runtime-dependencies.mjs` from the repository
 root to check the installed production graph using Electron Builder's traversal
 collector. This checks dependency selection, including transitive dependencies;

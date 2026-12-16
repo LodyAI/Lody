@@ -160,7 +160,7 @@ void test('always shows onboarding and deep-link launches', () => {
   )
 })
 
-void test('nativeWorkspaceMetaEnabled evaluates dynamically after initNativeEngineSwitch across Nightly and Stable', async () => {
+void test('a paused Nightly launches the daemon with both Rust engine flags off, even with a saved opt-in', async () => {
   const { readFile, mkdtemp, rm, writeFile } = await import('node:fs/promises')
   const { join } = await import('node:path')
   const { tmpdir } = await import('node:os')
@@ -239,90 +239,60 @@ void test('nativeWorkspaceMetaEnabled evaluates dynamically after initNativeEngi
 
   try {
     const eq = (actual, expected) => assert.deepEqual({ ...actual }, expected)
-    const nightly1 = await loadDesktopSwitch('cloud', 'nightly')
+    const disabled = { workspaceMeta: false, encrypted: false, source: 'default' }
+    const freshNightly = await loadDesktopSwitch('cloud', 'nightly')
     try {
-      assert.equal(nightly1.platformMod.nativeWorkspaceMetaEnabled(), false)
-      eq(nightly1.switchMod.initNativeEngineSwitch(), {
-        workspaceMeta: true,
-        encrypted: true,
-        source: 'default'
-      })
-      assert.equal(nightly1.platformMod.nativeWorkspaceMetaEnabled(), true)
-      eq(nightly1.switchMod.nativeEngineSwitchView(), {
-        enabled: true,
+      eq(freshNightly.switchMod.initNativeEngineSwitch(), disabled)
+      eq(freshNightly.switchMod.setNativeEngineSetting(true), {
+        enabled: false,
         source: 'default',
         setting: null,
-        settingAvailable: true,
-        nextSource: 'default',
-        restartRequired: false
-      })
-      eq(nightly1.switchMod.setNativeEngineSetting(false), {
-        enabled: true,
-        source: 'default',
-        setting: false,
-        settingAvailable: true,
-        nextSource: 'setting',
-        restartRequired: true
-      })
-      assert.equal(nightly1.platformMod.nativeWorkspaceMetaEnabled(), true)
-    } finally {
-      nightly1.restore()
-    }
-
-    const nightly2 = await loadDesktopSwitch('cloud', 'nightly')
-    try {
-      eq(nightly2.switchMod.initNativeEngineSwitch(), {
-        workspaceMeta: false,
-        encrypted: false,
-        source: 'setting'
-      })
-      assert.equal(nightly2.platformMod.nativeWorkspaceMetaEnabled(), false)
-      eq(nightly2.switchMod.setNativeEngineSetting(true), {
-        enabled: false,
-        source: 'setting',
-        setting: true,
-        settingAvailable: true,
-        nextSource: 'setting',
-        restartRequired: true
-      })
-    } finally {
-      nightly2.restore()
-    }
-
-    const stable = await loadDesktopSwitch('cloud', 'stable')
-    try {
-      eq(stable.switchMod.initNativeEngineSwitch(), {
-        workspaceMeta: false,
-        encrypted: false,
-        source: 'default'
-      })
-      assert.equal(stable.platformMod.nativeWorkspaceMetaEnabled(), false)
-      eq(stable.switchMod.nativeEngineSwitchView(), {
-        enabled: false,
-        source: 'default',
-        setting: true,
         settingAvailable: false,
         nextSource: 'default',
         restartRequired: false
       })
     } finally {
-      stable.restore()
+      freshNightly.restore()
     }
 
-    await writeFile(
-      join(dataDir, 'native-engine.json'),
-      JSON.stringify({ remote: { disabled: true, receivedAt: 100 } })
-    )
-    const nightlyStale = await loadDesktopSwitch('cloud', 'nightly')
+    await writeFile(join(dataDir, 'native-engine.json'), JSON.stringify({ setting: true }))
+    for (const channel of ['nightly', 'stable']) {
+      const desktop = await loadDesktopSwitch('cloud', channel)
+      try {
+        eq(desktop.switchMod.initNativeEngineSwitch(), disabled)
+        assert.equal(desktop.platformMod.nativeWorkspaceMetaEnabled(), false)
+        eq(desktop.switchMod.nativeEngineDaemonEnv(), {
+          LODY_NATIVE_WORKSPACE_META: '0',
+          LODY_NATIVE_E2EE: '0',
+          LODY_NATIVE_ENGINE_SOURCE: 'default'
+        })
+        eq(desktop.switchMod.setNativeEngineSetting(false), {
+          enabled: false,
+          source: 'default',
+          setting: true,
+          settingAvailable: false,
+          nextSource: 'default',
+          restartRequired: false
+        })
+      } finally {
+        desktop.restore()
+      }
+    }
+
+    const forced = await loadDesktopSwitch('cloud', 'nightly', {
+      LODY_NATIVE_WORKSPACE_META: '1',
+      LODY_NATIVE_E2EE: '1'
+    })
     try {
-      eq(nightlyStale.switchMod.initNativeEngineSwitch(), {
+      assert.equal(forced.platformMod.nativeWorkspaceMetaEnabled(), true)
+      eq(forced.switchMod.initNativeEngineSwitch(), {
         workspaceMeta: true,
         encrypted: true,
-        source: 'default'
+        source: 'environment'
       })
-      assert.equal(nightlyStale.platformMod.nativeWorkspaceMetaEnabled(), true)
+      assert.equal(forced.platformMod.nativeWorkspaceMetaEnabled(), true)
     } finally {
-      nightlyStale.restore()
+      forced.restore()
     }
   } finally {
     await rm(dataDir, { recursive: true, force: true })

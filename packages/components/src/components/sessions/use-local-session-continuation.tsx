@@ -10,16 +10,10 @@ import type { SessionContinuationView } from './session-continuation';
 import type { SessionContinuationTweaksValue } from './session-continuation-tweaks';
 import type { AutoDeliverOptions, AutomationSettings } from '@lody/shared/automations';
 import { DEFAULT_AUTO_DELIVER_OPTIONS } from './session-auto-delivery';
-import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { MachineId, SessionId } from '@lody/shared';
 import type { RemoteAutomationOperation } from '@lody/shared/automations';
+import type { SessionContinuationTarget as Target } from './session-continuation-target';
 
-type Target = {
-  workspaceId: string;
-  machineId: string;
-  sessionId: string;
-  remote?: { runtime: WorkspaceRuntime; requesterUserId: string };
-};
 type Wait = {
   id: string;
   reason?: string;

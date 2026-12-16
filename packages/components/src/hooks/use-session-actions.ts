@@ -260,7 +260,7 @@ export type SessionActions = {
   createSession: (payload: SessionToCreate) => Promise<CreateSessionResult>;
   startSession: (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ) => Promise<StartSessionResult>;
   addSessionHistory: (

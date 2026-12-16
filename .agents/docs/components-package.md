@@ -146,12 +146,17 @@ the original signed-definition and actual-start checks remain in the CLI.
 
 The [startup intent](../../specs/app-startup-landing.md) keeps destination selection
 and workspace readiness separate. Static BootShell and real `WorkspaceCard` share
-`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: a 4px shell rim,
-14px concentric radius, 0.5px border and shadow, with the real card's values mapped to
-UI StyleX tokens. The rim keeps the page distinct without reading as a floating card.
-On macOS, frame-aware top rows compensate for that 4px origin so their controls retain
-the native traffic lights' y=23 centreline. The shadow is a single 1px-down, 2px-blur
-black layer at 3% opacity.
+`lib/workspace-frame.ts`'s document-safe `WORKSPACE_FRAME_CSS`: a 4px shell rim and
+14px concentric radius, with the real card's values mapped to UI StyleX tokens. The
+card has no border; page content reaches the frame edge, so separation comes from a
+tight two-layer drop shadow on the shell ground plus a rim light over the card's
+outermost pixels. The rim is an `::after` overlay — inset shadows on the card itself
+would paint under the content that fills it — and follows the same overhead light as
+the rest of the material: stronger on the top edge, weaker on the sides, all alphas so
+custom themes need no per-theme values. Plain and mobile boot layouts suppress both
+shadow and rim (`--lody-frame-rim: 0`) since the card fills the window there.
+On macOS, frame-aware top rows compensate for the 4px origin so their controls retain
+the native traffic lights' y=23 centreline.
 `DocumentStyle` renders mutable React style elements and retires the inline
 first-paint sheet in a layout effect after its replacement commits. A hoisted
 `style href` ignores later content changes, so it must not own these live styles.
@@ -172,6 +177,12 @@ owners remain and `pending` is false, it releases the frame and clears that memo
 later ordinary session navigation cannot revive the fullscreen boot overlay. `BootNavigate`
 hints destination geometry before navigation completes. Login's `BrowserRedirect`
 uses BootShell during asynchronous handoff; Electron completion uses the boot variant.
+
+The router's optional `StartupAssets` lets a host recover required imports
+during the first workspace open. The runtime provider reports only an import
+rejection when the module is consumed. Layout code reports from a committed
+consumer. Each owner cancels its request on retirement. The first ready layout
+closes recovery for that document. BootShell still owns only presentation.
 
 Presentation proceeds from static shell through React gates, redirect hints and
 `PreloadedMainLayout`'s lazy fallback to the actual card. Content readiness keeps
@@ -431,13 +442,10 @@ File routing, cache, and caller contracts live in
 [File identity background](components-file-paths.md) explains path provenance,
 cache aliases, and the existing inspection gaps.
 
-Opening a file to look at it is not a collaboration session. File Preview v3 answers with
-a plain read — no workspace watch, no All Changes recompute, no Flock publish — which is
-why the file index is only a hint there: a path the index has never seen (an
-agent-produced temporary file, say) is still worth sending to the machine, and "too large
-to preview" is mostly a remote verdict rather than a fact about a file on this machine,
-since the local IPC path reads to `FILE_PREVIEW_V3_LOCAL_LIMITS` derived from the 16 MiB
-local response cap.
+File Preview v3 uses a plain read without activating Code Collab. The machine
+can open an unindexed file. The [session viewer](sessions-file-surfaces.md)
+can request paid download ranges for a supported binary file that exceeds the
+single-response budget. Same-machine Electron uses local resources directly.
 
 Preview reads a wider path set than `save-text` writes, which stay inside the session
 workspace. Without forcing `external: true` results readonly the editor would show a Save
@@ -590,3 +598,28 @@ session map. `readSessionOperationTargets` resolves session trees from one synch
 Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
 preview/deferral trade-offs, and 10× measurements:
 [Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).
+
+## Sidebar render cost
+
+The `AGENTS.md` rules on layout subscriptions and memoized sidebar rows exist because
+re-rendering every row costs 130–150 ms on a full desktop sidebar: each row mounts its
+own context menu, ⋯ menu, tooltip and hover card. A December 2026 desktop trace (v0.121.0)
+spent 15 s of 71 s in such long tasks, triggered by clicks, pointer moves between
+scopes and background metadata updates. Three leaks caused them:
+
+- `activeFocusScopeAtom` changes on every press or focus move between scopes, and
+  `LoroAppSidebar` and `WebWorkspaceLayout` subscribed to it through the keyboard
+  navigation hooks. `ui/focus-scope.tsx` now reads it with `store.get` in key handlers.
+- `useConfirmedSessionAction` returned a new archive action whenever its caller passed
+  an inline `run`, and every row receives that action. It now holds `run` in a ref.
+- Row objects were rebuilt from every session, presence or sharing change. Sharing
+  states carry per-resolve closures, so content comparison never matched.
+  `lib/sidebar-row-identity.ts` strips those actions from what rows receive, reuses
+  unchanged row objects by id, and gives rows a `memo` comparator for per-render tree
+  slots. The Status view clock advances only on its tick or wake, not on every session
+  change.
+
+`tests/encrypted-chat-landing.test.tsx` observes row renders through React's devtools
+hook in Workspace, Updated and Status modes. Focus moves render no row, and renaming one
+session renders only that row. Per-row overlay mounting (`ui/armed-overlays.tsx`) is not
+applied to sidebar rows yet, so a change that does reach every row is still expensive.

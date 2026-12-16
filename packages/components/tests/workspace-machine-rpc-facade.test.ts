@@ -427,12 +427,14 @@ describe('createWorkspaceMachineRpcFacade', () => {
     ).toEqual({ status: 'error', code: 'unsupported_protocol' });
   });
 
-  it('keeps file search and skill fingerprints away from daemons that cannot parse them', async () => {
+  it('sends file search, skill fingerprints and display names only to daemons that can parse them', async () => {
     vi.stubGlobal('window', {});
     const sent: unknown[] = [];
+    let skillsVersion = 0;
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
-      getMachineProtocolCapabilities: async () => ({}),
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> =>
+        skillsVersion ? { localProjectSkillsFingerprint: skillsVersion } : {},
       targetRouter: {
         getPlaneForMachine: () => 'cloud',
         resolvePlaneForMachine: async () => 'cloud',
@@ -455,15 +457,24 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     expect(search).toMatchObject({ ok: false, data: { reason: 'unsupported_protocol' } });
 
-    await facade.requestLocalProjectControl({
-      type: 'local-project/list-global-skills',
+    const request = {
+      type: 'local-project/list-global-skills' as const,
       machineId: remoteMachineId,
       workspaceId,
-      magpieGatewayUrl: 'http://127.0.0.1:3425',
-      knownFingerprint: 'fp',
-    });
+    };
+    for (const version of [0, 1, 2]) {
+      skillsVersion = version;
+      await facade.requestLocalProjectControl({
+        ...request,
+        magpieGatewayUrl: 'http://127.0.0.1:3425',
+        knownFingerprint: 'fp',
+        includeDisplayNames: true,
+      });
+    }
     expect(sent).toEqual([
-      { type: 'local-project/list-global-skills', machineId: remoteMachineId, workspaceId },
+      request,
+      { ...request, knownFingerprint: 'fp' },
+      { ...request, knownFingerprint: 'fp', includeDisplayNames: true },
     ]);
   });
 

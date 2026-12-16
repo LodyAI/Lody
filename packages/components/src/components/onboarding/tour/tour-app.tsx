@@ -41,7 +41,7 @@ const TerminalDock = lazy(() =>
 );
 import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-options';
 import { StableSessionContext } from '@/hooks/useStableSession';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   DEFAULT_TOUR_IDENTITY,
   TOUR_ANNOTATION_ANCHOR,

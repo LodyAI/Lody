@@ -253,8 +253,8 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
    v11: Sorbet is registered with its workspace and user skill dirs.
    v12: Antigravity adds `.agent/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`
    and its built-in `system` dir.
-   v13: Antigravity adds `~/.agents/skills` to its user global dirs. */
-export const KNOWN_SKILL_DIRS_VERSION = 13;
+   v13: Antigravity adds `~/.agents/skills`. v14: optional display names. */
+export const KNOWN_SKILL_DIRS_VERSION = 14;
 
 export const DEFAULT_PROJECT_SKILLS_CONTENT_BUDGET_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_PROJECT_SKILLS_RESULT_MAX_SKILLS = 5_000;
@@ -303,6 +303,7 @@ export function compareProjectSkillScope(
 export type ProjectSkill = {
   id: string;
   name: string;
+  displayName?: string;
   description?: string;
   version?: string;
   author?: string;
@@ -399,6 +400,7 @@ export function applyProjectSkillsResultBudget(
 
 export type ProjectSkillFrontmatter = {
   name?: string;
+  display_name?: string;
   description?: string;
   version?: string;
   author?: string;
@@ -488,6 +490,10 @@ function setFrontmatterValue(target: ProjectSkillFrontmatter, key: string, value
     target.name = normalizedValue;
     return;
   }
+  if (key === 'display_name') {
+    target.display_name = normalizedValue;
+    return;
+  }
   if (key === 'description') {
     target.description = normalizedValue;
     return;
@@ -573,15 +579,17 @@ export function parseSkillFrontmatter(markdown: string): ProjectSkillFrontmatter
 export function extractProjectSkillMetadata(
   markdown: string,
   fallbackName: string
-): Pick<ProjectSkill, 'name' | 'description' | 'version' | 'author'> {
+): Pick<ProjectSkill, 'name' | 'displayName' | 'description' | 'version' | 'author'> {
   const frontmatter = parseSkillFrontmatter(markdown);
   const name = frontmatter.name?.trim() || fallbackName;
+  const displayName = frontmatter.display_name?.trim();
   const description = frontmatter.description?.trim();
   const version = frontmatter.version?.trim() || frontmatter.metadata?.version?.trim();
   const author = frontmatter.author?.trim() || frontmatter.metadata?.author?.trim();
 
   return {
     name,
+    ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
     ...(version ? { version } : {}),
     ...(author ? { author } : {}),

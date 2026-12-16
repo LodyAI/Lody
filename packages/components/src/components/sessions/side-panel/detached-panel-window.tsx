@@ -4,7 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, PanelRight, Pin, PinOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { isMacOSElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { PopupWindowShell, type PopupWindowTarget } from '@/lib/popup-window-portal';
@@ -311,11 +311,7 @@ function DetachedPanelFrame({
             <span
               {...stylex.props(
                 styles.dirtyMark,
-                conflict
-                  ? styles.dirtyConflict
-                  : saving
-                    ? styles.dirtySaving
-                    : styles.dirtyWarning
+                conflict ? styles.dirtyConflict : saving ? styles.dirtySaving : styles.dirtyWarning
               )}
               aria-hidden="true"
             />

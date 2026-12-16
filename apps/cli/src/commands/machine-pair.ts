@@ -6,7 +6,7 @@ import type { FatalPairingCode, RetryablePairingCode } from '@/lib/e2ee/remote-p
 
 const PAIRING_ERROR_MESSAGES: Record<FatalPairingCode | RetryablePairingCode, string> = {
   e2ee_waiting_for_key:
-    'This machine is approved, but no desktop has delivered the current workspace key yet. Open the encrypted workspace on an approved desktop, then retry the same command.',
+    'This machine is approved, but no desktop has delivered the current workspace key yet. Open the encrypted workspace on an approved desktop; Lody keeps waiting for the key in the background.',
   e2ee_pairing_claimed_by_another_machine:
     'This pairing command was already used by another machine. Cancel it in the Lody app if it is still shown, then create a new command there. Retrying this command will not help.',
   e2ee_pairing_expired_create_new_command:
@@ -41,7 +41,7 @@ const PAIRING_STEPS: Record<string, string> = {
     'Approved. Waiting for the workspace key. Keep the encrypted workspace open in the Lody app.',
 };
 
-function formatMachinePairingError(code: string): string {
+export function formatMachinePairingError(code: string): string {
   return (
     PAIRING_ERROR_MESSAGES[code as keyof typeof PAIRING_ERROR_MESSAGES] ??
     PAIRING_ERROR_MESSAGES.e2ee_pairing_unavailable_retry_same_command
@@ -53,66 +53,72 @@ export const machinePairCommand = new Command('pair')
   .description('Pair this machine with one encrypted workspace using a desktop command')
   .requiredOption('--offer <command>', 'Signed, expiring desktop pairing offer')
   .action(async (args: { offer: string }) => {
-    if (getCliPlatformKind() !== 'cloud')
-      throw new Error('Remote pairing requires the Lody Cloud CLI.');
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    process.once('SIGINT', abort);
-    let result: Awaited<
-      ReturnType<(typeof import('@/lib/e2ee/remote-pairing'))['pairRemoteMachineLegacy']>
-    >;
-    try {
-      const { pairRemoteMachineLegacy, decodeRemoteMachineOffer } =
-        await import('@/lib/e2ee/remote-pairing');
-      const offer = await decodeRemoteMachineOffer(args.offer);
-      const { createCloudE2eePort, createCloudRemoteMachinePairingClaim } =
-        await import('@/lib/cloud-cli-port');
-      const logger = getLogger('e2ee-machine-pairing');
-      let detailsShown = false;
-      let shownLocation = '';
-      let shownStatus = '';
-      result = await pairRemoteMachineLegacy({
-        encodedOffer: args.offer,
-        machineId: getOrCreateMachineId(),
-        cloud: createCloudE2eePort({
-          authBaseUrl: offer.deploymentUrl,
-          authSiteUrl: offer.ingressUrl,
-          logger,
-        }),
-        signal: controller.signal,
-        claim: createCloudRemoteMachinePairingClaim({ ingressUrl: offer.ingressUrl, logger }),
-        show: (value) => {
-          if (!detailsShown) {
-            detailsShown = true;
-            console.log(
-              `Workspace: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}`
-            );
-          }
-          const location = [value.location?.city, value.location?.country]
-            .filter(Boolean)
-            .join(', ');
-          if (location && location !== shownLocation) {
-            shownLocation = location;
-            console.log(`Location (estimated; VPN may differ): ${location}`);
-          }
-          if (value.status === shownStatus) return;
-          shownStatus = value.status;
-          const step = PAIRING_STEPS[value.status];
-          console.log(`Pairing: ${value.status}${step ? `\n${step}` : ''}`);
-        },
-      });
-      console.log(
-        `Paired. Current workspace key installed: ${result.workspaceId}\nResume with: lody start --paired-workspace ${result.reference}`
-      );
-    } catch (error) {
-      // Never print SDK errors, the command, credentials, or public proof blobs.
-      const code = error instanceof Error ? error.message : '';
-      console.error(formatMachinePairingError(code));
-      process.exitCode = 1;
-      return;
-    } finally {
-      process.removeListener('SIGINT', abort);
-    }
-    const { startCommand } = await import('./start');
-    await startCommand.parseAsync(['--paired-workspace', result.reference], { from: 'user' });
+    process.exitCode = await pairMachineWithOffer(args.offer);
   });
+
+/** Pairs, then runs the workspace as the managed service. Returns the exit code. */
+export async function pairMachineWithOffer(encodedOffer: string): Promise<number> {
+  if (getCliPlatformKind() !== 'cloud')
+    throw new Error('Remote pairing requires the Lody Cloud CLI.');
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  process.once('SIGINT', abort);
+  let result: Awaited<
+    ReturnType<(typeof import('@/lib/e2ee/remote-pairing'))['pairRemoteMachineLegacy']>
+  >;
+  try {
+    const { pairRemoteMachineLegacy, decodeRemoteMachineOffer } =
+      await import('@/lib/e2ee/remote-pairing');
+    const offer = await decodeRemoteMachineOffer(encodedOffer);
+    const { createCloudE2eePort, createCloudRemoteMachinePairingClaim } =
+      await import('@/lib/cloud-cli-port');
+    const logger = getLogger('e2ee-machine-pairing');
+    let detailsShown = false;
+    let shownLocation = '';
+    let shownStatus = '';
+    result = await pairRemoteMachineLegacy({
+      encodedOffer,
+      machineId: getOrCreateMachineId(),
+      cloud: createCloudE2eePort({
+        authBaseUrl: offer.deploymentUrl,
+        authSiteUrl: offer.ingressUrl,
+        logger,
+      }),
+      signal: controller.signal,
+      claim: createCloudRemoteMachinePairingClaim({ ingressUrl: offer.ingressUrl, logger }),
+      show: (value) => {
+        if (!detailsShown) {
+          detailsShown = true;
+          console.log(
+            `Workspace: ${offer.workspaceId}\nSummary: ${value.summary}\nKey protection: ${value.protection}`
+          );
+        }
+        const location = [value.location?.city, value.location?.country].filter(Boolean).join(', ');
+        if (location && location !== shownLocation) {
+          shownLocation = location;
+          console.log(`Location (estimated; VPN may differ): ${location}`);
+        }
+        if (value.status === shownStatus) return;
+        shownStatus = value.status;
+        const step = PAIRING_STEPS[value.status];
+        console.log(`Pairing: ${value.status}${step ? `\n${step}` : ''}`);
+      },
+    });
+    console.log(
+      result.keyInstalled
+        ? `Paired. Current workspace key installed: ${result.workspaceId}`
+        : result.retryingAfterError
+          ? `Approved. Finishing setup hit a temporary error; Lody is continuing in the background. Keep the encrypted workspace open in the Lody app.`
+          : `Approved. The workspace key has not arrived yet; Lody keeps waiting for it in the background. Keep the encrypted workspace open in the Lody app.`
+    );
+  } catch (error) {
+    // Never print SDK errors, the command, credentials, or public proof blobs.
+    const code = error instanceof Error ? error.message : '';
+    console.error(formatMachinePairingError(code));
+    return 1;
+  } finally {
+    process.removeListener('SIGINT', abort);
+  }
+  const { startPairedWorkspaceService } = await import('./paired-workspace-service');
+  return startPairedWorkspaceService(result.reference, { waitingForKey: !result.keyInstalled });
+}

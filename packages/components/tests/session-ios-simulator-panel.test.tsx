@@ -21,7 +21,7 @@ import { runtimeAtom, userAtom, type WorkspaceRuntime } from '../src/atoms';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { lodyPresenceSyncStateAtom } from '../src/atoms/presence';
-import { writeTextToClipboard } from '../src/lib/clipboard';
+import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import { saveBytesAsFile } from '../src/lib/download-file';
 import { toast } from '../src/lib/toast';
 import { writeIosSimulatorSelectedDevice } from '../src/lib/ios-simulator/ios-simulator-model';
@@ -50,7 +50,6 @@ vi.mock('react-i18next', () => ({
     },
   }),
 }));
-vi.mock('../src/lib/clipboard', () => ({ writeTextToClipboard: vi.fn(async () => true) }));
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock('../src/lib/download-file', () => ({
   saveBytesAsFile: vi.fn(async () => ({ saved: true })),
@@ -233,6 +232,7 @@ async function dispatchMsg(
 }
 
 async function renderPanel(opts: {
+  popup?: Window;
   machine?: ReturnType<typeof createFakeMachine>;
   iosControl?: WorkspaceRuntime['requestIosSimulatorControl'];
   androidControl?: WorkspaceRuntime['requestAndroidEmulatorControl'];
@@ -259,25 +259,31 @@ async function renderPanel(opts: {
   });
   store.set(lodyPresenceSyncStateAtom, opts.presence ?? 'idle');
   if (opts.localMachine) store.set(localProbeResultAtom, { machineId: MACHINE } as never);
-  container = document.createElement('div');
-  document.body.appendChild(container);
+  const owner = opts.popup?.document ?? document;
+  container = owner.createElement('div');
+  owner.body.appendChild(container);
   root = createRoot(container);
   let curSession = opts.session ?? SESSION;
   const render = async (active: boolean, session = curSession) => {
     curSession = session;
     await act(async () => {
+      const panel = createElement(SessionDevicePreviewPanel, {
+        platform: opts.platform,
+        session,
+        active,
+        onAttachScreenshot: opts.onAttachScreenshot,
+        controlsLayout: opts.controlsLayout,
+      });
       root?.render(
-        createElement(
-          Provider,
-          { store },
-          createElement(SessionDevicePreviewPanel, {
-            platform: opts.platform,
-            session,
-            active,
-            onAttachScreenshot: opts.onAttachScreenshot,
-            controlsLayout: opts.controlsLayout,
-          })
-        )
+        <Provider store={store}>
+          {opts.popup ? (
+            <PopupWindowShell title="Simulator" target={{ host: 'browser', popup: opts.popup }}>
+              {panel}
+            </PopupWindowShell>
+          ) : (
+            panel
+          )}
+        </Provider>
       );
     });
     await flush();
@@ -499,7 +505,7 @@ describe('SessionIosSimulatorPanel', () => {
     ]);
   });
 
-  it('cancels exact operation, refuses occupied takeover, and copies redacted Xcode diagnostics', async () => {
+  it('cancels exact operation and refuses occupied takeover', async () => {
     const m = createFakeMachine({
       devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
       preview: preview({ phase: 'connecting', operationId: 'op-9' }),
@@ -532,9 +538,21 @@ describe('SessionIosSimulatorPanel', () => {
     expect(text()).toContain('Another session is using this simulator');
     expect(() => button('Preview')).toThrow();
     expect(() => button('Start and preview')).toThrow();
-    unmountPanel();
-    clearAllDevicePreviewCaches();
+  });
 
+  it('copies redacted Xcode diagnostics from a detached simulator', async ({ onTestFinished }) => {
+    const frame = document.createElement('iframe');
+    document.body.appendChild(frame);
+    onTestFinished(() => frame.remove());
+    const popup = frame.contentWindow!;
+    let copied = '';
+    Object.defineProperty(popup.navigator, 'clipboard', {
+      value: {
+        writeText: async (value: string) => {
+          copied = value;
+        },
+      },
+    });
     const noXcode = createFakeMachine({
       devices: [],
       list: answer({
@@ -543,12 +561,11 @@ describe('SessionIosSimulatorPanel', () => {
         message: 'xcrun failed at /Users/alice/Library via https://relay.example/?token=abc',
       }),
     });
-    await renderPanel({ machine: noXcode });
+    await renderPanel({ machine: noXcode, popup });
     expect(text()).toContain('Xcode isn’t set up on Studio');
     expect(text()).not.toContain('relay.example');
     expect(text()).not.toContain('alice');
     await click('Copy diagnostics');
-    const copied = vi.mocked(writeTextToClipboard).mock.calls.at(-1)?.[0] ?? '';
     expect(copied).toContain('error=environment');
     expect(copied).not.toContain('alice');
     expect(copied).not.toContain('relay.example');

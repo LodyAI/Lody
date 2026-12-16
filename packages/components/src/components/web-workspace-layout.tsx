@@ -18,7 +18,7 @@ import {
 import { getWebWorkspaceLayoutRootClassName, isSettingsRoute } from './workspace-layout-utils';
 import { FocusScope } from '@/ui/focus-scope';
 import { WindowDragStrip } from '@/ui/window-drag-region';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   getNavigationSidebarDefaultWidth,
   getNavigationSidebarMinWidth,

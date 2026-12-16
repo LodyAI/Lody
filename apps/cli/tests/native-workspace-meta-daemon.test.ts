@@ -88,7 +88,7 @@ import {
 } from '../src/lib/loro/sqlite-repo-store';
 import {
   openNativeWorkspaceMeta,
-  usesNativeWorkspaceMetaFor,
+  usesNativeWorkspaceMeta,
   writeBackNativeWorkspaceMeta,
 } from '../src/lib/loro/native-workspace-meta';
 import { listAliveRoomIds } from '../src/lib/loro/repo-existence';
@@ -245,6 +245,55 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await daemon.close();
     }
   });
+
+  it.each([false, true])(
+    'opens the legacy cloud replica across restarts with unusable native storage (encrypted=%s)',
+    async (encrypted) => {
+      process.env.LODY_PLATFORM = 'cloud';
+      startWithSwitch(false);
+      const ws = 'ws-direct-rollback' as WorkspaceId;
+      const session = getSessionRoomId('rollback' as SessionId);
+      const dir = encrypted
+        ? path.join(tempDir, 'encrypted')
+        : path.dirname(getLoroRepoSqliteDbPath(ws));
+      const marker = path.join(dir, 'native-meta-published');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(marker, ws);
+      // A file where the host needs a directory makes native startup impossible.
+      const dataDir = nativeRepoDataDir('cloud');
+      await fs.mkdir(path.dirname(dataDir), { recursive: true });
+      await fs.writeFile(dataDir, 'preserve');
+
+      for (const first of [true, false]) {
+        const manager = await LoroDocumentManager.create(ws, 'user', logger(), {
+          attachRemoteOnCreate: false,
+          ...(encrypted
+            ? {
+                encryptedWorkspace: {
+                  repositoryDirectory: dir,
+                  bucketId: () => 'encrypted',
+                  close: async () => {},
+                } as never,
+              }
+            : {}),
+        });
+        try {
+          expect(manager.repo.metadataMode).toBe('legacy');
+          expect(manager.hasNativeRoostHistory()).toBe(false);
+          if (first) {
+            await manager.repo.upsertDocMeta(session, { title: 'legacy edit' });
+            await manager.repo.persistMetaNow();
+          } else {
+            expect((await manager.repo.getDocMeta(session))?.meta.title).toBe('legacy edit');
+          }
+          expect(await fs.readFile(marker, 'utf8')).toBe(ws);
+          expect(await fs.readFile(dataDir, 'utf8')).toBe('preserve');
+        } finally {
+          await manager.cleanUp({ fast: false, preserveSessionStatus: true });
+        }
+      }
+    }
+  );
 
   it('retains a durable write-back marker and refuses a stale legacy repo if native data is missing', async () => {
     const { identity, workspace } = await setupWorkspace();
@@ -652,7 +701,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
   });
 
-  it('an encrypted workspace upgrade keeps local sessions, uploads what the legacy client never sent, and switches back off with every write', async () => {
+  it('an encrypted workspace upgrade keeps local sessions, uploads what the legacy client never sent, and recovers every write on explicit write-back', async () => {
     process.env.LODY_PLATFORM = 'cloud';
     const ws = 'ws-e2ee-upgrade';
     const bucketId = 'lody-e2ee-upgrade';
@@ -814,7 +863,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
 
       for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
         process.env[name] = '0';
-      expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+      expect(usesNativeWorkspaceMeta(true)).toBe(false);
       const backStore = await openStore();
       const back = await legacyRepo(backStore);
       try {
@@ -836,7 +885,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
   }, 90_000);
 
-  it('a turn a desktop wrote on a first native start offline survives the switch turning off before it ever uploaded', async () => {
+  it('a turn a desktop wrote on a first native start offline is recoverable by explicit write-back before it ever uploaded', async () => {
     process.env.LODY_PLATFORM = 'cloud';
     const ws = 'ws-e2ee-first-offline';
     const sessionDoc = getSessionRoomId('first-offline' as SessionId);
@@ -1185,18 +1234,18 @@ describe('native Workspace Meta in the CLI daemon', () => {
     expect(await pendingFor(ws, false, () => known)).toBeGreaterThan(0);
   }, 60_000);
 
-  it('plaintext cloud workspace: switch semantics, unconfirmed migration, and switch-off write-back', async () => {
+  it('plaintext cloud workspace: switch semantics, unconfirmed migration, and explicit write-back', async () => {
     delete process.env.LODY_PLATFORM;
     delete process.env.LODY_NATIVE_E2EE;
     process.env.LODY_NATIVE_WORKSPACE_META = '0';
     const ws = 'ws-cloud-plaintext-daemon' as WorkspaceId;
-    expect(await usesNativeWorkspaceMetaFor(ws, false, logger())).toBe(false);
-    expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+    expect(usesNativeWorkspaceMeta(false)).toBe(false);
+    expect(usesNativeWorkspaceMeta(true)).toBe(false);
 
     // LODY_NATIVE_WORKSPACE_META=1 enables plaintext cloud without enabling E2EE
     process.env.LODY_NATIVE_WORKSPACE_META = '1';
-    expect(await usesNativeWorkspaceMetaFor(ws, false, logger())).toBe(true);
-    expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+    expect(usesNativeWorkspaceMeta(false)).toBe(true);
+    expect(usesNativeWorkspaceMeta(true)).toBe(false);
 
     await connectNativeRepo({
       launcher: () => ({ command: process.execPath, args: [hostScript] }),
@@ -1274,7 +1323,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       }
 
       process.env.LODY_NATIVE_WORKSPACE_META = '0';
-      expect(await usesNativeWorkspaceMetaFor(ws, false, logger())).toBe(false);
+      expect(usesNativeWorkspaceMeta(false)).toBe(false);
       const backStore = await createCliSqliteRepoStore(ws, undefined, storeDir);
       const backRepo = await LoroRepo.create<JsonObject>({
         storageAdapter: backStore.storageAdapter,

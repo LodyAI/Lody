@@ -16,14 +16,14 @@ records the rationale and rejected alternatives behind it.
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Public API          | [condition contracts](../../../../packages/shared/src/automations/conditions.ts), [control](../../../../packages/shared/src/automations/control.ts) | Registration, result, inspection, cancellation and Session feature settings                   |
 | Agent guidance      | [MCP skill](../mcp/skills/lody-automations/SKILL.md)                                                                                                | Progressive workflow, data references, runnable example and generated API schemas             |
-| Persistence         | [ledger](storage/ledger.ts), [schema](storage/schema.ts)                                              | Waits, results, fixed continuation identities, source observations and native unfinished work |
-| Scheduling          | [runtime](runtime/engine.ts), [managed runs](runtime/managed-runs.ts)                                 | Reevaluation, expiry, submission fencing, reconciliation, cancellation and long-run ownership |
-| JavaScript          | [programs](programs/codemode.ts)                                                                      | CodeMode interpreter and scoped read capability                                               |
-| Product policy      | [Session policies](policies/session.ts), [delivery](policies/delivery.ts)                             | Fixed merge/archive, auto delivery coordinator, quota/recovery and idle/compact behavior      |
-| Admission & effects | [authorization](actions/authorization.ts), [Session adapter](actions/session-actions-legacy.ts)       | Built-in conditions, sync/async admission, queue handoff, archive and compaction              |
-| Control surface     | [commands](control/commands.ts)                                                                       | Local CLI/MCP command routing and proof-verified remote machine control                       |
-| Composition         | [workspace](workspace-legacy.ts)                                                                      | Fleet lifetime, shutdown drain, shared wake queue and existing source owners                  |
-| Execution authority | [Session authority](../session/session-automation-authority.ts)                                       | Admission barriers, release proof, group settlement and exact-input cancellation              |
+| Persistence         | [ledger](storage/ledger.ts), [schema](storage/schema.ts)                                                                                            | Waits, results, fixed continuation identities, source observations and native unfinished work |
+| Scheduling          | [runtime](runtime/engine.ts), [managed runs](runtime/managed-runs.ts)                                                                               | Reevaluation, expiry, submission fencing, reconciliation, cancellation and long-run ownership |
+| JavaScript          | [programs](programs/codemode.ts)                                                                                                                    | CodeMode interpreter and scoped read capability                                               |
+| Product policy      | [Session policies](policies/session.ts), [delivery](policies/delivery.ts)                                                                           | Fixed merge/archive, auto delivery coordinator, quota/recovery and idle/compact behavior      |
+| Admission & effects | [authorization](actions/authorization.ts), [Session adapter](actions/session-actions-legacy.ts)                                                     | Built-in conditions, sync/async admission, queue handoff, archive and compaction              |
+| Control surface     | [commands](control/commands.ts)                                                                                                                     | Local CLI/MCP command routing and proof-verified remote machine control                       |
+| Composition         | [workspace](workspace-legacy.ts)                                                                                                                    | Fleet lifetime, shutdown drain, shared wake queue and existing source owners                  |
+| Execution authority | [Session authority](../session/session-automation-authority.ts)                                                                                     | Admission barriers, release proof, group settlement and exact-input cancellation              |
 
 Automations run in plaintext and encrypted workspaces. In an encrypted workspace, the
 [Session adapter](actions/session-actions-legacy.ts) signs each queued continuation as this
@@ -200,9 +200,13 @@ receipts; pass the returned `nextCursor` as JSON to `--before` for the next page
 Private launch snapshots and credential-derived fingerprints stay in local storage.
 
 A continuation input opens with frozen provenance facts — the wait, its key,
-reason and registration time — before the resume text, so the agent can tell an
-automation wake from a human message and a superseded continuation never
-masquerades as a fresh instruction. The prefix states facts only. Every
+reason, registration time, check count and causal chain depth against its limit —
+before the resume text, so the agent can tell an automation wake from a human
+message and a superseded continuation never masquerades as a fresh instruction.
+Registration does not evaluate the program and the first check runs at once, so a
+match on that check (`matchedOnFirstCheck`) observed a state that already held
+when the agent registered it; the MCP tool description states the same behavior.
+The prefix states facts only. Every
 automation continuation advances the Session's causal chain depth by one hop
 over the depth frozen into its registration: the exact invoking turn when the
 runtime carries provenance, otherwise the requesting Session's in-flight turn,
@@ -286,7 +290,10 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
   there.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
-  idle turn must still be current and the native adapter must advertise `/compact`.
+  idle turn must still be current. The provider preview gates preparation. Before
+  sending, the CLI checks the live native Session's commands, waiting up to two
+  seconds within the deadline for the first advertisement. An empty list or a
+  skill named `compact` prevents automatic submission.
   New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
   estimate, not provider cache evidence or a guaranteed discount.
 

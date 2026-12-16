@@ -78,10 +78,11 @@ tuning shortcut are in [`README.md`](README.md).
   SSR server bundle.
 - `src/routeTree.gen.ts`, `public/sitemap.xml`, `public/sitemap-*.xml`, `public/docs-search.json`, `public/llms.txt`,
   `public/llms-full.txt`, `public/rss.xml`, `public/rss-*.xml`,
-  `lib/blog-reading-time.generated.ts`, and `lib/docs-faq.generated.ts` are
+  `lib/blog-reading-time.generated.ts`, `lib/docs-faq.generated.ts`, and
+  `lib/views-i18n.generated.ts` are
   generated and ignored. `pretypecheck` runs `tsr generate`; `generate` writes
-  the SEO files. Do not edit or format the generated route tree or generated
-  public SEO files.
+  the SEO files and trims `@lody/views` i18n keys. Do not edit or format the
+  generated route tree or generated public SEO files.
 
 ## SEO and routing contracts
 
@@ -113,22 +114,21 @@ tuning shortcut are in [`README.md`](README.md).
   `## Часто задаваемые вопросы`) emit FAQPage JSON-LD through `pageHead` (`lib/docs-faq.ts`);
   do not duplicate that FAQ copy in a second catalog.
 
-## Product replica boundary
+## Product replica and pure views boundary
 
-- The landing's product demo is a site-owned, display-only replica in
-  `components/landing-replica/`: components take demo data as props and never
-  import the app (`@/*`, `@lody/components`, `@lody/shared`, `@lody/ui`), jotai, i18next,
-  Convex, platform ports, or workers. `scripts/app-boundary.mjs` (in `test`)
-  enforces it. To follow an app change, copy its markup into the replica; app
-  refactors no longer reach the landing on their own. Rationale:
-  [standalone replica note](../.agents/notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
+- The public site must never import the app shell (`@/*`, `@lody/components`,
+  `@lody/shared`), jotai, Convex, Loro/Flock, platform ports, or workers.
+  `scripts/app-boundary.mjs` (in `test`) enforces this boundary.
+- Pure design-system primitives (`@lody/ui`) and pure product views
+  (`@lody/views`, guarded by `scripts/check-views-boundary.mjs`) ARE allowed on
+  the public site, compiled via `@stylexjs/unplugin` and wrapped in
+  `components/views-preview-scope.tsx` (`SiteViewsPreviewScope`) using the
+  auto-trimmed `lib/views-i18n.generated.ts` subset so prerendered HTML stays
+  deterministic and free of app runtime bundles.
+- Remaining display-only replicas live in `components/landing-replica/` and
+  `components/docs-replica/` until their surfaces migrate to `@lody/views`.
 - Keep `next-themes` as a direct dependency (fumadocs re-exports `useTheme`
   from it; bare transitive resolution fails under pnpm).
-- Docs pages follow the same boundary for previews in `components/docs-replica/`:
-  display-only, synthetic mock data plus the page locale, no app or network
-  imports, and fully rendered in the prerendered HTML. Register the component in
-  `components/mdx.tsx`; rationale:
-  [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
 
 ## Domain association policy
 

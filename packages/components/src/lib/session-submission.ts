@@ -205,7 +205,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
 
   const startSession = async (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ): Promise<StartSessionResult> => {
     if (!runtime) {
@@ -220,7 +220,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     // archived).
     sessionMeta.lastMessageAt = getServerNow();
     const sessionRoomId = getSessionRoomId(sessionId);
-    const historyEntry = { ...history, id: uuidv4() } as SessionHistory;
+    const historyEntry = { ...history, id: history.id ?? uuidv4() } as SessionHistory;
     const inputConfig = normalizeSessionTurnInputConfig(historyEntry.inputConfig);
     const userId = historyEntry.userId?.trim();
     const timestamp = historyEntry.timestamp?.trim();

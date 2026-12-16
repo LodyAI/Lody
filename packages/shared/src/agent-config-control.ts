@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { AgentAccountProfileSchema, resolveAgentAccountKind } from './agent-account-profile';
 import { AGENT_BRAND_IDS, resolveAgentBrandId } from './agent-brand';
-import type { AcpCapabilityCacheEntry } from './ai';
+import { getManagedBuiltinRuntimeByAgentType, type AcpCapabilityCacheEntry } from './ai';
 import { CodexAuthProfileSchema } from './codex-auth-profile';
 import type { AgentConfigId } from './ids';
 import {
@@ -343,7 +343,12 @@ export function applyAgentConfigDraft(
  * Optional fields that do not fit are dropped; undefined when a required one does not.
  */
 export function acceptSharedAgentConfig(config: AgentConfigMeta): AgentConfigMeta | undefined {
-  const { needsReview: _needsReview, accountKind: _accountKind, ...rest } = config;
+  const {
+    needsReview: _needsReview,
+    accountKind: _accountKind,
+    usesManagedRuntime: _usesManagedRuntime,
+    ...rest
+  } = config;
   const candidate: Record<string, unknown> = { ...rest, env: { ...config.env } };
   if (config.cliType !== 'custom') delete candidate.customAcp;
   for (;;) {
@@ -363,6 +368,8 @@ export function acceptSharedAgentConfig(config: AgentConfigMeta): AgentConfigMet
 const publishedConfig = (config: AgentConfigMeta): AgentConfigMeta => {
   const brandId = resolveAgentBrandId(config);
   const accountKind = resolveAgentAccountKind(config);
+  const runtime =
+    config.cliType === 'builtin' && getManagedBuiltinRuntimeByAgentType(config.agentType);
   return {
     id: config.id,
     machineId: config.machineId,
@@ -375,6 +382,9 @@ const publishedConfig = (config: AgentConfigMeta): AgentConfigMeta => {
     ...(config.sessionDefaults ? { sessionDefaults: config.sessionDefaults } : {}),
     ...(brandId ? { brandId } : {}),
     ...(accountKind ? { accountKind } : {}),
+    ...(runtime && !config.runtimeOverrides?.[runtime.pathKey]?.trim()
+      ? { usesManagedRuntime: true }
+      : {}),
   };
 };
 

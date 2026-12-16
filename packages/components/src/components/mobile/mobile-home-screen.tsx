@@ -48,8 +48,9 @@ import type { IconType } from 'react-icons';
 import { isIOSRuntimeEnvironment } from '@/lib/native-platform';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { getDownloadPageUrl } from '@/lib/lody-urls';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { useMobileBackRevealClass } from './mobile-drill-page-layout';
 import { usePullToRefresh } from '@/hooks/use-pull-to-refresh';
@@ -1681,6 +1682,8 @@ export type MobileHomeScreenProps = {
      super-swipe). */
   onChatArchive?: (chatId: string) => void;
   onChatAddToToday?: (chatId: string) => void;
+  /** Set or detach (`null`) a chat's parent conversation from its row menu. */
+  onChatSetParentConversation?: (chatId: string, parentId: string | null) => Promise<void>;
   /** Restore (un-archive) a chat from the swipe-to-reveal drawer shown
      on rows of the *archived* Chat list. */
   onChatRestore?: (chatId: string) => void;
@@ -2502,6 +2505,7 @@ export function MobileHomeScreen({
   chatScopeHiddenCounts,
   onChatArchive,
   onChatAddToToday,
+  onChatSetParentConversation,
   onChatRestore,
   onChatPermanentDelete,
   onTodayOpen,
@@ -3003,6 +3007,7 @@ export function MobileHomeScreen({
                     scopeHiddenCounts={chatScopeHiddenCounts}
                     onArchive={onChatArchive}
                     onAddToToday={onChatAddToToday}
+                    onSetParentConversation={onChatSetParentConversation}
                     onRestore={onChatRestore}
                     archived={showArchived}
                     splitTargets={
@@ -3529,6 +3534,7 @@ function ChatsFlatView({
   onTogglePin,
   onArchive,
   onAddToToday,
+  onSetParentConversation,
   onRestore,
   archived,
   onPermanentDelete,
@@ -3554,6 +3560,7 @@ function ChatsFlatView({
   onTogglePin?: (chatId: string, nextPinned: boolean) => void;
   onArchive?: (chatId: string) => void;
   onAddToToday?: (chatId: string) => void;
+  onSetParentConversation?: (chatId: string, parentId: string | null) => Promise<void>;
   onRestore?: (chatId: string) => void;
   archived?: boolean;
   onPermanentDelete?: (chatIds: string[]) => void | Promise<void>;
@@ -3641,7 +3648,7 @@ function ChatsFlatView({
         flatHeading={archived ? (labels.archivedChatsHeading ?? '归档对话') : undefined}
         firstGroupTrailing={firstGroupTrailing}
         onSelect={onSelect}
-        rowActions={{ onTogglePin, onArchive, onAddToToday, onRestore }}
+        rowActions={{ onTogglePin, onArchive, onAddToToday, onRestore, onSetParentConversation }}
         archived={archived}
         onPermanentDelete={onPermanentDelete}
         selectionLabels={labels.archiveSelection}
@@ -3662,7 +3669,7 @@ function ChatsFlatView({
    + no conversations). The mobile app is a thin client over the user's own
    machines, so the only thing standing between a new user and their first
    task is getting ONE machine connected. The guide offers the two real
-   paths — the `lody daemon start` one-liner on any machine (including a
+   paths — the official installer one-liner on any machine (including a
    headless server reached over SSH, whose printed sign-in link can be
    opened right on this phone) and the desktop app on their computer —
    then previews what happens once a machine comes online.
@@ -3685,7 +3692,7 @@ export function MobileHomeOnboarding({
   /** Encrypted workspaces route directly to E2EE machine pairing instead of the ordinary CLI installer. */
   onConnectMachine?: () => void;
 }) {
-  const command = labels.command ?? 'npx lody daemon start';
+  const command = labels.command ?? buildDaemonInstallCommands().command;
   const copyLabel = labels.copyCommandLabel ?? '复制命令';
   const linkUrl = downloadUrl ?? getDownloadPageUrl(undefined);
   /* The pill displays the URL without its scheme — `lody.ai/download` is

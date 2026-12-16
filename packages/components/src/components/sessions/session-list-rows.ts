@@ -23,10 +23,12 @@ import { resolveProjectGitHubRepo, resolveSessionHistoryBackendKind } from '@lod
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import {
+  buildSidebarParentLookup,
   placeOpenedSessionsWithOpeners,
   resolveSidebarLogicalParentRowId,
   resolveSidebarOpenerProvenanceRootId,
   resolveSidebarRowParentId,
+  type SidebarParentLookup,
 } from '@/lib/session-opened-by-tree';
 export { resolveSidebarLogicalParentRowId, resolveSidebarOpenerProvenanceRootId };
 
@@ -75,6 +77,11 @@ export type BuildSessionListRowsOptions = {
    * Omitted callers get one built here from `allSessions`.
    */
   resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null;
+  /**
+   * Relation records the parent rule walks (Tabs to owners, archived ancestors
+   * passed over). Omitted callers get one built from `allSessions`.
+   */
+  parentLookup?: SidebarParentLookup;
 };
 
 function normalizeString(value: string | null | undefined): string {
@@ -386,7 +393,9 @@ export function mapSessionMetaToSessionListRow(
    * (see {@link buildSidebarOpenerRowResolver}). Omitted callers keep the
    * precise id, which is correct whenever the opener is already a root.
    */
-  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
+  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null,
+  /** Relation records for the shared parent rule; see {@link buildSidebarParentLookup}. */
+  parentLookup?: SidebarParentLookup
 ): SessionListRow {
   const title = normalizeString(session.title) || defaultTitle;
   // Align with the info bar (`getSessionGitHubState`): the GitHub repo identity
@@ -422,10 +431,10 @@ export function mapSessionMetaToSessionListRow(
     // no sidebar row, so navigation back to it stays truthful.
     openedBySessionId: session.openedBySessionId ?? null,
     openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
-    // Sidebar row to nest under: respects explicit `parentConversationId`
-    // (`null` detaches as standalone, string attaches under that root),
-    // otherwise falls back to the opener's root Session.
-    openedByRowSessionId: resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
+    // Sidebar row to nest under: the shared parent rule (`parentConversationId`,
+    // `null` detaching, else the opener; Tabs map to owners, archived ancestors
+    // are passed over).
+    openedByRowSessionId: resolveSidebarLogicalParentRowId(session, parentLookup),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
@@ -521,6 +530,7 @@ export function buildSessionListRows(
   // only place the opener→row mapping can be resolved.
   const resolveOpenerRowId =
     options.resolveOpenerRowId ?? buildSidebarOpenerRowResolver(allSessions);
+  const parentLookup = options.parentLookup ?? buildSidebarParentLookup(allSessions);
 
   // Build a map of userId to owner info for efficient lookup
   const membersByUserId = new Map<string, SessionListRowOwner>();
@@ -556,7 +566,8 @@ export function buildSessionListRows(
       owner,
       lineChangeScope,
       liveSessionStatuses?.get(session.id) ?? null,
-      resolveOpenerRowId
+      resolveOpenerRowId,
+      parentLookup
     );
     return aggregateChildStatus(session, task, childSessionsByParent, liveSessionStatuses);
   };
@@ -602,7 +613,7 @@ export function placeWorkspaceSessionsWithOpeners(
   options: {
     sessions: readonly SessionMeta[];
     isRenderedLocalProject: (projectKey: string) => boolean;
-    resolveOpenerRowId: (openerSessionId: string | null | undefined) => string | null;
+    parentLookup: SidebarParentLookup;
     toTaskRows: (sessions: SessionMeta[]) => SessionListRow[];
     latestMessageAt: (session: SessionMeta) => number;
   }
@@ -632,7 +643,7 @@ export function placeWorkspaceSessionsWithOpeners(
       groupBySessionId.set(session.id, `local:${projectKey}`);
       openerRowBySessionId.set(
         session.id,
-        resolveSidebarLogicalParentRowId(session, options.resolveOpenerRowId)
+        resolveSidebarLogicalParentRowId(session, options.parentLookup)
       );
       sessionById.set(session.id, session);
     }

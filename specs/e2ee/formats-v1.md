@@ -726,6 +726,10 @@ ClientCustodyAad = encodeDagCbor([
   ```
   where `envelopesCbor` is the canonical CBOR encoding (`packages/e2ee-core/src/internal/keys/publisher.ts` `encodeCandidateEnvelopesCbor`, `MAX_BYTES = 8 MiB`, `MAX_ARRAY_LENGTH = 4,096`) of `[[recipientDeviceId(32), frameBytes], ...]` sorted strictly ascending by raw `recipientDeviceId` (raw 32-byte `bstr` and raw envelope `bstr` — NOT the hex strings of §15 staging requests). On unwrap, core verifies exact length, bytewise equality of the entire `239 + recordLen` B header/record prefix against the persisted candidate row, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` from the trailing `epochKey` requiring exact equality with `commitment` before returning/using `epochKey`.
 
+### 10.1.1 Device-local binding slots
+
+Every device-local binding names the device by `deviceId(32)` (§3.2), never by the Ed25519 transport public key or any other public key. This covers the `ClientCustodyAad` device slot, the device slot of `InstalledEpochKeyBody` and `RotationCandidateBody`, and the device column of each Node SQLite store that is bound to one workspace and device (`installed_key_meta.recipient`, `epoch_rotation_meta.publisher`, and the distribution, receive and repair journals' `sender` / `recipient`), stored as lowercase hex. Local data written under an earlier binding is not migrated or read: a store whose workspace matches but whose device slot differs fails as incompatible local key data, never as a ledger verdict. The shared bytes are pinned by `device-local-binding-vector.json`, whose `deviceId` differs from the transport public key of the same KeyBundle so that a swap changes the bytes.
+
 ### 10.2 Node Custody (Desktop and CLI)
 
 - **Device body (`112 B`, up from `80 B`)**:

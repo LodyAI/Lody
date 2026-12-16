@@ -486,6 +486,7 @@ import { TurnPostProcessingService } from '@/session/turn-post-processing-servic
 import {
   applyAcpSessionRunConfig,
   type AcpSessionRunConfig,
+  type AcpSessionRunConfigApplyResult,
 } from '@/session/acp-session-config-applier';
 import type { MachineAccessVerification } from '@/session/session-access-retry';
 import {
@@ -506,12 +507,10 @@ import {
 } from '@/lib/code-collab/code-collab-v2-diff-store';
 import {
   mergePendingDiffStoreEvents,
-  pendingEventFromAgentEditEvidence,
+  pendingEventsFromAgentEditEvidenceBatch,
   pendingEventFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
-  readUtf8TextIfExists,
   resolveCodeCollabV2EvidencePath,
-  type AgentEditLatestText,
   type CodeCollabV2PendingDiffStoreEvent,
   type CodeCollabV2WriteTextFileEvidence,
 } from '@/lib/code-collab/code-collab-v2-diff-evidence';
@@ -537,6 +536,7 @@ import {
 import {
   LocalProjectControlService,
   LocalProjectCreateDirectoryError,
+  skillGroupForClient,
 } from '@/lib/local-project-control-service';
 import {
   makeLocalWorkspaceCatalog,
@@ -1107,7 +1107,6 @@ export class MessageHandler {
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_BASE_DELAY_MS = 100;
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_MAX_DELAY_MS = 1_600;
   private static readonly CONTEXT_WINDOW_USAGE_THROTTLE_MS = 10_000;
-  // Track permission wait time: requestId -> timestamp when permission was requested
   private readonly permissionRequestStartTimes = new Map<string, number>();
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
   private readonly authenticToolCallsBySession = new Map<
@@ -1212,6 +1211,14 @@ export class MessageHandler {
   private codeCollabV2Service: CodeCollabV2Service;
   // File Preview v3. Separate from Code Collab on purpose: previewing a file must
   // not start a workspace watcher or publish a file index.
+  private readonly canDownloadLargeFiles = async () => {
+    const entitlement = await this.cloudPort.billing?.getWorkspaceEntitlement(this.workspaceId);
+    return Boolean(
+      entitlement?.effectivePlanTier &&
+      !entitlement.checkoutPending &&
+      entitlement.effectivePlanTier !== 'free'
+    );
+  };
   private filePreviewService: FilePreviewService;
   private encryptedFileReader?: FilePreviewService;
   private encryptedCodeCollabReader?: CodeCollabV2Service;
@@ -2043,7 +2050,8 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ): Promise<void> {
     // Failure notices append to the history list; order them after the user
     // turn entry for RPC fast-path turns (no-op when no gate is pending).
@@ -2057,6 +2065,10 @@ export class MessageHandler {
         reason,
         ...(code ? { code } : {}),
         message,
+        ...(meta?.resetAt ? { resetAt: meta.resetAt } : {}),
+        ...(meta?.resetAtEpochSeconds !== undefined
+          ? { resetAtEpochSeconds: meta.resetAtEpochSeconds }
+          : {}),
       },
     };
     const systemNotice: SessionHistoryInput = {
@@ -2169,16 +2181,25 @@ export class MessageHandler {
         : typeof session.getAgentIdentity === 'function'
           ? (session.getAgentIdentity().agentConfigId ?? null)
           : undefined;
-    const { runtimeConfigPatch, warningSelections } = await applyAcpSessionRunConfig({
-      session,
-      config: await this.withProviderSessionDefaults(
-        config,
-        context.sessionDoc,
-        targetAgentConfigId
-      ),
-      logger: this.logger,
-      signal: context.signal,
-    });
+    const resolvedConfig = await this.withProviderSessionDefaults(
+      config,
+      context.sessionDoc,
+      targetAgentConfigId
+    );
+    const state = this.store.get(session.sessionId);
+    state.applyingConfigDepth += 1;
+    let result: AcpSessionRunConfigApplyResult;
+    try {
+      result = await applyAcpSessionRunConfig({
+        session,
+        config: resolvedConfig,
+        logger: this.logger,
+        signal: context.signal,
+      });
+    } finally {
+      state.applyingConfigDepth -= 1;
+    }
+    const { runtimeConfigPatch, warningSelections } = result;
     this.recordSessionObservedModelConfigOptions(
       session.sessionId,
       normalizeConfigOptions(session.agentClient?.getConfigOptions?.()),
@@ -2188,6 +2209,7 @@ export class MessageHandler {
 
     if (runtimeConfigPatch && context.basedOnUserTurnId) {
       const basedOnUserTurnId = context.basedOnUserTurnId;
+      state.configGeneration += 1;
       const persistRuntimeConfig = async (): Promise<void> => {
         await this.awaitTurnHistoryGate(session.sessionId);
         if (context.signal?.aborted) return;
@@ -3087,7 +3109,6 @@ export class MessageHandler {
       attachmentSlots.push({ kind: 'image', orderIndex });
     }
 
-    // Download prompt images in parallel so multi-image turns do not pay per-image RTT serially.
     const imagePromptAttachments = await Promise.all(
       imageInputBlocks.map(async (block) => {
         if (block.localImageId && block.machineId === this.machineId) {
@@ -4046,7 +4067,6 @@ export class MessageHandler {
     this.sorbetCredentials = config.sorbetCredentials;
     this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
-    // Create a child logger with workspace context for file logging
     this.logger = logger.child({
       workspaceName: config.workspaceSlug || config.workspaceId,
     });
@@ -4189,14 +4209,8 @@ export class MessageHandler {
         );
       },
     });
-    const canDownloadLargeFiles = async () => {
-      const entitlement = await this.cloudPort.billing?.getWorkspaceEntitlement(this.workspaceId);
-      return Boolean(
-        entitlement && !entitlement.checkoutPending && entitlement.effectivePlanTier !== 'free'
-      );
-    };
     this.filePreviewService = new FilePreviewService({
-      canDownloadLargeFiles,
+      canDownloadLargeFiles: this.canDownloadLargeFiles,
       onDiagnostic: (event) => this.logger.debug(`[file-preview] ${JSON.stringify(event)}`),
       resolveLocalWorkspace: this.resolveLocalFilePreviewWorkspace,
       resolveWorkspace: this.resolveFilePreviewWorkspace,
@@ -4214,7 +4228,7 @@ export class MessageHandler {
       this.encryptedCodeCollabReader = this.diffBlobReader;
       this.encryptedFileReader = new FilePreviewService({
         allowGitDiscovery: false,
-        canDownloadLargeFiles,
+        canDownloadLargeFiles: this.canDownloadLargeFiles,
         resolveWorkspace: (sessionId, rootId) =>
           this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId }),
         resolveLocalWorkspace: (sessionId, rootId) =>
@@ -4240,6 +4254,9 @@ export class MessageHandler {
     this.executionService = new SessionExecutionService({
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
+      ...(this.cloudPort.ensureCloudMachineAwake
+        ? { ensureCloudMachineAwake: this.cloudPort.ensureCloudMachineAwake }
+        : {}),
       logger: this.logger,
       sessionManager: this.sessionManager,
       workspaceDocument: this.workspaceDocument,
@@ -4367,8 +4384,8 @@ export class MessageHandler {
         },
       },
       awaitTurnHistoryGate: (sessionId) => this.awaitTurnHistoryGate(sessionId),
-      recordChatFailure: async (sessionDoc, reason, message, code) =>
-        await this.recordChatFailure(sessionDoc, reason, message, code),
+      recordChatFailure: async (sessionDoc, reason, message, code, meta) =>
+        await this.recordChatFailure(sessionDoc, reason, message, code, meta),
       recordSessionStopFailure: async (sessionId, turnId, failure) =>
         await this.recordAgentWarning(
           sessionId,
@@ -4825,12 +4842,13 @@ export class MessageHandler {
               onProgress: args.onProgress,
             });
           },
-          getMachineAcpBinaryStatus: async ({ agentType }) =>
+          getMachineAcpBinaryStatus: async ({ agentType, includeRuntimeUpdate }) =>
             await this.executionService.getMachineAcpBinaryStatus({
               type: 'machine/acp-binary-status',
               machineId: this.machineId,
               workspaceId: this.workspaceId,
               agentType,
+              includeRuntimeUpdate,
             }),
           memoryProvider: (request) =>
             handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),
@@ -5408,9 +5426,7 @@ export class MessageHandler {
         const meta = await sessionDoc.getMetaState();
         if (!meta) continue;
         if (meta.machineId !== this.machineId) continue;
-        // Skip sessions that are already idle
         if (meta.status?.type === 'idle') continue;
-        // Skip sessions that are still actively running locally.
         if (this.hasSessionActivePresence(sessionId)) continue;
 
         await sessionDoc.setStatus(SessionStatusFactory.idle());
@@ -5945,7 +5961,9 @@ export class MessageHandler {
       this.iosSimulatorService.closeSession(sessionId),
       this.androidEmulatorService.closeSession(sessionId),
     ]);
-    await this.finalizeACPState(sessionId);
+    if (this.store.has(sessionId) || this.sessionManager.hasSession(sessionId)) {
+      await this.finalizeACPState(sessionId);
+    }
     await this.previewService.closeSessionPreviewForCleanup(sessionId, 'Session archived');
     await this.terminateActiveChildSessions(sessionId, 'Parent session archived');
 
@@ -5969,7 +5987,9 @@ export class MessageHandler {
       async () => (await this.workspaceDocument.getOrCreateSessionDoc(sessionId)).getMetaState(),
       async () => ({ type: 'session.archived' })
     );
-    this.store.get(sessionId).logger = null;
+    if (this.store.has(sessionId)) {
+      this.store.get(sessionId).logger = null;
+    }
     this.logger.debug(`[${sessionId}] Archived session runtime released`);
   }
 
@@ -6419,18 +6439,28 @@ export class MessageHandler {
     if (this.store.recordSuppressedAcpReplay(sessionId)) {
       return;
     }
+    const state = this.store.get(sessionId);
     const target = this.store.getCurrentACPUpdateTarget(sessionId);
-    if (target) this.recordLiveActivity(sessionId, update);
-    if (!target && update.update.sessionUpdate === 'available_commands_update') {
-      // Standard agents advertise commands right after session/new, before any assistant entry.
-      this.persistOutOfTurnAvailableCommands(sessionId, update);
-      return;
-    }
-    if (!target && update.update.sessionUpdate === 'config_option_update') {
+    const { update: event } = update;
+    const isConfigSelection =
+      event.sessionUpdate === 'config_option_update' ||
+      event.sessionUpdate === 'current_mode_update';
+    if (
+      event.sessionUpdate === 'config_option_update' &&
+      (!target || state.applyingConfigDepth > 0)
+    ) {
       this.recordSessionObservedModelConfigOptions(
         sessionId,
-        normalizeConfigOptions(update.update.configOptions)
+        normalizeConfigOptions(event.configOptions)
       );
+      return;
+    }
+    if (state.applyingConfigDepth > 0 && isConfigSelection) {
+      return;
+    }
+    if (target) this.recordLiveActivity(sessionId, update);
+    if (!target && event.sessionUpdate === 'available_commands_update') {
+      // Standard agents advertise commands right after session/new, before any assistant entry.
       this.persistOutOfTurnAvailableCommands(sessionId, update);
       return;
     }
@@ -6461,11 +6491,11 @@ export class MessageHandler {
         }
       );
     }
-    const state = this.store.get(sessionId);
     this.recordTurnEvent(sessionId, target.turnEpoch, isVisible);
     state.acpUpdateBuffer.push({
       operationId: uuidV4(),
       notification: update,
+      ...(isConfigSelection ? { configGeneration: state.configGeneration } : {}),
       target,
     });
     this.scheduleFlushACPUpdates(sessionId);
@@ -7201,7 +7231,12 @@ export class MessageHandler {
             }
           }
           const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
-            group.updates.map((update) => update.notification)
+            group.updates
+              .filter(
+                ({ configGeneration }) =>
+                  configGeneration === undefined || configGeneration === state.configGeneration
+              )
+              .map((update) => update.notification)
           );
           if (runtimeConfigPatch && group.target.userTurnId) {
             await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);
@@ -7462,10 +7497,9 @@ export class MessageHandler {
   }
 
   // Gap-fill edit-tool changes (apply_patch et al) that produced no fs/write_text_file or
-  // standard ACP diff evidence: new text is the file's current on-disk content, old text is
-  // chained from the prior recorded state for the path (see pendingEventFromAgentEditEvidence).
-  // `getLatestText` is read before recordTurnDiffs, so it reflects the pre-turn state. Paths
-  // already covered by strong ACP evidence this turn are skipped (that evidence is exact).
+  // standard ACP diff evidence by reverse-applying unified git patches / verified replacements
+  // against the final on-disk files, falling back to `getLatestText` chaining only when needed.
+  // Paths already covered by strong ACP evidence this turn are skipped (that evidence is exact).
   private async buildCodeCollabEditGapEvents(
     workspaceRoot: string,
     ownerSessionId: SessionId,
@@ -7484,80 +7518,28 @@ export class MessageHandler {
         coveredRelativePaths.add(resolved.relativePath);
       }
     }
-    // Dedup edits per canonical workspace path; the converter reads the file's final
-    // on-disk state, so the last edit to a path in the turn subsumes earlier ones.
-    const latestEditByRelativePath = new Map<
-      string,
-      {
-        readonly edit: AcpAgentEditEvidence;
-        readonly resolved: { readonly absolutePath: string; readonly relativePath: string };
-      }
-    >();
-    for (const edit of editEvidence) {
-      const resolved = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.path, fileRoots);
-      if (!resolved || coveredRelativePaths.has(resolved.relativePath)) {
-        continue;
-      }
-      latestEditByRelativePath.set(resolved.relativePath, { edit, resolved });
-    }
-    const gapEvents: CodeCollabV2PendingDiffStoreEvent[] = [];
-    for (const { edit, resolved } of latestEditByRelativePath.values()) {
-      signal?.throwIfAborted();
-      const normalizedEdit = {
-        path: edit.path,
-        changeType: edit.changeType,
-        contentOldText: edit.contentOldText,
-        oldString: edit.oldString,
-        newString: edit.newString,
-      };
-      let cachedDiskRead: Promise<string | null> | undefined;
-      const readCurrentTextOnce = (absolutePath: string): Promise<string | null> =>
-        (cachedDiskRead ??= readUtf8TextIfExists(absolutePath));
-      const hasDirectOldEvidence =
-        typeof edit.contentOldText === 'string' ||
-        (edit.oldString !== undefined && edit.newString !== undefined);
-      let latestText: AgentEditLatestText = { status: 'untracked' };
-      let event = hasDirectOldEvidence
-        ? await pendingEventFromAgentEditEvidence({
-            workspaceRoot,
-            fileRoots,
-            edit: normalizedEdit,
-            latestText,
-            readCurrentText: readCurrentTextOnce,
-          })
-        : null;
-      if (!event) {
-        latestText = await this.codeCollabV2DiffStore.getLatestText({
+    const result = await pendingEventsFromAgentEditEvidenceBatch({
+      workspaceRoot,
+      fileRoots,
+      coveredRelativePaths,
+      edits: editEvidence,
+      getLatestText: (relativePath) =>
+        this.codeCollabV2DiffStore.getLatestText({
           ownerSessionId,
-          path: resolved.relativePath,
+          path: relativePath,
           maxRawBytes: CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes,
-        });
-        signal?.throwIfAborted();
-        event = await pendingEventFromAgentEditEvidence({
-          workspaceRoot,
-          fileRoots,
-          edit: normalizedEdit,
-          latestText,
-          readCurrentText: readCurrentTextOnce,
-        });
-      }
-      signal?.throwIfAborted();
-      if (!event) {
-        const message = `Code Collab v2 edit evidence for ${edit.path} (${edit.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
-        this.logger.error(
-          `[${ownerSessionId}] ${message} latestText=${latestText.status} workspaceRoot=${workspaceRoot}`
-        );
-        throw new Error(message);
-      }
-      gapEvents.push(event);
+        }),
+      signal,
+    });
+    if (!result.ok) {
+      const { failure } = result;
+      const message = `Code Collab v2 edit evidence for ${failure.path} (${failure.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
+      this.logger.error(
+        `[${ownerSessionId}] ${message} latestText=${failure.latestTextStatus} workspaceRoot=${workspaceRoot}`
+      );
+      throw new Error(message);
     }
-    return gapEvents;
-  }
-
-  private mergeCodeCollabTurnDiffEvents(
-    events: readonly CodeCollabV2PendingDiffStoreEvent[]
-  ): CodeCollabV2DiffStoreEvent[] {
-    return mergePendingDiffStoreEvents(events);
+    return [...result.events];
   }
 
   private async persistCodeCollabTurnDiffsOnce(
@@ -7597,7 +7579,7 @@ export class MessageHandler {
         signal
       );
       signal?.throwIfAborted();
-      const mergedEvents = this.mergeCodeCollabTurnDiffEvents([...acpEvents, ...gapEvents]);
+      const mergedEvents = mergePendingDiffStoreEvents([...acpEvents, ...gapEvents]);
       if (mergedEvents.length === 0) {
         return false;
       }
@@ -8990,7 +8972,22 @@ export class MessageHandler {
    * its authenticated command behavior; only the local platform adds the local host.
    */
   private withDaemonCommandScope<T>(run: () => T): T {
-    const localSessionHost: import('./session-command-environment').DaemonLocalSessionHost = {
+    const localSessionHost = {
+      cancelSession: async (sessionId, turnId) => {
+        const targetTurnId =
+          turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
+        if (!targetTurnId) return { success: false, error: 'Session has no active turn' };
+        return this.executionService.cancelSession(
+          {
+            type: 'session/cancel',
+            machineId: this.machineId,
+            workspaceId: this.workspaceId,
+            sessionId,
+            turnId: targetTurnId,
+          },
+          { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
+        );
+      },
       readActiveTurnId: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).activeTurnId,
       markTurnSettleOnCompletion: (sessionId) =>
@@ -9006,7 +9003,7 @@ export class MessageHandler {
           });
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
-    };
+    } satisfies import('./session-command-environment').DaemonLocalSessionHost;
     if (this.cloudPort.kind !== 'local')
       return runWithDaemonWorkspace(
         {
@@ -9058,22 +9055,8 @@ export class MessageHandler {
               ...(activity ? { activity } : {}),
             };
           },
-          cancelSession: async (sessionId, turnId) => {
-            const targetTurnId =
-              turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
-            if (!targetTurnId) return { success: false, error: 'Session has no active turn' };
-            return this.executionService.cancelSession(
-              {
-                type: 'session/cancel',
-                machineId: this.machineId,
-                workspaceId: this.workspaceId,
-                sessionId,
-                turnId: targetTurnId,
-              },
-              { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
-            );
-          },
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
+          resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
           withdrawQueuedInput: async (args) => await this.withdrawQueuedInput(args),
           ...localSessionHost,
@@ -10224,7 +10207,7 @@ export class MessageHandler {
         return await this.codeCollabV2Service.lspReferences(request.params);
       case 'file/preview':
         await assertOwner(request.params.sessionId as SessionId);
-        return await this.filePreviewService.previewFile(request.params);
+        return await this.filePreviewService.previewFile(request.params, 'local-ipc');
       case 'file/resolve-local':
         return await this.filePreviewService.resolveLocalFile(
           request.params,
@@ -13104,6 +13087,9 @@ export class MessageHandler {
       response.success &&
       response.disposition === 'authenticated'
     ) {
+      if (response.agentType === 'sorbet') {
+        this.mirrorSorbetStoreAfterWrite();
+      }
       try {
         // Re-read and probe the durable task's own config. Never publish based
         // on caller-supplied launch fields from this unauthenticated RPC.
@@ -13486,10 +13472,8 @@ export class MessageHandler {
       void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
-    // Track when permission was requested for duration calculation
     this.permissionRequestStartTimes.set(requestId, Date.now());
 
-    // Subscribe to LoroDoc and wait for outcome
     return new Promise<RequestPermissionResponse>((resolve) => {
       let timedOutResolution = false;
       let unsubscribe: (() => void) | null = null;
@@ -13586,7 +13570,6 @@ export class MessageHandler {
         cleanup();
         this.getTonboHold().markActivity('permission-resolved');
 
-        // Accumulate permission wait time for this session
         const requestStartTime = this.permissionRequestStartTimes.get(requestId);
         if (requestStartTime) {
           const waitMs = Date.now() - requestStartTime;
@@ -13800,7 +13783,6 @@ export class MessageHandler {
         }
       };
 
-      // Subscribe to control and history changes alike.
       unsubscribe = subscribeSessionChanges(doc, () => {
         void checkForOutcome();
       });
@@ -13829,7 +13811,6 @@ export class MessageHandler {
       // or the config changed while history/status/notifications were being prepared.
       void checkAutomaticOutcome(false);
 
-      // Setup timeout
       timeoutId = setTimeout(() => {
         void (async () => {
           if (resolved) return;
@@ -14585,7 +14566,10 @@ export class MessageHandler {
           result: await this.localProjectControlService.listProjectSkills(
             rootPath,
             request.skillDirs,
-            { knownFingerprint: request.knownFingerprint }
+            {
+              knownFingerprint: request.knownFingerprint,
+              includeDisplayNames: request.includeDisplayNames,
+            }
           ),
         };
       }
@@ -14598,6 +14582,7 @@ export class MessageHandler {
           request.relativePath,
           {
             maxBytes: request.maxBytes,
+            remoteEntitlement: this.canDownloadLargeFiles,
           }
         ),
       };
@@ -14639,8 +14624,11 @@ export class MessageHandler {
 
       const native = await this.localProjectControlService.listGlobalSkills({
         magpieGatewayUrl: request.magpieGatewayUrl,
+        includeDisplayNames: request.includeDisplayNames,
       });
-      const workflow = await this.workspaceDocument.workflowSkills();
+      const workflow = (await this.workspaceDocument.workflowSkills()).map((group) =>
+        skillGroupForClient(group, request.includeDisplayNames)
+      );
       const contentFingerprint = crypto
         .createHash('sha256')
         .update(JSON.stringify([native.contentFingerprint, workflow]))
@@ -14888,7 +14876,6 @@ export class MessageHandler {
     await this.sessionActivePresence.close();
     await inboxShutdown;
     await this.flushAllACPUpdates();
-    // Wait for any in-flight flushes to complete
     const inFlightPromises = this.store
       .sessionIds()
       .map((id) => this.store.get(id).acpFlushInFlight)

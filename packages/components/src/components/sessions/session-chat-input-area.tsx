@@ -75,6 +75,11 @@ import {
   snapshotAttachmentDrafts,
   type SessionAttachmentDraft,
 } from '@/lib/session-attachment-draft';
+import type { PendingImage } from '@/atoms/chat-landing-draft';
+import {
+  mergeRestoredTextAndMentions,
+  type RestoredPendingSendDraft,
+} from '@/lib/pending-send-draft-restore';
 import {
   useState,
   useCallback,
@@ -568,18 +573,6 @@ function keptBlockLabel(block: SessionInputBlock, t: TFunction) {
   return t('sessions.messageQueue.keptReference', 'Reference');
 }
 
-type PendingImage = {
-  localId: string;
-  previewUrl: string;
-  file: File;
-  source?: ComposerAttachmentAddSource;
-  status: 'draft' | 'uploading' | 'uploaded' | 'failed';
-  progress: number;
-  error?: string;
-  uploaded?: SessionImagePayload;
-  abort?: AbortController;
-};
-
 const sessionImageDraftsCache = new Map<SessionId, PendingImage[]>();
 
 const getSessionImageDrafts = (sessionId: SessionId): PendingImage[] => [
@@ -623,11 +616,55 @@ const setSessionPastedTextDrafts = (
 };
 
 const revokeImagePreviewUrls = (
-  images: readonly Pick<PendingImage, 'previewUrl' | 'abort'>[]
+  images: readonly Pick<PendingImage, 'previewUrl' | 'ownsPreviewUrl' | 'abort'>[]
 ): void => {
   for (const image of images) {
     image.abort?.abort();
-    URL.revokeObjectURL(image.previewUrl);
+    if (image.ownsPreviewUrl !== false && image.previewUrl) {
+      URL.revokeObjectURL(image.previewUrl);
+    }
+  }
+};
+
+export type PendingSendRestoreLimitCheck = { ok: true } | { ok: false; reason: 'images' | 'files' };
+
+export const checkPendingSendRestoreCapacity = (
+  sessionId: SessionId,
+  draft: Pick<RestoredPendingSendDraft, 'images' | 'files'>
+): PendingSendRestoreLimitCheck => {
+  if (getSessionImageDrafts(sessionId).length + draft.images.length > SESSION_IMAGE_MAX_COUNT) {
+    return { ok: false, reason: 'images' };
+  }
+  if (getSessionFileDrafts(sessionId).length + draft.files.length > SESSION_FILE_MAX_COUNT) {
+    return { ok: false, reason: 'files' };
+  }
+  return { ok: true };
+};
+
+/**
+ * Restore a failed pending send directly into the session's in-memory draft
+ * caches when the composer is temporarily unmounted (e.g. replaced by a
+ * permission card). Existing draft content is preserved after the restored send.
+ */
+export const restorePendingSendDraftToSessionCaches = (
+  sessionId: SessionId,
+  draft: RestoredPendingSendDraft
+): void => {
+  const existingText = sessionDraftsCache.get(sessionId) ?? '';
+  const existingMentions = getSessionMentionRanges(sessionId);
+  const merged = mergeRestoredTextAndMentions({
+    restoredText: draft.text,
+    restoredMentions: draft.mentions,
+    existingText,
+    existingMentions,
+  });
+  setSessionChatInputTextDraft(sessionId, merged.text);
+  setSessionMentionRanges(sessionId, merged.mentions);
+  if (draft.images.length > 0) {
+    setSessionImageDrafts(sessionId, [...draft.images, ...getSessionImageDrafts(sessionId)]);
+  }
+  if (draft.files.length > 0) {
+    setSessionFileDrafts(sessionId, [...draft.files, ...getSessionFileDrafts(sessionId)]);
   }
 };
 
@@ -907,10 +944,19 @@ export type SessionChatInputAreaHandle = {
     sessionId: string,
     options?: { at?: number; replaceEnd?: number }
   ) => boolean;
-  /** Stash the current draft and load a queued message's text for editing. */
-  beginQueueEdit: (text: string, mentions?: readonly PersistedMentionRange[]) => void;
+  /** Stash the current draft and load a queued message's text (and optional unsaved attachments) for editing. */
+  beginQueueEdit: (
+    text: string,
+    mentions?: readonly PersistedMentionRange[],
+    extra?: Pick<
+      RestoredPendingSendDraft,
+      'images' | 'files' | 'commentReferences' | 'visualAnnotationReferences'
+    >
+  ) => void;
   /** End the edit's hold on the draft; see `finishQueuedMessageEditDraft`. */
   finishQueueEdit: (mode: 'restore' | 'keep') => void;
+  /** Restore a failed pending send back into the composer for editing. */
+  restorePendingSendDraft: (draft: RestoredPendingSendDraft) => boolean;
   /** Role identity committed in the currently rendered composer. */
   getAgentRoleSelection: (
     runConfigOverrides?: ComposerRunConfigOverrides
@@ -2205,7 +2251,14 @@ export const SessionChatInputArea = memo(
     );
 
     const beginQueueEdit = useCallback(
-      (text: string, mentions?: readonly PersistedMentionRange[]) => {
+      (
+        text: string,
+        mentions?: readonly PersistedMentionRange[],
+        extra?: Pick<
+          RestoredPendingSendDraft,
+          'images' | 'files' | 'commentReferences' | 'visualAnnotationReferences'
+        >
+      ) => {
         const id = session.id;
         // One edit at a time: a second begin keeps the original stash.
         if (!sessionQueueEditStash.has(id))
@@ -2222,12 +2275,24 @@ export const SessionChatInputArea = memo(
             annotations: visualAnnotationReferencesRef.current,
           });
         // The stash owns these resources now: drop them without revoking.
-        sessionImageDraftsCache.delete(id);
-        sessionFileDraftsCache.delete(id);
-        setPendingImages([]);
-        setPendingFiles([]);
-        publishCommentReferences([]);
-        publishVisualAnnotationReferences([]);
+        const nextImages = extra?.images ? [...extra.images] : [];
+        const nextFiles = extra?.files ? [...extra.files] : [];
+        setSessionImageDrafts(id, nextImages);
+        setSessionFileDrafts(id, nextFiles);
+        setPendingImages(nextImages);
+        setPendingFiles(nextFiles);
+        publishCommentReferences(
+          (extra?.commentReferences ?? []).map((reference) => ({
+            localId: createLocalFileId(),
+            reference,
+          }))
+        );
+        publishVisualAnnotationReferences(
+          (extra?.visualAnnotationReferences ?? []).map((reference) => ({
+            localId: createLocalFileId(),
+            reference,
+          }))
+        );
         setInputText(text);
         if (mentions && mentions.length > 0) {
           const seeded = [...mentions];
@@ -2244,6 +2309,86 @@ export const SessionChatInputArea = memo(
         }
       },
       [publishCommentReferences, publishVisualAnnotationReferences, session.id, setInputText]
+    );
+
+    const restorePendingSendDraft = useCallback(
+      (draft: RestoredPendingSendDraft): boolean => {
+        if (isArchived || submissionPending) return false;
+        const id = session.id;
+        const existingImages = getSessionImageDrafts(id);
+        const existingFiles = getSessionFileDrafts(id);
+        if (
+          existingImages.length + draft.images.length > SESSION_IMAGE_MAX_COUNT ||
+          existingFiles.length + draft.files.length > SESSION_FILE_MAX_COUNT
+        ) {
+          return false;
+        }
+        const existingText = textareaRef.current
+          ? getComposerText(textareaRef.current)
+          : (sessionDraftsCache.get(id) ?? '');
+        const existingMentions = toPersistedMentionRanges(mentionRangesRef.current);
+        const merged = mergeRestoredTextAndMentions({
+          restoredText: draft.text,
+          restoredMentions: draft.mentions,
+          existingText,
+          existingMentions:
+            existingMentions.length > 0 ? existingMentions : getSessionMentionRanges(id),
+        });
+        if (draft.images.length > 0) {
+          const nextImages = [...draft.images, ...existingImages];
+          setSessionImageDrafts(id, nextImages);
+          setPendingImages(nextImages);
+        }
+        if (draft.files.length > 0) {
+          const nextFiles = [...draft.files, ...existingFiles];
+          setSessionFileDrafts(id, nextFiles);
+          setPendingFiles(nextFiles);
+        }
+        if (draft.commentReferences.length > 0) {
+          let nextComments = commentReferencesRef.current;
+          for (const reference of draft.commentReferences) {
+            nextComments = addCommentReferenceItem(
+              nextComments,
+              reference,
+              createLocalFileId
+            ).items;
+          }
+          publishCommentReferences(nextComments);
+        }
+        if (draft.visualAnnotationReferences.length > 0) {
+          let nextAnnotations = visualAnnotationReferencesRef.current;
+          for (const reference of draft.visualAnnotationReferences) {
+            nextAnnotations = addVisualAnnotationReferenceItem(
+              nextAnnotations,
+              reference,
+              createLocalFileId
+            ).items;
+          }
+          publishVisualAnnotationReferences(nextAnnotations);
+        }
+        setUserInput(merged.text);
+        mentionRangesRef.current = [];
+        setSessionMentionRanges(id, merged.mentions);
+        setPersistedMentionRanges(merged.mentions);
+        setDraftMentionRevision((revision) => revision + 1);
+        mentionActionsRef.current?.resetMentionsForDraftSwap();
+        requestAnimationFrame(() => {
+          const input = textareaRef.current;
+          if (!input) return;
+          input.focus();
+          const end = getComposerText(input).length;
+          setComposerSelection(input, end, end);
+        });
+        return true;
+      },
+      [
+        isArchived,
+        publishCommentReferences,
+        publishVisualAnnotationReferences,
+        session.id,
+        setUserInput,
+        submissionPending,
+      ]
     );
 
     const finishQueueEdit = useCallback(
@@ -2264,6 +2409,7 @@ export const SessionChatInputArea = memo(
       () => ({
         beginQueueEdit,
         finishQueueEdit,
+        restorePendingSendDraft,
         addMessageQuote: (text) => {
           if (isArchived || submissionPending || !text.trim()) return false;
           if (!machineSupportsMessageQuotes(quoteMachineRef.current)) {
@@ -2304,6 +2450,7 @@ export const SessionChatInputArea = memo(
       [
         beginQueueEdit,
         finishQueueEdit,
+        restorePendingSendDraft,
         isArchived,
         submissionPending,
         quoteMachineRef,
@@ -2625,10 +2772,16 @@ export const SessionChatInputArea = memo(
             ...images.flatMap((image) =>
               image.status === 'uploaded' && image.uploaded
                 ? [toImageInputBlock(image.uploaded)]
-                : []
+                : image.status === 'uploaded' && image.localAttachment
+                  ? [image.localAttachment]
+                  : []
             ),
             ...files.flatMap((file) =>
-              file.status === 'uploaded' && file.uploaded ? [toFileInputBlock(file.uploaded)] : []
+              file.status === 'uploaded' && file.uploaded
+                ? [toFileInputBlock(file.uploaded)]
+                : file.status === 'uploaded' && file.localAttachment
+                  ? [file.localAttachment]
+                  : []
             ),
             ...textBlocks,
           ];
@@ -2913,7 +3066,9 @@ export const SessionChatInputArea = memo(
           id: image.localId,
           name: image.file.name,
           previewUrl: image.previewUrl,
-          sizeLabel: formatFileSize(image.file.size),
+          sizeLabel: formatFileSize(
+            image.uploaded?.sizeBytes ?? image.localAttachment?.sizeBytes ?? image.file.size
+          ),
           source: image.source,
           status: image.status,
           progress: image.progress,
@@ -2926,7 +3081,9 @@ export const SessionChatInputArea = memo(
         pendingFiles.map((file) => ({
           id: file.localId,
           name: file.file.name,
-          sizeLabel: formatFileSize(file.file.size),
+          sizeLabel: formatFileSize(
+            file.uploaded?.sizeBytes ?? file.localAttachment?.sizeBytes ?? file.file.size
+          ),
           source: file.source,
           status: file.status,
           progress: file.progress,
@@ -3426,7 +3583,7 @@ export const SessionChatInputArea = memo(
             ? undefined
             : (id) => {
                 const image = pendingImages.find((entry) => entry.localId === id);
-                if (image && image.status !== 'uploading')
+                if (image && image.status !== 'uploading' && image.file.size > 0)
                   setImageMarkup({ sessionId: session.id, id, file: image.file });
               }
         }
@@ -3572,15 +3729,19 @@ export const SessionChatInputArea = memo(
                           ...image,
                           file: selection.image!,
                           previewUrl,
+                          ownsPreviewUrl: true,
                           status: 'draft',
                           progress: 0,
                           error: undefined,
                           uploaded: undefined,
+                          localAttachment: undefined,
                         }
                       : image
                   )
                 );
-                URL.revokeObjectURL(original.previewUrl);
+                if (original.ownsPreviewUrl !== false && original.previewUrl) {
+                  URL.revokeObjectURL(original.previewUrl);
+                }
                 setImageMarkup(null);
                 return true;
               }}

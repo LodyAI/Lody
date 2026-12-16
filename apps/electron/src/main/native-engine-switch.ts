@@ -18,16 +18,17 @@ let running: NativeEngineSwitch | undefined
 let launchEnv: NodeJS.ProcessEnv = {}
 
 const statePath = () => nativeEngineSwitchPath(mainPlatformKind)
-const isNightlyChannel = () => desktopInstallationProfile.releaseChannel === 'nightly'
+const NIGHTLY_NATIVE_ENGINE_ENABLED = false
 const switchOptions = (): Required<NativeEngineSwitchOptions> => {
-  const nightly = isNightlyChannel()
-  return { settingEnables: nightly, defaultEnabled: nightly }
+  const enabled =
+    NIGHTLY_NATIVE_ENGINE_ENABLED && desktopInstallationProfile.releaseChannel === 'nightly'
+  return { settingEnables: enabled, defaultEnabled: enabled }
 }
 
 /**
  * Resolves the native engine switch once, before anything reads its flags. Main
  * and every daemon it launches keep this value until the app restarts; a change
- * takes effect on the next start, where turning it off takes the write-back path.
+ * takes effect on the next start. Cloud workspaces resume legacy sync directly.
  */
 export function initNativeEngineSwitch(): NativeEngineSwitch {
   if (!running) {
@@ -63,7 +64,7 @@ export function nativeEngineSwitchView(): NativeEngineSwitchView {
 }
 
 export function setNativeEngineSetting(enabled: boolean): NativeEngineSwitchView {
-  if (!isNightlyChannel()) return nativeEngineSwitchView()
+  if (!switchOptions().settingEnables) return nativeEngineSwitchView()
   writeNativeEngineSetting(statePath(), enabled)
   return nativeEngineSwitchView()
 }

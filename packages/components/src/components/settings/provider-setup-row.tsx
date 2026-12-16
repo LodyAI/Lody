@@ -271,6 +271,9 @@ export function ProviderSetupRow({
                   'An agent harness for work that outlives one conversation. Built for Lody.'
                 )
               : labelForAgent(config.cliType, config.agentType)}
+            {setup.status === 'preparing-runtime' && runtimeProgress?.version
+              ? ` ${runtimeProgress.version}`
+              : null}
           </div>
         </div>
         {/* Reserve the provider row's status and edit columns so setup actions

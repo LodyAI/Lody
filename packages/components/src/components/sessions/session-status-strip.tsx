@@ -1,9 +1,11 @@
 import { workspaceFeatureUnavailableMessage } from '@/lib/workspace-feature';
-import type { ComponentType, SVGProps } from 'react';
-import { Cloud, Info, Moon, Trash2, WifiOff } from 'lucide-react';
+import { useEffect, useState, type ComponentType, type SVGProps } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { Cloud, Info, Moon, Trash2, WifiOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
+import { toast } from '@/lib/toast';
+import { mapCloudMachineOperationError } from '@/lib/cloud-machines';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeFontSize,
@@ -15,6 +17,7 @@ import { FamiconsCloudOfflineOutline } from '@/components/icons/famicons-cloud-o
 import type { MachineOnlineStatus } from '@/atoms/presence';
 import type { MachineId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const styles = stylex.create({
@@ -76,7 +79,7 @@ export type SessionStatusStripState =
   | { kind: 'browser-offline' }
   | { kind: 'machine-removed' }
   | { kind: 'cloud-machine-waking'; machineName: string | null }
-  | { kind: 'cloud-machine-sleeping'; machineName: string | null }
+  | { kind: 'cloud-machine-sleeping'; machineName: string | null; machineId?: MachineId }
   | { kind: 'machine-offline'; machineName: string | null; machineId?: MachineId };
 
 export function resolveSessionStatusStripState(args: {
@@ -96,7 +99,11 @@ export function resolveSessionStatusStripState(args: {
     return { kind: 'cloud-machine-waking', machineName: args.machineName ?? null };
   }
   if (args.cloudMachineSleeping) {
-    return { kind: 'cloud-machine-sleeping', machineName: args.machineName ?? null };
+    return {
+      kind: 'cloud-machine-sleeping',
+      machineName: args.machineName ?? null,
+      ...(args.machineId ? { machineId: args.machineId } : {}),
+    };
   }
   if (args.machineOnlineStatus === 'offline') {
     return {
@@ -112,14 +119,50 @@ type SessionStatusPresentation = {
   text: string;
   /** Warning tone for states that block sending or imply a stale view. */
   warning: boolean;
-  action?: { label: string; onClick: () => void; ariaLabel: string };
+  action?: {
+    label: string;
+    onClick: () => void;
+    ariaLabel: string;
+    disabled?: boolean;
+    pending?: boolean;
+  };
 };
 
+export function runCloudWakeAction(
+  wake: ((machineId: MachineId) => Promise<void> | void) | undefined,
+  machineId: MachineId,
+  fallbackMessage: string,
+  t: ReturnType<typeof useTranslation>['t'],
+  onStart: () => void,
+  onFinally: () => void
+) {
+  if (!wake) return;
+  const handleError = (error: unknown) => {
+    toast.error(mapCloudMachineOperationError(error, fallbackMessage, t));
+  };
+  onStart();
+  try {
+    void Promise.resolve(wake(machineId)).catch(handleError).finally(onFinally);
+  } catch (error) {
+    handleError(error);
+    onFinally();
+  }
+}
+
 export function useSessionStatusPresentation(
-  state: SessionStatusStripState | null
+  state: SessionStatusStripState | null,
+  options?: { onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void }
 ): SessionStatusPresentation | null {
   const { t } = useTranslation();
   const { openSettings } = useOpenSettings();
+  const [pendingTarget, setPendingTarget] = useState<MachineId | null>(null);
+  const sleepTarget = state?.kind === 'cloud-machine-sleeping' ? (state.machineId ?? null) : null;
+  useEffect(() => {
+    if (!sleepTarget && pendingTarget !== null) {
+      setPendingTarget(null);
+    }
+  }, [pendingTarget, sleepTarget]);
+
   if (!state) return null;
 
   switch (state.kind) {
@@ -154,12 +197,37 @@ export function useSessionStatusPresentation(
         text: t('cloudMachines.wakingIndicator', 'Waking cloud machine…'),
         warning: false,
       };
-    case 'cloud-machine-sleeping':
+    case 'cloud-machine-sleeping': {
+      const machineId = state.machineId;
+      const onWake = options?.onWakeCloudMachine;
+      const wakePending = machineId != null && pendingTarget === machineId;
       return {
         Icon: Moon,
         text: t('cloudMachines.sleepingHint', 'Cloud machine sleeping · sends will auto-wake it'),
         warning: false,
+        ...(machineId && onWake
+          ? {
+              action: {
+                label: t('cloudMachines.compute.wakeAction', 'Wake'),
+                ariaLabel: t('cloudMachines.compute.wakeAction', 'Wake'),
+                disabled: wakePending,
+                pending: wakePending,
+                onClick: () => {
+                  if (wakePending) return;
+                  runCloudWakeAction(
+                    onWake,
+                    machineId,
+                    t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
+                    t,
+                    () => setPendingTarget(machineId),
+                    () => setPendingTarget((cur) => (cur === machineId ? null : cur))
+                  );
+                },
+              },
+            }
+          : {}),
       };
+    }
     case 'machine-offline':
       // Deliberately NOT warning-toned: an offline machine is a normal state
       // (sends still work, deferred), so it reads as info, not alarm.
@@ -190,12 +258,14 @@ export function useSessionStatusPresentation(
 /** Standalone one-line strip (mobile composer top). */
 export function SessionStatusStrip({
   state,
+  onWakeCloudMachine,
   className,
 }: {
   state: SessionStatusStripState | null;
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
   className?: string;
 }) {
-  const presentation = useSessionStatusPresentation(state);
+  const presentation = useSessionStatusPresentation(state, { onWakeCloudMachine });
   if (!presentation) return null;
   const { Icon, text, warning, action } = presentation;
 
@@ -210,9 +280,11 @@ export function SessionStatusStrip({
           type="button"
           variant="secondary"
           size="small"
+          disabled={action.disabled}
           aria-label={action.ariaLabel}
           onClick={action.onClick}
         >
+          {action.pending ? <Spinner size="small" /> : null}
           {action.label}
         </Button>
       ) : null}

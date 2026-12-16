@@ -16,7 +16,12 @@ import {
   readProcessStartIdentity,
   readProcessStartIdentityLegacy,
 } from '../src/node/process';
-import { terminateTree, windowsTree, type NodeProcessApi } from '../src/node/process';
+import {
+  posixGroupTree,
+  terminateTree,
+  windowsTree,
+  type NodeProcessApi,
+} from '../src/node/process';
 import { resolveWindowsCommand } from '../src/node/process';
 import { FakeProcessTable } from '../src/node/process-testing';
 
@@ -386,5 +391,64 @@ describe('readProcessStartIdentity', () => {
 
         expect(yield* readProcessStartIdentity(exitedPid)).toBeNull();
       }).pipe(Effect.scoped, Effect.provide(processLayer({})))
+  );
+
+  it.effect('supports async listProcessGroup results and treats null as still alive', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('darwin');
+      const zombieOnlyTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => [{ pid: 4242, zombie: true }],
+        },
+        4242
+      );
+      expect(yield* zombieOnlyTree.hasRunningMembers!).toBe(false);
+
+      const unknownTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => null,
+        },
+        4242
+      );
+      expect(yield* unknownTree.hasRunningMembers!).toBe(true);
+    })
+  );
+
+  it.effect(
+    'completes runCommand immediately when completeWhenStdout matches and terminates lingering descendants',
+    () =>
+      Effect.gen(function* () {
+        const table = new FakeProcessTable();
+        table.queueSpawn({ ignores: ['SIGTERM'] });
+        let rootPid = -1;
+        let descendantPid = -1;
+        const layer = processLayer({
+          nodeProcess: {
+            ...table.api,
+            spawn: (command, args, options) => {
+              const child = table.api.spawn(command, args, options);
+              rootPid = child.pid!;
+              descendantPid = table.addDescendant(rootPid, { ignores: ['SIGTERM'] });
+              table.childOf(rootPid)!.stdout.write('prefix__DONE__');
+              return child;
+            },
+          },
+        });
+
+        const output = yield* runCommand({
+          command: '/bin/sh',
+          args: ['-c', 'noop'],
+          timeout: 5_000,
+          abandonPolicy: { graceMs: 0, killWaitMs: 1_000 },
+          completeWhenStdout: (stdout) => stdout.includes('__DONE__'),
+        }).pipe(Effect.provide(layer));
+
+        expect(output.code).toBe(0);
+        expect(output.stdout.toString('utf8')).toBe('prefix__DONE__');
+        expect(table.isAlive(rootPid)).toBe(false);
+        expect(table.isAlive(descendantPid)).toBe(false);
+      })
   );
 });

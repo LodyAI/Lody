@@ -716,9 +716,14 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           env: startupEnv,
           workdir: this.getWorkdir(),
         });
+        const isSorbetConnector =
+          this.config.agentCliType === 'builtin' &&
+          this.config.agentType === 'sorbet' &&
+          executable.args.some((arg) => arg.endsWith('stdio-cli.js'));
         const spawn = () =>
           this.sandbox.spawn(executable.command, executable.args, {
             cwd: this.getWorkdir(),
+            ...(isSorbetConnector ? { singleProcessOnly: true } : {}),
             env: resolveElectronRunAsNodeEnv(
               executable.command,
               callbacks.withManagedProvider

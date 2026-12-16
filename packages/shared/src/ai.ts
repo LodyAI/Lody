@@ -27,13 +27,23 @@ import {
 } from './deepseek-harness';
 
 export const MANAGED_BUILTIN_RUNTIMES = [
-  { runtimeName: 'antigravity', agentType: 'antigravity', displayName: 'Antigravity' },
-  { runtimeName: 'kimi-code', agentType: 'kimi', displayName: 'Kimi Code' },
-  { runtimeName: 'devin', agentType: 'devin', displayName: 'Devin' },
-  { runtimeName: 'grok-build', agentType: 'grok', displayName: 'Grok' },
-  { runtimeName: 'claude-code', agentType: 'claude', displayName: 'Claude Code' },
-  { runtimeName: 'codex', agentType: 'codex', displayName: 'Codex' },
-  { runtimeName: 'pi', agentType: 'pi', displayName: 'Pi' },
+  {
+    runtimeName: 'antigravity',
+    agentType: 'antigravity',
+    displayName: 'Antigravity',
+    pathKey: 'antigravityPath',
+  },
+  { runtimeName: 'kimi-code', agentType: 'kimi', displayName: 'Kimi Code', pathKey: 'kimiPath' },
+  { runtimeName: 'devin', agentType: 'devin', displayName: 'Devin', pathKey: 'devinPath' },
+  { runtimeName: 'grok-build', agentType: 'grok', displayName: 'Grok', pathKey: 'grokPath' },
+  {
+    runtimeName: 'claude-code',
+    agentType: 'claude',
+    displayName: 'Claude Code',
+    pathKey: 'claudeCodeExecutable',
+  },
+  { runtimeName: 'codex', agentType: 'codex', displayName: 'Codex', pathKey: 'codexPath' },
+  { runtimeName: 'pi', agentType: 'pi', displayName: 'Pi', pathKey: 'piPath' },
 ] as const;
 
 export type ManagedBuiltinRuntime = (typeof MANAGED_BUILTIN_RUNTIMES)[number];
@@ -1036,6 +1046,7 @@ const CLAUDE_STATIC_MODES: StaticBuiltinAcpCapabilities['modes'] = [
  *   short name fits better than a glyph).
  *
  * Classification is by semantics (see each mode's description), NOT by name.
+ * Mode IDs are normalized across vendor spellings before classification.
  */
 export type PermissionModeFaceKind =
   | 'read-only'
@@ -1049,8 +1060,26 @@ export type PermissionModeFace =
   | { kind: 'hidden' }
   | { kind: PermissionModeFaceKind; tone: 'neutral' | 'warning'; render: 'icon' | 'auto-label' };
 
+/**
+ * Mode IDs come from each ACP agent's own vocabulary: Claude Code uses
+ * camelCase (`acceptEdits`, `dontAsk`, `bypassPermissions`) while Antigravity
+ * and other ACP agents use kebab-case (`accept-edits`, ...). Normalize known
+ * spellings to one canonical kebab-case form so every mode face, icon, and
+ * label reads the same semantic mode identically. Unknown IDs pass through.
+ */
+const PERMISSION_MODE_ID_ALIASES: Readonly<Record<string, string>> = {
+  acceptEdits: 'accept-edits',
+  dontAsk: 'dont-ask',
+  bypassPermissions: 'bypass-permissions',
+};
+
+export function normalizePermissionModeId(modeId: string): string {
+  return PERMISSION_MODE_ID_ALIASES[modeId] ?? modeId;
+}
+
 export function classifyPermissionModeFace(modeId: string | null | undefined): PermissionModeFace {
-  switch (modeId) {
+  if (!modeId) return { kind: 'hidden' };
+  switch (normalizePermissionModeId(modeId)) {
     // Codex (CODEX_STATIC_MODES)
     case 'read-only':
       return { kind: 'read-only', tone: 'neutral', render: 'icon' };
@@ -1061,19 +1090,19 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
     case 'agent-full-access':
     case 'danger-full-access':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
-    // Claude (CLAUDE_STATIC_MODES)
+    // Claude (CLAUDE_STATIC_MODES), including Antigravity's kebab-case spellings
     case 'auto':
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'default':
       return { kind: 'hidden' };
-    case 'acceptEdits':
+    case 'accept-edits':
       return { kind: 'accept-edits', tone: 'neutral', render: 'icon' };
     case 'plan':
       return { kind: 'plan', tone: 'neutral', render: 'icon' };
-    case 'dontAsk':
+    case 'dont-ask':
       // "Don't Ask" skips the human approval prompt — flag it like full access.
       return { kind: 'deny', tone: 'warning', render: 'icon' };
-    case 'bypassPermissions':
+    case 'bypass-permissions':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
     case 'yolo':
     case 'always-approve':
@@ -1565,6 +1594,8 @@ export type ChatFailedReason =
   | 'acp_internal_error' // -32603: Internal JSON-RPC error
   | 'acp_upstream_api_error' // -32603 with upstream API error (500/529) - transient, retryable
   | 'acp_provider_overloaded' // provider capacity exhausted; safe to continue in a new turn
+  | 'acp_quota_exhausted' // provider quota window exhausted; wait for the reset before retrying
+  | 'acp_billing_exhausted' // provider balance/credits exhausted; top up or switch credentials
   | 'acp_session_storage_incompatible' // -32603 from an incompatible session-persistence root
   | 'acp_resource_not_found' // -32002: Resource not found
   | 'acp_request_cancelled' // -32800: Request cancelled

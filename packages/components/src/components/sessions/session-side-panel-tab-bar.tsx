@@ -45,7 +45,7 @@ import { useHorizontalWheelScroll } from '@/hooks/use-horizontal-wheel-scroll';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Menu } from '@/ui/menu';
 import { dndPointerPoint } from '@/lib/dnd-pointer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
   getEffectiveSidePanelTabSplit,
@@ -995,7 +995,8 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   ): { left: number; top: number; height: number } | null => {
     if (
       !intent ||
-      (intent.kind !== 'reorder' && (intent.kind !== 'unsplit' || intent.targetSlotIndex === undefined))
+      (intent.kind !== 'reorder' &&
+        (intent.kind !== 'unsplit' || intent.targetSlotIndex === undefined))
     ) {
       return null;
     }
@@ -1162,8 +1163,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const dropTargetId =
     drag &&
     dropIntent?.kind === 'split' &&
-    (!effectiveSplit ||
-      (effectiveSplit[0] !== drag.tabId && effectiveSplit[1] !== drag.tabId))
+    (!effectiveSplit || (effectiveSplit[0] !== drag.tabId && effectiveSplit[1] !== drag.tabId))
       ? dropIntent.split.find((id) => id !== drag.tabId)
       : undefined;
 
@@ -1200,8 +1200,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       onSelect: onTabSelect,
       onClose: onTabClose,
       onDetach: onTabDetach ? () => onTabDetach(tab.id) : undefined,
-      onDuplicate:
-        canDuplicate && optionForKind ? () => onPanelOpen(optionForKind.id) : undefined,
+      onDuplicate: canDuplicate && optionForKind ? () => onPanelOpen(optionForKind.id) : undefined,
       onCloseOthers: onCloseOtherTabs ? () => onCloseOtherTabs(tab.id) : undefined,
     };
   };
@@ -1270,11 +1269,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                     );
                   }
                   return (
-                    <SidePanelTab
-                      key={slot.item.id}
-                      {...getTabProps(slot.item)}
-                      groupRole={null}
-                    />
+                    <SidePanelTab key={slot.item.id} {...getTabProps(slot.item)} groupRole={null} />
                   );
                 })}
               </div>

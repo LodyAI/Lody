@@ -192,7 +192,10 @@ export function createSorbetCredentialsHandler(
         });
         signal?.throwIfAborted();
         if (providerId && result.errors.has(providerId)) {
-          throw new Error('Custom provider model discovery failed');
+          const cause = result.errors.get(providerId);
+          const detail =
+            cause instanceof Error && cause.message.trim() ? `: ${cause.message.trim()}` : '';
+          throw new Error(`Custom provider model discovery failed${detail}`);
         }
       } finally {
         await control.close();

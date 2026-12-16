@@ -162,6 +162,21 @@ void test('main applies the same session read and edit rules to plaintext cloud 
   }
   await cloudRead('session-project', sharedProject)
   await cloudWrite('session-project', sharedProject)
+  const sharedCloudMachine = {
+    visibleMachineIds: new Set(['a', 'b']),
+    openLocalProjectMachineIds: new Set(['b']),
+    visibleProjectKeys: new Set()
+  }
+  await cloudRead('session-project', sharedCloudMachine)
+  await cloudWrite('session-project', sharedCloudMachine)
+  await assert.rejects(
+    cloudWrite('session-project', {
+      visibleMachineIds: new Set(['a']),
+      openLocalProjectMachineIds: new Set(['b']),
+      visibleProjectKeys: new Set()
+    }),
+    writeDenied
+  )
   await cloudRead('preview-comment-mine')
   await assert.rejects(cloudRead('preview-comment-private'), denied)
 })
@@ -1005,9 +1020,20 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   const attachedOptions = []
   const closedHandles = []
   const lostEvents = []
+  const fs = await import('node:fs/promises')
+  const visibilitySaved = Promise.withResolvers()
+  let watchVisibility = false
   const cloudMod = loadServiceModule(
     './native-cloud-access.ts',
     {
+      'node:fs/promises': {
+        ...fs,
+        rename: async (from, to) => {
+          await fs.rename(from, to)
+          if (watchVisibility && to === markerPath('user-1', 'ws-cloud-2'))
+            visibilitySaved.resolve()
+        }
+      },
       electron: {
         app: { whenReady: () => Promise.resolve() },
         net: {
@@ -1120,7 +1146,27 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
   convexFetchFactory = async (body) => {
     const value =
       body.path === 'machines:listVisibleMachines'
-        ? [{ machineId: 'm2', ownerUserId: 'user-1' }]
+        ? [
+            { machineId: 'm2', ownerUserId: 'user-1', sharedWithTeam: false, updatedAt: 10 },
+            {
+              machineId: 'cloud-1',
+              ownerUserId: 'svc_ws_ws-cloud-2',
+              sharedWithTeam: true,
+              updatedAt: 20
+            },
+            {
+              machineId: 'cloud-wrong-ws',
+              ownerUserId: 'svc_ws_other-ws',
+              sharedWithTeam: true,
+              updatedAt: 20
+            },
+            {
+              machineId: 'cloud-unshared',
+              ownerUserId: 'svc_ws_ws-cloud-2',
+              sharedWithTeam: false,
+              updatedAt: 20
+            }
+          ]
         : []
     return new Response(JSON.stringify({ status: 'success', value }), {
       status: 200,
@@ -1128,9 +1174,14 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
     })
   }
   const access2 = await cloudMod.admitNativeCloudReader('ws-cloud-2', { client: {}, dataDir })
+  watchVisibility = true
   const initialVis = await access2.readWorkspaceVisibility()
   assert.deepEqual([...initialVis.ownedMachineIds], ['m2'])
-  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual([...initialVis.openLocalProjectMachineIds], ['cloud-1'])
+  await visibilitySaved.promise
+  const published = JSON.parse(await readFile(markerPath('user-1', 'ws-cloud-2'), 'utf8'))
+  assert.deepEqual(published.visibility.ownedMachineIds, ['m2'])
+  assert.deepEqual(published.visibility.openLocalProjectMachineIds, ['cloud-1'])
   const markerDir = join(
     dataDir,
     'cloud-admitted',
@@ -1217,6 +1268,7 @@ void test('native-cloud-access fences visibility marker writes, rethrows auth de
     }
     const offlineFallbackVis = await access2.readWorkspaceVisibility()
     assert.deepEqual([...offlineFallbackVis.ownedMachineIds], ['m2'])
+    assert.deepEqual([...offlineFallbackVis.openLocalProjectMachineIds], ['cloud-1'])
 
     convexFetchFactory = async () => new Response('gateway unavailable', { status: 503 })
     const gatewayFallbackVis = await access2.readWorkspaceVisibility()

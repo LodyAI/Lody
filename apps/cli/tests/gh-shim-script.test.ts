@@ -907,3 +907,93 @@ describe('version-manager gh shims', () => {
     expect(ghLaunches(h)).toEqual([]);
   });
 });
+
+describe('Windows Electron gh shim launcher and env isolation', () => {
+  const seaContextKey = Symbol.for('lody.sea.context');
+  const hash = 'a'.repeat(64);
+
+  it('sets scoped ELECTRON_RUN_AS_NODE=1 and escapes cmd paths in gh.cmd only when backed by Electron', () => {
+    const winStatePath = path.join(directory, 'win-broker.json');
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    vi.spyOn(process, 'execPath', 'get').mockReturnValue(
+      'C:\\Users\\100%dev\\Lody "Dev"\\lody.exe'
+    );
+    vi.stubEnv('PATH', '');
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+    Reflect.deleteProperty(globalThis, seaContextKey);
+
+    try {
+      ensureGhShimScript(winStatePath);
+      const launcherPath = getGhShimHostPath(winStatePath);
+      expect(path.basename(launcherPath)).toBe('gh.cmd');
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"C:\\Users\\100%%dev\\Lody ""Dev""\\lody.exe" "%~dp0gh" %*\r\n'
+      );
+
+      Reflect.set(globalThis, seaContextKey, {
+        metadata: {
+          format: 1,
+          product: 'lody-oss',
+          distribution: 'lody-oss',
+          version: '0.1.0',
+          channel: 'stable',
+          platform: 'win32-x64',
+          serviceProtocol: 1,
+          payloadSha256: hash,
+          node: { sha256: hash, size: 1, version: '26.13.0' },
+        },
+        nodePath: 'C:\\Lody\\node.exe',
+        releaseDir: 'C:\\Lody\\release',
+        capsulePath: 'C:\\Lody\\lody.exe',
+      });
+      ensureGhShimScript(winStatePath);
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\n"C:\\Lody\\node.exe" "%~dp0gh" %*\r\n'
+      );
+
+      Reflect.deleteProperty(globalThis, seaContextKey);
+      vi.stubEnv('ELECTRON_RUN_AS_NODE', '');
+      const versionsSpy = vi
+        .spyOn(process, 'versions', 'get')
+        .mockReturnValue({ ...process.versions, electron: '39.5.1' });
+      ensureGhShimScript(winStatePath);
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"C:\\Users\\100%%dev\\Lody ""Dev""\\lody.exe" "%~dp0gh" %*\r\n'
+      );
+
+      versionsSpy.mockRestore();
+      ensureGhShimScript(winStatePath);
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\n"C:\\Users\\100%%dev\\Lody ""Dev""\\lody.exe" "%~dp0gh" %*\r\n'
+      );
+    } finally {
+      Reflect.deleteProperty(globalThis, seaContextKey);
+    }
+  });
+
+  it('strips ELECTRON_RUN_AS_NODE before spawning native gh in managed and local modes', async () => {
+    const managed = harness({
+      platform: 'win32',
+      personal: true,
+      env: { ELECTRON_RUN_AS_NODE: '1', electron_run_as_node: '1' },
+    });
+    expect(await managed.execute(['pr', 'list', '-R', 'owner/repo'])).toBe(0);
+    expect(managed.launches.length).toBeGreaterThan(0);
+    for (const launch of managed.launches) {
+      expect(launch.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(launch.env.electron_run_as_node).toBeUndefined();
+    }
+
+    const local = harness({
+      platform: 'win32',
+      personal: true,
+      env: { LODY_GITHUB_AUTH: 'local', ELECTRON_RUN_AS_NODE: '1', electron_run_as_node: '1' },
+    });
+    expect(await local.execute(['pr', 'list', '-R', 'owner/repo'])).toBe(0);
+    expect(local.launches.length).toBeGreaterThan(0);
+    for (const launch of local.launches) {
+      expect(launch.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(launch.env.electron_run_as_node).toBeUndefined();
+    }
+  });
+});

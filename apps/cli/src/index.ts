@@ -21,6 +21,7 @@ import { makeApplicationRuntime } from '@lody/shared/node/application-runtime';
 import {
   LoginShellCacheLive,
   LoginShellCacheReporter,
+  isRecoverableLoginShellProbeTimeout,
   loginShellEnvLayer,
   recoverLoginShellCacheShutdown,
 } from '@lody/shared/node/login-shell-env';
@@ -60,8 +61,16 @@ const shellCache = LoginShellCacheLive.pipe(
       Layer.succeed(LoginShellCacheReporter, (cause) =>
         Effect.sync(() => {
           const error = Cause.squash(cause);
+          const errorName = error instanceof Error ? error.name : 'unknown';
+          if (isRecoverableLoginShellProbeTimeout(cause)) {
+            cliLogger.warn(
+              'Login-shell probe timed out after non-interactive fallback; using inherited environment until retry',
+              { errorName }
+            );
+            return;
+          }
           cliLogger.error('Login-shell probe failed; retaining its failure for launchers', {
-            errorName: error instanceof Error ? error.name : 'unknown',
+            errorName,
           });
         })
       )
@@ -119,7 +128,6 @@ void (async () => {
       process.exit(0);
     }
 
-    // Parse command line arguments. Use parseAsync so async command actions are awaited.
     await program.parseAsync(userArgs, { from: 'user' });
     await closeLoginShellApplicationLegacy();
   } catch (error) {

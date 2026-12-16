@@ -11,16 +11,15 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { useScheduleRegistrySync } from '@/hooks/use-schedules';
 import { useIsCompactDesktop, useIsMobile } from '../hooks/use-mobile';
 import { syncCompactDesktopLayoutAtom } from '@/atoms/layout-state';
+import { lazyWorkspaceLayout, useWorkspaceLayoutReady } from './startup-assets';
 import { WebWorkspaceLayout } from './web-workspace-layout';
 
 /* Lazy so the mobile layout graph (including `TerminalDockHost` → the lazy
    xterm chunk) stays out of the desktop boot chunk. `useIsMobile` resolves
    synchronously, so mobile loads this on first render; desktop never does. */
-const MobileWorkspaceLayout = lazy(() =>
-  import('./mobile/mobile-workspace-layout').then((module) => ({
-    default: module.MobileWorkspaceLayout,
-  }))
-);
+const MobileWorkspaceLayout = lazyWorkspaceLayout(async () => ({
+  default: (await import('./mobile/mobile-workspace-layout')).MobileWorkspaceLayout,
+}));
 import { BugReportDialogContainer } from './bug-report/bug-report-dialog-container';
 import { LodyAgentSpotlightHost } from './feature-spotlight/lody-agent-spotlight-host';
 import { JoinCommunityDialogContainer } from './settings/join-community-dialog-container';
@@ -56,6 +55,7 @@ export function WorkspaceRuntimeShell({
   workspaceReady?: boolean;
 }) {
   const isMobile = useIsMobile();
+  useWorkspaceLayoutReady(workspaceReady && !isMobile);
   if (isMobile) {
     return (
       <Suspense fallback={null}>
@@ -131,7 +131,7 @@ export function MainLayout({
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
-          {workspaceReady ? <LodyAgentSpotlightHost /> : null}
+          {owner && workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}
         </WorkspaceRuntimeShell>

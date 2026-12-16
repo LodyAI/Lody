@@ -39,6 +39,24 @@ Flexbox layout containers:
 - `<Divider />` renders a horizontal hairline separator between vertical sections inside a `Column` or `Card`.
 - `<Spacer />` expands (`flex: 1`) along a `Row` or `Column` to push trailing controls or badges to the far edge; optional `size` sets a minimum pixel span.
 
+```genui
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Text muted>Build</Text>
+      <Spacer />
+      <Badge tone="success">passing</Badge>
+    </Row>
+    <Divider />
+    <Row>
+      <Text muted>Deploy</Text>
+      <Spacer />
+      <Badge tone="running">rolling out</Badge>
+    </Row>
+  </Column>
+</Card>
+```
+
 ## `Text` & `Heading`
 
 - `<Text>` renders body copy (`white-space: pre-wrap`). Props: `muted` (boolean secondary label ink), `size` (optional pixel font size). Standard JSX inline whitespace is preserved around `{expr}` interpolations, and multiline lines collapse cleanly with single spaces.
@@ -76,3 +94,12 @@ Renders a Lucide vector icon by kebab-case `name` (`circle-check`, `circle-x`, `
 - `size`: pixel dimension (default `14`).
 - `color`: `'danger'` | `'success'` | `'warning'` | `'accent'` (defaults to secondary label ink).
 - Unknown icon names render nothing cleanly. Also permitted inline in ordinary Markdown with literal attributes (`<Icon name="circle-check" color="success" />`).
+
+```genui
+<Row gap={8}>
+  <Icon name="triangle-alert" color="warning" size={16} />
+  <Text>2 replicas lag behind the primary</Text>
+  <Spacer />
+  <Badge tone="warning">degraded</Badge>
+</Row>
+```

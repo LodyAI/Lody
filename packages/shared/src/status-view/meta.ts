@@ -1,7 +1,7 @@
 import type { SessionMeta } from '../schema';
 import type { StatusViewSession } from './layout';
 import type { StatusViewSessionPatch } from './command';
-import { resolveLogicalParentRowId } from './opened-by-tree';
+import { resolveStatusViewParentRowId } from './opened-by-tree';
 import { normalizeUnreadMessageAt } from './tiers';
 /**
  * Adapters between Session metadata and the shared Status view planner
@@ -119,22 +119,12 @@ export function statusViewSessionsFromMetas(
   const byId = new Map<string, SessionMeta>(metas.map((meta) => [meta.id, meta]));
   const kept = (meta: SessionMeta) =>
     !meta.parentSessionId && (meta.isArchived !== true || meta.id === options.keepArchivedId);
-  const rowOf = (id: string | undefined): string | null => {
-    const seen = new Set<string>();
-    let cursor = id;
-    while (cursor && !seen.has(cursor)) {
-      seen.add(cursor);
-      const meta = byId.get(cursor);
-      if (!meta) return cursor;
-      if (meta.parentSessionId) cursor = meta.parentSessionId;
-      else if (kept(meta)) return cursor;
-      else cursor = resolveLogicalParentRowId(meta);
-    }
-    return null;
-  };
-  return metas
-    .filter(kept)
-    .map((meta) => statusViewSessionFromMeta(meta, rowOf(resolveLogicalParentRowId(meta))));
+  return metas.filter(kept).map((meta) =>
+    statusViewSessionFromMeta(
+      meta,
+      resolveStatusViewParentRowId(meta, (id) => byId.get(id), kept)
+    )
+  );
 }
 
 /** A planned patch as a metadata upsert: `null` clears the field. */

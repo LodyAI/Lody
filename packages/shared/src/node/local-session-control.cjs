@@ -713,6 +713,8 @@ function isLocalSessionControlRequest(value) {
 
   if (value.type === 'machine/acp-binary-status' || value.type === 'machine/acp-binary-install') {
     return (
+      (value.includeRuntimeUpdate === undefined ||
+        (value.type === 'machine/acp-binary-status' && value.includeRuntimeUpdate === true)) &&
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
       typeof value.agentType === 'string' &&
@@ -1128,7 +1130,20 @@ function isLocalSessionControlResponse(value) {
   }
 
   if (value.type === 'machine/acp-binary-status_response') {
+    const update = value.runtimeUpdate;
     return (
+      (update === undefined ||
+        (isObjectRecord(update) &&
+          typeof update.targetVersion === 'string' &&
+          update.targetVersion.trim().length > 0 &&
+          typeof update.phase === 'string' &&
+          ['available', 'downloading', 'verifying', 'extracting', 'publishing', 'failed'].includes(
+            update.phase
+          ) &&
+          (update.percent === undefined ||
+            (typeof update.percent === 'number' &&
+              update.percent >= 0 &&
+              update.percent <= 100)))) &&
       typeof value.machineId === 'string' &&
       typeof value.agentType === 'string' &&
       value.agentType.trim().length > 0 &&

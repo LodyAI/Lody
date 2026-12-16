@@ -29,6 +29,7 @@ import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   Fragment,
   useContext,
+  useEffect,
   useMemo,
   useReducer,
   useRef,
@@ -38,6 +39,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { GenuiCapabilitiesContext } from './genui-capabilities-context';
 import { GENUI_CATALOG } from './genui-catalog.js';
+import { GenuiDiagnosticsContext } from './genui-diagnostics-context';
 
 const surfaces = new Map<string, SurfaceState>();
 
@@ -262,6 +264,7 @@ export function GenuiSurface({
     eventDiagnostics.current = [];
   }
   const hostCapabilities = useContext(GenuiCapabilitiesContext);
+  const reportFailure = useContext(GenuiDiagnosticsContext);
   const scope = surfaceScope(surface, {
     lody: { ...hostCapabilities, ...capabilities },
   });
@@ -275,6 +278,17 @@ export function GenuiSurface({
   };
   const body = renderUiNode(surface.program.view, ctx, 0);
   const diagnostics = [...surface.diagnostics, ...ctx.diagnostics, ...eventDiagnostics.current];
+  // Only a settled fence reports: a streaming fence is still being written, and
+  // its partial compile is not a failure the model should hear about.
+  const diagnosticsSignature = diagnostics
+    .map((diagnostic) => `${diagnostic.phase}:${diagnostic.message}`)
+    .join('\n');
+  useEffect(() => {
+    if (!reportFailure || streaming || diagnosticsSignature.length === 0) return;
+    reportFailure({ surfaceKey: surfaceId ?? 'genui', code, diagnostics });
+    // `diagnostics` is rebuilt every render; the signature stands in for it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reportFailure, streaming, surfaceId, code, diagnosticsSignature]);
   const empty =
     (surface.program.view.kind === 'text' && (surface.program.view.parts?.length ?? 0) === 0) ||
     (surface.program.view.kind === 'element' && surface.program.view.children.length === 0);

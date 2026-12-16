@@ -944,6 +944,23 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
 
     expect(
       resolveSessionStatusStripState({
+        browserOnline: true,
+        presenceAvailable: true,
+        machineRemoved: false,
+        machineOnlineStatus: 'online',
+        cloudMachineWaking: false,
+        cloudMachineSleeping: true,
+        machineName: 'Lody Cloud Machine',
+        machineId: 'cloud-machine-1' as MachineId,
+      })
+    ).toEqual({
+      kind: 'cloud-machine-sleeping',
+      machineName: 'Lody Cloud Machine',
+      machineId: 'cloud-machine-1',
+    });
+
+    expect(
+      resolveSessionStatusStripState({
         browserOnline: false,
         presenceAvailable: true,
         machineRemoved: false,

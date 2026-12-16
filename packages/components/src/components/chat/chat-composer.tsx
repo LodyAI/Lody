@@ -15,6 +15,7 @@ import {
 } from 'react';
 import {
   ClipboardPaste,
+  Image as ImageIcon,
   Quote,
   RefreshCw,
   X,
@@ -1849,11 +1850,18 @@ export function ChatComposer({
                             {...stylex.props(styles.imageButton)}
                             aria-label={image.name}
                           >
-                            <img
-                              src={image.previewUrl}
-                              alt={image.name}
-                              {...stylex.props(styles.imagePreview)}
-                            />
+                            {image.previewUrl ? (
+                              <img
+                                src={image.previewUrl}
+                                alt={image.name}
+                                {...stylex.props(styles.imagePreview)}
+                              />
+                            ) : (
+                              <ImageIcon
+                                className={stylex.props(styles.glyph12).className}
+                                aria-hidden="true"
+                              />
+                            )}
                             {image.status === 'uploading' ? (
                               <div
                                 {...stylex.props(styles.imageProgress)}

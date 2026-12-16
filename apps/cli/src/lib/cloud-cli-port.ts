@@ -59,6 +59,7 @@ import type { Logger } from '@/utils/logger';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import {
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
   getWorkspaceBillingEntitlementForCliToken,
   parseMachineWorkspaceEntitlement,
   registerMachineAccessForCliToken,
@@ -1117,6 +1118,19 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     runtimeArtifacts: {
       baseUrl: resolveRuntimeArtifactsBaseUrl(options.runtimeArtifactsBaseUrl),
     },
+    ensureCloudMachineAwake: async (request) =>
+      await ensureCloudMachineAwakeForCliToken({
+        cliToken: options.token,
+        workspaceId: request.workspaceId,
+        lodyMachineId: request.machineId,
+        ...(request.requesterUserId !== undefined
+          ? { requesterUserId: request.requesterUserId }
+          : {}),
+        ...(request.localProjectId !== undefined ? { localProjectId: request.localProjectId } : {}),
+        ...(request.callerObservedOffline !== undefined
+          ? { callerObservedOffline: request.callerObservedOffline }
+          : {}),
+      }),
     dispose: async () => {
       stopUsageSharingSync();
       await githubTokenManagers.shutdownAll();
@@ -1415,4 +1429,34 @@ export async function resolveWorkspaceUserProfileForCli(input: {
     userId: input.userId,
   });
   return raw ?? null;
+}
+
+/**
+ * Remove this machine from its owner's account with the machine's own credential.
+ * Bounded: uninstall continues locally when Lody is unreachable or refuses.
+ */
+export async function deregisterMachineFromCliToken(input: {
+  token: string;
+  machineId: string;
+  timeoutMs?: number;
+}): Promise<{ revokedCredentialCount: number; removedWorkspaceCount: number }> {
+  const authUrl = LODY_AUTH_URL;
+  if (!authUrl) throw new Error('Lody is not configured in this build');
+  const signal = AbortSignal.timeout(input.timeoutMs ?? 15_000);
+  const client = new ConvexHttpClient(normalizeBaseUrl(authUrl), {
+    logger: false,
+    fetch: (resource, init) => fetch(resource, { ...init, signal }),
+  });
+  return z
+    .object({
+      revokedCredentialCount: z.number().int().nonnegative(),
+      removedWorkspaceCount: z.number().int().nonnegative(),
+    })
+    .strict()
+    .parse(
+      await client.mutation(api.machines.deregisterMachineFromCliToken, {
+        machineId: input.machineId,
+        cliToken: input.token,
+      })
+    );
 }

@@ -53,8 +53,11 @@ export async function acceptSessionUserTurn(
     attachments?.some(
       (attachment) =>
         !attachment.ready ||
-        attachment.ready.type !== 'file' ||
-        attachment.ready.transport !== 'local'
+        (attachment.ready.type !== 'local_attachment' &&
+          !(
+            (attachment.ready.type === 'file' || attachment.ready.type === 'image') &&
+            attachment.ready.transport === 'local'
+          ))
     )
   ) {
     // Keep remote drafts in the composer until mode is known. Native same-machine
@@ -67,7 +70,10 @@ export async function acceptSessionUserTurn(
       attachments.some((attachment) =>
         attachment.ready
           ? attachment.ready.type !== 'local_attachment' &&
-            !(attachment.ready.type === 'file' && attachment.ready.transport === 'local')
+            !(
+              (attachment.ready.type === 'file' || attachment.ready.type === 'image') &&
+              attachment.ready.transport === 'local'
+            )
           : !localTarget
       )
     )

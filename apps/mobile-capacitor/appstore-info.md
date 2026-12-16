@@ -83,7 +83,7 @@ Lody is the remote control for your coding agents. Start a task from your phone,
 • Approve permissions, review diffs, and reply on the go
 • Works offline for cached conversations and saved diffs
 
-Install Lody, run `npx lody daemon start` on your machine, and take your coding agents with you—everywhere.
+Install Lody, connect your machine with the one-line installer shown in the app, and take your coding agents with you—everywhere.
 ```
 
 **Keywords** (100 max — indexed) · 99 chars
@@ -162,7 +162,7 @@ Lody 是你所有编程智能体的远程遥控器。在手机上发起任务，
 • 在路上即可批准权限、审阅 diff、回复消息
 • 离线也能查看缓存对话与已保存的 diff
 
-安装 Lody，在你的机器上运行 npx lody daemon start，把你的编程智能体随身带走——无处不及。
+安装 Lody，用 App 里给出的一行安装命令连接你的机器，把你的编程智能体随身带走——无处不及。
 ```
 
 **关键字 / Keywords** (100 max — indexed) · 95 chars
@@ -241,7 +241,7 @@ Lody 是你所有程式代理的遠端遙控器。在手機上發起任務，Cla
 • 在路上即可核准權限、審閱 diff、回覆訊息
 • 離線也能查看快取對話與已儲存的 diff
 
-安裝 Lody，在你的機器上執行 npx lody daemon start，把你的程式代理隨身帶走——無所不及。
+安裝 Lody，用 App 裡提供的一行安裝指令連接你的機器，把你的程式代理隨身帶走——無所不及。
 ```
 
 **關鍵字 / Keywords** (100 max — indexed) · 96 chars

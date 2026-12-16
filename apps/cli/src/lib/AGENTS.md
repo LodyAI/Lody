@@ -54,7 +54,8 @@ Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identi
   writes against its own repo over its own Streams connection; the CLI authors only
   agent-produced data. The v4-v6 write-intent envelope (`WorkspaceWriteIntentAuthor`,
   `intent`/`intent-ack` frames, CLI preview-comment mirror) is REMOVED; never
-  reintroduce a proxy-authoring path (invariants in `specs/local-first-two-plane.md`).
+  reintroduce a proxy-authoring path (see `specs/communication-architecture.zh.md`
+  and `packages/components/src/providers/AGENTS.md`).
   Local dispatch triggers off the renderer-authored `latestUserMsgId` doc-meta write
   plus the local Machine RPC fast path.
 

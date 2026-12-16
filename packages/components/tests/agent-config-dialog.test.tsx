@@ -14,6 +14,7 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   PROVIDER_SETUP_PROTOCOL_VERSION,
   getAcpCapabilityCacheKey,
+  getMachineRoomId,
   machineFlockKeys,
   serializeMachineFlockKey,
   serializeCustomAcpLaunchSpec,
@@ -33,6 +34,7 @@ import {
   getAllAgentConfigAtom,
 } from '../src/atoms/agents';
 import { userAtom } from '../src/atoms';
+import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { setMachineFlockRowsForMachineAtom } from '../src/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
@@ -262,7 +264,12 @@ describe('AgentConfigDialog', () => {
     mode: AgentConfigDialogMode,
     machine: MachineViewMeta,
     onSubmit: ComponentProps<typeof AgentConfigDialog>['onSubmit'] = vi.fn(async () => undefined),
-    onCheckBinaryStatus = vi.fn(async () => ({ status: 'installed' as const })),
+    binary:
+      | ComponentProps<typeof AgentConfigDialog>['onCheckBinaryStatus']
+      | Pick<
+          ComponentProps<typeof AgentConfigDialog>,
+          'onCheckBinaryStatus' | 'onInstallBinary'
+        > = vi.fn(async () => ({ status: 'installed' as const })),
     onRefreshCapabilities: RefreshCapabilities = async (args) => ({
       type: 'machine/acp-capabilities-refresh_response' as const,
       machineId: args.machineId,
@@ -288,7 +295,7 @@ describe('AgentConfigDialog', () => {
               existingConfigs={existingConfigs}
               onSubmit={onSubmit}
               onRefreshCapabilities={onRefreshCapabilities}
-              onCheckBinaryStatus={onCheckBinaryStatus}
+              {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
               onManagedRuntimeSelected={onManagedRuntimeSelected}
               onScanPiExtensions={onScanPiExtensions}
             />
@@ -1748,6 +1755,280 @@ describe('AgentConfigDialog', () => {
       createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  const runtimeButton = (text: string) =>
+    Array.from(document.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === text
+    );
+  const showRuntime = (
+    check: NonNullable<ComponentProps<typeof AgentConfigDialog>['onCheckBinaryStatus']>,
+    install: NonNullable<ComponentProps<typeof AgentConfigDialog>['onInstallBinary']>
+  ) =>
+    renderDialog(
+      { kind: 'edit', config: createBuiltinConfig() },
+      createMachine('Test', { managedRuntimeUpdates: 1 }),
+      undefined,
+      { onCheckBinaryStatus: check, onInstallBinary: install }
+    );
+
+  it('keeps the installed version while updating and retries a failed update from the same dialog', async () => {
+    const transfer = Promise.withResolvers<void>();
+    let phase: 'available' | 'failed' | 'done' = 'available';
+    await showRuntime(
+      async ({ includeRuntimeUpdate }) => ({
+        status: 'installed',
+        version: phase === 'done' ? '1.1' : '1.0',
+        runtimeUpdate:
+          includeRuntimeUpdate && phase !== 'done' ? { targetVersion: '1.1', phase } : undefined,
+      }),
+      async (args) => {
+        if (args.machineId !== machineId || args.agentType !== 'kimi')
+          throw new Error('wrong runtime');
+        if (phase === 'available') {
+          await transfer.promise;
+          phase = 'failed';
+          throw new Error('offline');
+        }
+        phase = 'done';
+      }
+    );
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    await act(async () => runtimeButton('Update to 1.1')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.1');
+    expect(document.body.textContent).toContain('Downloading…');
+    expect(runtimeButton('Update to 1.1')).toBeUndefined();
+    await act(async () => transfer.resolve());
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    expect(document.body.textContent).toContain('download failed');
+    await act(async () => runtimeButton('Retry download')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.1 is installed');
+    expect(document.body.textContent).not.toContain('Kimi Code 1.0');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+  });
+
+  it('follows background progress while visible and reads the published version on return', async () => {
+    vi.useFakeTimers();
+    try {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      let percent = 41;
+      let published = false;
+      await showRuntime(
+        async () =>
+          published
+            ? { status: 'installed', version: '2.0' }
+            : {
+                status: 'installed',
+                version: '1.9',
+                runtimeUpdate: { targetVersion: '2.0', phase: 'downloading', percent },
+              },
+        async () => {
+          throw new Error('unexpected install');
+        }
+      );
+      expect(document.body.textContent).toContain('Kimi Code 1.9 is installed');
+      expect(document.body.textContent).toContain('Kimi Code 2.0');
+      expect(document.body.textContent).toContain('Downloading… 41%');
+      expect(runtimeButton('Update to 2.0')).toBeUndefined();
+      percent = 62;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(document.body.textContent).toContain('Downloading… 62%');
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      published = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(document.body.textContent).toContain('Downloading… 62%');
+      hidden.mockReturnValue(false);
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(document.body.textContent).toContain('Kimi Code 2.0 is installed');
+      expect(document.body.textContent).not.toContain('Downloading…');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks a failed status read before offering a first download and hides it for a custom path', async () => {
+    let unavailable = true;
+    await showRuntime(
+      async () => {
+        if (unavailable) throw new Error('status unavailable');
+        return {
+          status: 'not-installed',
+          version: '3.0',
+          runtimeUpdate: { targetVersion: '3.0', phase: 'available' },
+        };
+      },
+      async () => {}
+    );
+    expect(document.body.textContent).toContain('Could not check the agent download');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+    unavailable = false;
+    await act(async () => runtimeButton('Retry')?.click());
+    expect(runtimeButton('Download 3.0')).toBeDefined();
+    expect(document.body.textContent).not.toContain('3.0 is installed');
+    const input = document.querySelector<HTMLInputElement>('#builtin-runtime-path');
+    if (!input) throw new Error('Expected a runtime path');
+    await act(async () => setNativeInputValue(input, '/fixture/kimi'));
+    expect(runtimeButton('Download 3.0')).toBeUndefined();
+  });
+
+  it('continues showing verification after the update request times out', async () => {
+    let verifying = false;
+    await showRuntime(
+      async () => ({
+        status: 'installed',
+        version: '1.0',
+        runtimeUpdate: { targetVersion: '1.1', phase: verifying ? 'verifying' : 'available' },
+      }),
+      async () => {
+        verifying = true;
+        throw new Error('RPC timed out');
+      }
+    );
+    await act(async () => runtimeButton('Update to 1.1')?.click());
+    expect(document.body.textContent).toContain('Kimi Code 1.0 is installed');
+    expect(document.body.textContent).toContain('Verifying download…');
+    expect(runtimeButton('Retry download')).toBeUndefined();
+  });
+
+  it('ignores late install failures after switching to a provider on a legacy machine', async () => {
+    const transfer = Promise.withResolvers<void>();
+    await showRuntime(
+      async () => ({
+        status: 'not-installed',
+        version: '1.1',
+        runtimeUpdate: { targetVersion: '1.1', phase: 'available' },
+      }),
+      () => transfer.promise
+    );
+    await act(async () => runtimeButton('Download 1.1')?.click());
+    expect(document.body.textContent).toContain('Downloading…');
+    await renderDialog(
+      {
+        kind: 'edit',
+        config: createBuiltinConfig({ id: claudeConfigId, name: 'Claude', agentType: 'claude' }),
+      },
+      createMachine('Legacy'),
+      undefined,
+      async (args) => {
+        if ('includeRuntimeUpdate' in args) throw new Error('unsupported request');
+        return { status: 'installed', version: '4.0' };
+      }
+    );
+    await act(async () => transfer.reject(new Error('offline')));
+    expect(document.body.textContent).toContain('Claude Code 4.0 is installed');
+    expect(document.body.textContent).not.toContain('download failed');
+    expect(document.body.textContent).not.toContain('Downloading…');
+  });
+
+  it('shows the sign-in button automatically after downloading Antigravity during creation', async () => {
+    const transfer = Promise.withResolvers<void>();
+    let installed = false;
+    const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => undefined);
+    const onRefreshCapabilities = vi.fn<RefreshCapabilities>();
+    const machine = createMachine('Fresh workstation', {
+      managedRuntimeUpdates: 1,
+      providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION,
+      acpAuthenticationInteractions: 2,
+    });
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machine.id)]: machine });
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Antigravity', cliType: 'builtin', agentType: 'antigravity' },
+      },
+      machine,
+      onSubmit,
+      {
+        onCheckBinaryStatus: async () =>
+          installed
+            ? { status: 'installed', version: '1.5.29' }
+            : {
+                status: 'not-installed',
+                version: '1.5.29',
+                runtimeUpdate: { targetVersion: '1.5.29', phase: 'available' },
+              },
+        onInstallBinary: async (args) => {
+          if (args.machineId !== machineId || args.agentType !== 'antigravity') {
+            throw new Error('wrong runtime');
+          }
+          await transfer.promise;
+          installed = true;
+        },
+      },
+      onRefreshCapabilities
+    );
+
+    expect(runtimeButton('Download 1.5.29')).toBeDefined();
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+
+    await act(async () => runtimeButton('Download 1.5.29')?.click());
+    expect(document.body.textContent).toContain('Downloading…');
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+
+    await act(async () => transfer.resolve());
+    expect(document.body.textContent).toContain('Antigravity 1.5.29 is installed');
+    const signInButton = runtimeButton('Sign in with Google');
+    expect(signInButton).toBeDefined();
+    expect(signInButton?.disabled).toBe(false);
+    expect(runtimeButton('Sign in again')).toBeUndefined();
+    expect(document.body.textContent).not.toContain(
+      'Sign in again if this provider stopped accepting your account.'
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onRefreshCapabilities).not.toHaveBeenCalled();
+
+    const input = document.querySelector<HTMLInputElement>('#builtin-runtime-path');
+    if (!input) throw new Error('Expected a runtime path');
+    await act(async () => setNativeInputValue(input, '/fixture/agy'));
+    expect(runtimeButton('Sign in with Google')).toBeUndefined();
+    await act(async () => setNativeInputValue(input, ''));
+    expect(runtimeButton('Sign in with Google')).toBeDefined();
+  });
+
+  it('keeps builtin sign-in hidden on create for env-authenticated Claude and Pi even when installed', async () => {
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Claude API',
+          cliType: 'builtin',
+          agentType: 'claude',
+          env: { ANTHROPIC_API_KEY: 'sk-ant-fixture' },
+        },
+      },
+      createMachine('Ready workstation', {
+        managedRuntimeUpdates: 1,
+        acpAuthenticationInteractions: 2,
+      }),
+      undefined,
+      vi.fn(async () => ({ status: 'installed' as const, version: '2.1.0' }))
+    );
+    expect(runtimeButton('Sign in with Claude')).toBeUndefined();
+
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: { name: 'Pi', cliType: 'builtin', agentType: 'pi' },
+      },
+      createMachine('Ready workstation', {
+        managedRuntimeUpdates: 1,
+        acpAuthenticationInteractions: 2,
+      }),
+      undefined,
+      vi.fn(async () => ({ status: 'installed' as const, version: '1.0.0' }))
+    );
+    expect(
+      Array.from(document.body.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Sign in')
+      )
+    ).toBeUndefined();
   });
 
   it('persists a managed builtin setup without waiting for its runtime download', async () => {

@@ -219,7 +219,10 @@ description: Checks diffs
     try {
       const skillPath = join(rootPath, '.agents', 'skills', 'review', 'SKILL.md');
       await mkdir(join(rootPath, '.agents', 'skills', 'review'), { recursive: true });
-      await writeFile(skillPath, '---\nname: Review Bot\n---\nCheck the diff.\n');
+      await writeFile(
+        skillPath,
+        '---\nname: Review Bot\ndisplay_name: 审查助手\n---\nCheck the diff.\n'
+      );
       const service = new LocalProjectControlService(createLogger());
 
       const first = await service.listProjectSkills(rootPath, ['.agents/skills']);
@@ -228,6 +231,16 @@ description: Checks diffs
         content: 'Check the diff.',
       });
       expect(first.unchanged).toBeUndefined();
+      expect(first.groups[0]?.skills[0]).not.toHaveProperty('displayName');
+      const translated = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+        includeDisplayNames: true,
+      });
+      expect(translated.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot',
+        displayName: '审查助手',
+      });
+      expect(translated.contentFingerprint).not.toBe(first.contentFingerprint);
 
       const repeat = await service.listProjectSkills(rootPath, ['.agents/skills'], {
         knownFingerprint: first.contentFingerprint,
@@ -602,6 +615,31 @@ describe('LocalProjectControlService image reads', () => {
       const svg = await service.readProjectFileAsync(rootPath, 'icon.svg');
       expect(svg?.encoding).toBeUndefined();
       expect(svg?.content).toContain('<svg');
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it('limits resolved remote images on free workspaces without changing local or paid reads', async () => {
+    const rootPath = await createTempProject();
+    try {
+      const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 65);
+      await writeFile(join(rootPath, 'photo.png'), bytes);
+      const service = new LocalProjectControlService(createLogger());
+      const read = (remoteEntitlement?: () => Promise<boolean>) =>
+        service.readProjectFileAsync(rootPath, 'photo.png', {
+          maxBytes: bytes.length,
+          remoteEntitlement,
+        });
+      expect(await read(async () => false)).toMatchObject({
+        encoding: 'base64',
+        truncated: true,
+        content: '',
+      });
+      for (const result of [await read(), await read(async () => true)]) {
+        expect(result?.truncated).toBe(false);
+        expect(Buffer.from(result?.content ?? '', 'base64').equals(bytes)).toBe(true);
+      }
     } finally {
       await rm(rootPath, { recursive: true, force: true });
     }

@@ -19,7 +19,8 @@ One session can act as a coordinator that creates, steers, inspects, and collect
   - Delegated Operations deliver completion callbacks automatically — do **not** poll in a loop, use legacy `wait=true`, or send courtesy/acknowledgement-only replies ("thank you", "got it").
   - During a turn triggered by another session, sending a new chat back to that sender fails with non-retryable `REVERSE_CHAT_FORBIDDEN`; return your answer by finishing your own turn instead.
   - Causal delegation chains cap at **16 hops** (`CHAIN_DEPTH_EXCEEDED`).
-  - Messaging a busy session on the calling daemon can steer its active turn (`STEER_DELIVERY_UNKNOWN` means acceptance was uncertain — inspect status/history before resending).
+  - `lody_session_chat` queues by default. `deliveryMode: "steer"` asks the active Agent to change course and may fall back to the queue. If you see `STEER_DELIVERY_UNKNOWN`, check status and history before resending.
+  - Check `lody_help` for support before using `deliveryMode: "interrupt"` on a message or batch item. Use it only with permission to stop work in another session owned by the same user. Lody queues the follow-up first, preserves earlier inputs and targets only the observed turn. `interrupt_requested` acknowledges a stop request. The turn may still be finishing. `queued` gives no stop confirmation. Check history before taking further action.
   - A user Stop sets `collaborationStopped`, blocking further delegation until the user resumes.
 
 ## Lody Automations (`lody_automation` / `lody automation`)
@@ -65,6 +66,6 @@ Automations run on the session's owning machine daemon. For exact condition cont
 
 ## Usage, quota, and workspace data
 
-- **AI Usage (`Settings -> AI Usage` / `AI 用量`)**: Token and estimated-cost charts (24h, 7d, 30d, all time; hourly bars use device timezone while calendar/day detail uses UTC), broken down by model and member, plus shareable usage summary cards.
+- **AI Usage (`Settings -> AI Usage` / `AI 用量`)**: Token and estimated-cost charts (24h, 7d, 30d, all time; hourly bars use device timezone while calendar/day detail uses UTC), broken down by model and member, plus shareable usage summary cards. Estimates cover only priced usage. If some tokens lack a price, they still count toward usage. A positive priced subtotal appears as **Partial cost (USD)**. If the priced subtotal is zero, **Cost unavailable** shows a dash. Older records may omit unpriced usage from estimates without a warning.
 - **Quota & device resources**: Check subscription rate-limit windows (e.g., 5h / 7d) under **Settings -> Agents**, and live machine CPU/memory/disk in **Settings -> Machines** (or `lody_catalog` `machines` with `includeResources: true`).
 - **Workspace export & import**: Owners/admins can export or merge complete workspace bundles in **Settings -> Data** (desktop) or via `lody workspace export --out <file>` / `lody workspace import <file>` (**warning**: export bundles are plaintext and include every conversation and attachment). Use `lody export [dir]` to write readable session files locally.

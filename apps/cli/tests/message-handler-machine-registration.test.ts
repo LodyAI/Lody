@@ -238,6 +238,7 @@ describe('MessageHandler machine registration', () => {
         multiRepoProject: 1,
         machineDiskStatus: 1,
         managedDaemonUpdates: 1,
+        managedRuntimeUpdates: 1,
         machineIdentityRestore: 1,
         projectFileRoots: 1,
         projectRepositoryMembers: 1,
@@ -319,7 +320,7 @@ describe('MessageHandler machine registration', () => {
         sessionTitleRegeneration: 1,
         sessionAgentSwitch: 1,
         localProjectFileSearch: 1,
-        localProjectSkillsFingerprint: 1,
+        localProjectSkillsFingerprint: 2,
         rpcSecretV2: 1,
       });
 

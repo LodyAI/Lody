@@ -15,7 +15,7 @@ function harness(
   const logs: string[] = [];
   const context = vm.runInNewContext(
     githubCredentialRuntime +
-      '\n({ readCredentialPolicy, selectGitHubCredential, githubCredentials, readCredentialContext })',
+      '\n({ readCredentialPolicy, selectGitHubCredential, githubCredentials, readCredentialContext, diagnostic })',
     {
       getContext: () => ({
         contextToken: 'fixture',
@@ -142,6 +142,25 @@ describe('ordered GitHub credentials', () => {
       ],
     });
   });
+  it('tells an old session how to restore GitHub access without revealing its missing context path', () => {
+    const h = harness();
+    const file = '/private-test-path/old-snapshot.json';
+    const fs = {
+      readFileSync: () => {
+        throw Object.assign(new Error('No file at ' + file), { code: 'ENOENT' });
+      },
+    };
+    try {
+      h.context.readCredentialContext(fs, '/broker', { LODY_GIT_CRED_CONTEXT_FILE: file });
+    } catch (error) {
+      h.context.diagnostic('git', 'failed', error);
+    }
+    expect(h.logs).toHaveLength(1);
+    expect(h.logs[0]).toContain('"code":"context_unreadable"');
+    expect(h.logs[0]).toContain('new Lody session');
+    expect(h.logs[0]).not.toContain(file);
+  });
+
   it('rejects missing or malformed host context instead of trusting environment ownership', () => {
     const h = harness();
     expect(() =>

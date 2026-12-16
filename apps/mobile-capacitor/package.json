@@ -63,6 +63,7 @@
     "@lody/platform": "workspace:*",
     "@lody/shared": "workspace:*",
     "@lody/ui": "workspace:*",
+    "@lody/views": "workspace:*",
     "@noble/hashes": "2.2.0",
     "@tanstack/react-router": "catalog:",
     "better-auth-capacitor": "catalog:",

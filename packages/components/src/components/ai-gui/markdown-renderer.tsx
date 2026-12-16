@@ -4,7 +4,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { withClassName } from '@/lib/stylex';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationTextToken } from './conversation-font-size-classes';
 import {
   type ComponentPropsWithoutRef,
@@ -53,7 +53,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { toast } from '@/lib/toast';
 import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
 import { isAbsoluteFilePath } from '@/lib/session-local-file-path';
@@ -67,7 +67,7 @@ import {
   normalizeTexMathDelimiters,
   remarkSingleDollarTextMath,
 } from '@/lib/markdown-single-dollar-math';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -128,6 +128,15 @@ import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { rehypeHeadingAnchors } from './markdown-heading-anchors';
 import { createMarkdownParseCache } from '@/lib/markdown-parse-cache';
 import { PrRemoteImage, PrRemoteImageContext } from './pr-remote-image';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '@/components/shared/zoomable-image-viewer';
+import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
+import { MessageSelectionContext } from './message-selection';
+
+/** Tracks whether a Markdown image sits inside an interactive link (e.g. a badge). */
+const MarkdownInsideLinkContext = createContext(false);
 
 /**
  * Conversation surfaces provide this capability at their boundary. Rendering
@@ -449,6 +458,22 @@ const markdownStyles = stylex.create({
     maxWidth: '100%',
     borderRadius: themeRadius.md,
     objectFit: 'contain',
+  },
+  imageTrigger: {
+    display: 'inline-block',
+    marginBlock: themeSpace[2],
+    maxWidth: '100%',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    verticalAlign: 'middle',
+    borderRadius: themeRadius.md,
+    cursor: 'zoom-in',
+  },
+  imageTriggerInSelection: { cursor: 'default' },
+  imageInsideTrigger: {
+    display: 'block',
+    marginBlock: 0,
   },
   imageFallback: {
     marginBlock: themeSpace[2],
@@ -1379,6 +1404,7 @@ const AgentFileLink = ({
     copyPath?: string
   ) => readonly MarkdownAgentFileLinkMenuItem[];
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const [didCopy, setDidCopy] = useState(false);
   useEffect(() => {
     if (!didCopy) return undefined;
@@ -1401,7 +1427,7 @@ const AgentFileLink = ({
 
     setDidCopy(true);
     toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
-  }, [copyPath, href, onFilePathClick, t]);
+  }, [writeTextToClipboard, copyPath, href, onFilePathClick, t]);
 
   const link = fileCard ? (
     <SessionFileCardLayout
@@ -1563,7 +1589,7 @@ function AgentFileLinkCandidate({
       copyPath={sourcePath ?? getMarkdownAgentFileCopyPath(href)}
       fileCard={fileCard}
     >
-      {children}
+      <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
     </AgentFileLink>
   );
   return fileCard ? link : <MarkdownFileImageLink href={href} label={children} fallback={link} />;
@@ -1745,7 +1771,7 @@ const createMarkdownComponents = ({
     if (headingAnchors && href.startsWith('#')) {
       return (
         <a {...rest} href={href}>
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </a>
       );
     }
@@ -1757,7 +1783,7 @@ const createMarkdownComponents = ({
           inert={readonly}
           xstyle={partStyles?.referenceChip}
         >
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </MarkdownSessionLink>
       );
     }
@@ -1765,7 +1791,7 @@ const createMarkdownComponents = ({
     if (linkedToday) {
       return (
         <MarkdownTodayLink target={linkedToday} inert={readonly}>
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </MarkdownTodayLink>
       );
     }
@@ -1773,7 +1799,7 @@ const createMarkdownComponents = ({
     if (linkedAction) {
       return (
         <MarkdownActionLink target={linkedAction} inert={readonly}>
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </MarkdownActionLink>
       );
     }
@@ -1834,7 +1860,7 @@ const createMarkdownComponents = ({
 
     return (
       <MarkdownExternalLink href={href} rel={rel} {...rest}>
-        {children}
+        <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
       </MarkdownExternalLink>
     );
   },
@@ -1867,6 +1893,7 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
   const readonly = useContext(SessionReadonlyContext);
   const resources = useContext(MarkdownFileResourcesContext);
   const prRemoteImage = useContext(PrRemoteImageContext);
+  const insideLink = useContext(MarkdownInsideLinkContext);
   // No workspace URI fetch is mounted for an anonymous publication.
   // Typed share images are handled separately through the manifest attachment reader.
   if (readonly) {
@@ -1874,7 +1901,12 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
       typeof props.src === 'string' &&
       /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/.test(props.src);
     return inline ? (
-      <img src={props.src} alt={props.alt ?? ''} {...stylex.props(markdownStyles.image)} />
+      <SizedMarkdownImage
+        src={props.src}
+        alt={props.alt ?? ''}
+        insideLink={insideLink}
+        allowExport={false}
+      />
     ) : (
       <span
         role="img"
@@ -1890,7 +1922,7 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
     typeof props.src === 'string' &&
     resolveMarkdownImagePath(resources.documentPath, props.src) !== null
   ) {
-    return <MarkdownFileImage src={props.src} alt={props.alt} />;
+    return <MarkdownFileImage src={props.src} alt={props.alt} insideLink={insideLink} />;
   }
   if (prRemoteImage && typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true) {
     const src = typeof props.src === 'string' ? props.src : '';
@@ -1900,9 +1932,9 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
       return <PrRemoteImage key={httpsSrc} src={httpsSrc} alt={props.alt} />;
     }
     // A local/inline image cannot smuggle an external request through srcset.
-    return <SizedMarkdownImage {...props} srcSet={undefined} />;
+    return <SizedMarkdownImage {...props} srcSet={undefined} insideLink={insideLink} />;
   }
-  return <SizedMarkdownImage {...props} />;
+  return <SizedMarkdownImage {...props} insideLink={insideLink} />;
 }
 
 type ImageOutcome = { width: number; height: number } | 'failed';
@@ -1926,12 +1958,46 @@ function rememberImageOutcome(src: string, outcome: ImageOutcome): void {
   }
 }
 
-function SizedMarkdownImage(props: MarkdownImageProps) {
-  const { node: _node, src, alt, onLoad, onError, ...rest } = props;
-  const key = typeof src === 'string' ? src : undefined;
+function SizedMarkdownImage(
+  props: MarkdownImageProps & {
+    readonly insideLink?: boolean;
+    readonly allowExport?: boolean;
+  }
+) {
+  const {
+    node: _node,
+    src,
+    alt,
+    onLoad,
+    onError,
+    insideLink = false,
+    allowExport = true,
+    ...rest
+  } = props;
+  const { t } = useTranslation();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const key = typeof src === 'string' && src.length > 0 ? src : undefined;
   const [outcome, setOutcome] = useState(() =>
     key === undefined ? undefined : imageOutcomes.get(key)
   );
+  const [viewerOpen, setViewerOpen] = useState(false);
+
+  useEffect(() => {
+    setViewerOpen(false);
+    setOutcome(key === undefined ? undefined : imageOutcomes.get(key));
+  }, [key]);
+
+  const fileName = useMemo(() => resolveImageFileNameFromSrc(key), [key]);
+  const viewerImages = useMemo(() => (key ? [{ key, src: key, fileName }] : []), [key, fileName]);
+  const handleCloseViewer = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src: key,
+    fileName,
+    allowExport,
+    disabled: !key || outcome === 'failed' || inMessageSelection,
+  });
+
   if (outcome === 'failed') {
     return (
       <span role="img" aria-label={alt || 'Image'} {...stylex.props(markdownStyles.imageFallback)}>
@@ -1939,7 +2005,9 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
       </span>
     );
   }
-  return (
+
+  const canZoom = !insideLink && key !== undefined;
+  const imageElement = (
     <img
       {...rest}
       src={src}
@@ -1947,7 +2015,10 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
       // With `height: auto`, these reserve the image's aspect ratio before it loads.
       width={outcome?.width ?? rest.width}
       height={outcome?.height ?? rest.height}
-      className={cn(stylex.props(markdownStyles.image).className, rest.className)}
+      className={cn(
+        stylex.props(markdownStyles.image, canZoom && markdownStyles.imageInsideTrigger).className,
+        rest.className
+      )}
       onLoad={(event) => {
         const image = event.currentTarget;
         if (key !== undefined && image.naturalWidth > 0) {
@@ -1962,7 +2033,43 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
         }
         onError?.(event);
       }}
+      onContextMenu={canZoom ? undefined : handleContextMenu}
     />
+  );
+
+  if (!canZoom) {
+    return imageElement;
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-message-selection-pass={inMessageSelection ? '' : undefined}
+        aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
+        {...stylex.props(
+          markdownStyles.imageTrigger,
+          inMessageSelection && markdownStyles.imageTriggerInSelection
+        )}
+        onClick={(event) => {
+          if (inMessageSelection) return;
+          event.stopPropagation();
+          setViewerOpen(true);
+        }}
+        onContextMenu={handleContextMenu}
+      >
+        {imageElement}
+      </button>
+      <ZoomableImageViewer
+        open={viewerOpen}
+        onClose={handleCloseViewer}
+        images={viewerImages}
+        index={0}
+        portalAnchorRef={triggerRef}
+        allowExport={allowExport}
+      />
+    </>
   );
 }
 

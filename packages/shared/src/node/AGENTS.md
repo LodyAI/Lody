@@ -36,8 +36,11 @@ record: [process tree layer](../../../../.agents/notes/implemented/architecture/
   does not stop siblings; application shutdown interrupts and joins the producer.
   `makeApplicationRuntime` joins concurrent disposal and retains recovery owners
   after failed Scope close. Only named Legacy application boundaries execute.
-  Retry completed probe failures on the next read after five seconds; retain
-  unconfirmed process-release owners and never cache failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
+  Retry completed probe failures on the next read after five seconds (backing
+  off consecutive clean timeouts); `-ilc` falls back to `-lc` on clean timeout
+  or output overflow, and legacy launcher boundaries degrade clean
+  `CommandTimedOut` to empty/null while retaining unconfirmed process-release
+  owners and never caching failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
   before changing the probe or either cache consumer.
 - `process.ts` stays one module with no relative imports (Electron's
   `node --test` resolves them only via `node-test-ts-resolve.mjs`).
@@ -138,15 +141,15 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 ## Native engine switch and the legacy path
 
 - Keep both Workspace Meta and named local Flock paths usable. Test with the switch off and on.
-- Nightly (`releaseChannel === 'nightly'`) defaults the native engine (`workspaceMeta` + `encrypted`)
-  to on and exposes the local Settings toggle (`settingEnables = true`, `defaultEnabled = true`).
-  Stable, Staging, and Local default to off, hide the Settings toggle, and ignore the stored
-  setting (`NATIVE_ENGINE_SETTING_ENABLES = false`) so Nightly's choice in shared
-  `~/.lody/native-engine.json` never affects Stable.
+- While the Nightly rollout is paused, all desktop channels default the native engine off,
+  hide the Settings toggle, and ignore saved opt-ins. Explicit environment variables remain
+  available for development and tests. Preserve the stored choice and rollback markers.
 - Never-enabled installations do not launch a host, create its data directory, or register native
-  IPC. A previous native run can launch the host once to write back if the workspace's durable
-  marker still exists. If write-back fails, retain the marker. Neither the daemon nor the
-  renderer opens the old workspace for use before the write-back completes.
+  IPC. While the rollout is paused, cloud workspaces (including encrypted ones) go straight
+  to legacy sync with the switch off. Never probe the native backlog or wait for write-back
+  at startup. Preserve the native store and markers for recovery. Access-loss wipes still apply.
+- Local-only workspaces have no cloud copy. A durable marker requires write-back before the
+  daemon or renderer opens the legacy replica. Retain the marker on failure.
 - Browser code reaches the engine only through the desktop main IPC adapter.
   Keep runtime engine/client and shared Node imports out of browser sources
   (`scripts/check-native-engine-boundary.mjs`).

@@ -1,4 +1,9 @@
 import { codexMagpieSkillEntries, magpieProfileDirectory } from '../agent/magpie-profile';
+import {
+  binaryPreviewLimit,
+  readPreviewBytes,
+  type BinaryPreviewAccess,
+} from './file-preview/preview-read';
 import { toShared } from '@/platform/process-options';
 import fs from 'node:fs';
 import path, { isAbsolute, relative, resolve as resolvePath } from 'node:path';
@@ -159,7 +164,7 @@ async function readLocalFileAtRootAsync(
   rootPath: string,
   relativePath: string,
   maxBytes: number,
-  allowBinary = false
+  access: 'text' | BinaryPreviewAccess = 'text'
 ): Promise<LocalProjectFileReadResult | null> {
   const requestedRelativePath = normalizeProjectRelativePath(relativePath.trim());
   const safePath = resolveSafeProjectFilePath(rootPath, requestedRelativePath);
@@ -202,48 +207,28 @@ async function readLocalFileAtRootAsync(
     return null;
   }
 
+  let result;
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) return null;
-
-    const readLimit = maxBytes + 1;
-    let buffer = Buffer.allocUnsafe(Math.max(1, Math.min(readLimit, stat.size + 1)));
-    let bytesRead = 0;
-    for (;;) {
-      if (bytesRead >= readLimit) break;
-      if (bytesRead === buffer.length) {
-        const grown = Buffer.allocUnsafe(Math.min(readLimit, buffer.length * 2));
-        buffer.copy(grown, 0, 0, bytesRead);
-        buffer = grown;
-      }
-      const { bytesRead: chunkRead } = await handle.read(
-        buffer,
-        bytesRead,
-        buffer.length - bytesRead,
-        bytesRead
-      );
-      if (chunkRead === 0) break;
-      bytesRead += chunkRead;
-    }
-    const truncated = bytesRead > maxBytes;
-    const safeBytes = Math.min(bytesRead, maxBytes);
-    const resolvedRelativePath = toProjectRelativePath(rootRealPath, targetRealPath);
-    if (allowBinary && isBinaryImagePath(resolvedRelativePath)) {
-      return {
-        path: resolvedRelativePath,
-        content: buffer.subarray(0, safeBytes).toString('base64'),
-        truncated,
-        encoding: 'base64',
-      };
-    }
-    return {
-      path: resolvedRelativePath,
-      content: buffer.subarray(0, safeBytes).toString('utf8'),
-      truncated,
-    };
+    result = await readPreviewBytes(handle, stat.size, maxBytes);
   } finally {
     await handle.close();
   }
+
+  const { bytes, truncated } = result;
+  const path = toProjectRelativePath(rootRealPath, targetRealPath);
+  if (access === 'text' || !isBinaryImagePath(path)) {
+    return { path, content: bytes.toString('utf8'), truncated };
+  }
+  // A remote image must be complete. Never send a partial image on refusal.
+  if (
+    access !== 'local-ipc' &&
+    (truncated || bytes.length > (await binaryPreviewLimit(bytes.length, maxBytes, access)))
+  ) {
+    return { path, content: '', truncated: true, encoding: 'base64' };
+  }
+  return { path, content: bytes.toString('base64'), truncated, encoding: 'base64' };
 }
 
 type GitCommandResult = {
@@ -1287,11 +1272,13 @@ type ScannedSkillGroupResult =
  */
 function buildProjectSkillsFingerprint(
   groups: readonly ScannedSkillGroupResult[],
-  fingerprintParts: readonly SkillFingerprintPart[]
+  fingerprintParts: readonly SkillFingerprintPart[],
+  includeDisplayNames?: boolean
 ): string {
   return createHash('sha256')
     .update(
       JSON.stringify({
+        includeDisplayNames: includeDisplayNames || undefined,
         groups: groups
           .map((entry) =>
             entry.kind === 'error'
@@ -1318,13 +1305,27 @@ function buildProjectSkillsFingerprint(
     .digest('hex');
 }
 
+type SkillListOptions = { knownFingerprint?: string; includeDisplayNames?: boolean };
+
+export function skillGroupForClient(
+  group: ProjectSkillGroup,
+  includeDisplayNames?: boolean
+): ProjectSkillGroup {
+  if (includeDisplayNames) return group;
+  return { ...group, skills: group.skills.map(({ displayName: _displayName, ...skill }) => skill) };
+}
+
 async function finishSkillsResult(
   scanned: readonly ScannedSkillGroupResult[],
   fingerprintParts: readonly SkillFingerprintPart[],
-  knownFingerprint: string | undefined,
+  { knownFingerprint, includeDisplayNames }: SkillListOptions,
   toWireGroup: (group: ProjectSkillGroup) => ProjectSkillGroup = (group) => group
 ): Promise<ProjectSkillsResult> {
-  const contentFingerprint = buildProjectSkillsFingerprint(scanned, fingerprintParts);
+  const contentFingerprint = buildProjectSkillsFingerprint(
+    scanned,
+    fingerprintParts,
+    includeDisplayNames
+  );
   if (knownFingerprint !== undefined && knownFingerprint === contentFingerprint) {
     return { groups: [], contentFingerprint, unchanged: true };
   }
@@ -1332,7 +1333,10 @@ async function finishSkillsResult(
     scanned.map(async (entry) =>
       entry.kind === 'error'
         ? entry.group
-        : toWireGroup(await materializeSkillGroup(entry.rootRealPath, entry.group))
+        : skillGroupForClient(
+            toWireGroup(await materializeSkillGroup(entry.rootRealPath, entry.group)),
+            includeDisplayNames
+          )
     )
   );
   groups.sort((left, right) => left.dir.localeCompare(right.dir));
@@ -1342,7 +1346,7 @@ async function finishSkillsResult(
 async function listProjectSkillsAtRootPath(
   rootPath: string,
   skillDirs: readonly string[],
-  knownFingerprint?: string
+  options: SkillListOptions
 ): Promise<ProjectSkillsResult> {
   const normalizedRootPath = normalizeRootPath(rootPath);
   const rootRealPath = await fs.promises.realpath(normalizedRootPath);
@@ -1384,7 +1388,7 @@ async function listProjectSkillsAtRootPath(
   return await finishSkillsResult(
     scannedGroups.filter((entry): entry is ScannedSkillGroupResult => entry !== null),
     fingerprintParts,
-    knownFingerprint
+    options
   );
 }
 
@@ -1454,9 +1458,9 @@ async function scanHomeSkillDirs(
  */
 async function listGlobalSkillsAtHomePath(
   homePath: string,
-  knownFingerprint?: string,
-  magpieGatewayUrl?: string
+  options: SkillListOptions & { magpieGatewayUrl?: string }
 ): Promise<ProjectSkillsResult> {
+  const { magpieGatewayUrl } = options;
   const homeRealPath = await fs.promises.realpath(homePath);
   const fingerprintParts: SkillFingerprintPart[] = [];
 
@@ -1493,7 +1497,7 @@ async function listGlobalSkillsAtHomePath(
   return await finishSkillsResult(
     [...globalGroups, ...systemGroups],
     fingerprintParts,
-    knownFingerprint,
+    options,
     toHomeSkillGroup
   );
 }
@@ -1816,27 +1820,24 @@ export class LocalProjectControlService {
   async listProjectSkills(
     rootPath: string,
     skillDirs: readonly string[],
-    options?: { knownFingerprint?: string }
+    options: SkillListOptions = {}
   ): Promise<ProjectSkillsResult> {
-    return await listProjectSkillsAtRootPath(rootPath, skillDirs, options?.knownFingerprint);
+    return await listProjectSkillsAtRootPath(rootPath, skillDirs, options);
   }
 
-  async listGlobalSkills(options?: {
-    magpieGatewayUrl?: string;
-    homePath?: string;
-    knownFingerprint?: string;
-  }): Promise<ProjectSkillsResult> {
-    return await listGlobalSkillsAtHomePath(
-      options?.homePath ?? os.homedir(),
-      options?.knownFingerprint,
-      options?.magpieGatewayUrl
-    );
+  async listGlobalSkills(
+    options: SkillListOptions & {
+      magpieGatewayUrl?: string;
+      homePath?: string;
+    } = {}
+  ): Promise<ProjectSkillsResult> {
+    return await listGlobalSkillsAtHomePath(options.homePath ?? os.homedir(), options);
   }
 
   async readProjectFileAsync(
     rootPath: string,
     relativePath: string,
-    options?: { maxBytes?: number }
+    options?: { maxBytes?: number; remoteEntitlement?: () => Promise<boolean> }
   ): Promise<LocalProjectFileReadResult | null> {
     const maxBytes = clampInteger(
       options?.maxBytes,
@@ -1847,7 +1848,12 @@ export class LocalProjectControlService {
 
     // Local-project reads back the file browser, which can render images, so
     // image files are returned as base64 bytes here.
-    return await readLocalFileAtRootAsync(rootPath, relativePath, maxBytes, true);
+    return await readLocalFileAtRootAsync(
+      rootPath,
+      relativePath,
+      maxBytes,
+      options?.remoteEntitlement ?? 'local-ipc'
+    );
   }
 
   async checkoutProjectBranch(

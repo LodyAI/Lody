@@ -648,7 +648,7 @@ jobs:
           trap 'rm -f "${ANDROID_KEYSTORE_PATH}"' EXIT
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | sed -e 's/\\n//g' -e 's/\\r//g' | tr -d '[:space:]' | openssl base64 -A -d > "${ANDROID_KEYSTORE_PATH}"
           unset ANDROID_KEYSTORE_BASE64
-          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
+          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
           apk_path="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
           test -f "${apk_path}" || { echo "Missing signed native Android APK: ${apk_path}" >&2; exit 1; }
           APKANALYZER="$(command -v apkanalyzer || find "${ANDROID_HOME}/cmdline-tools" -name apkanalyzer -type f | sort | tail -n 1)"
@@ -658,6 +658,15 @@ jobs:
           test -n "${APKSIGNER}" || { echo "Missing apksigner" >&2; exit 1; }
           export APKSIGNER
           node apps/electron/nightly-mobile.mjs stage candidate/candidate.json release-assets "${apk_path}"
+      - name: Upload bundled Android native symbols
+        if: steps.cached.outputs.id == '0'
+        working-directory: apps/mobile/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if compgen -G 'app/src/main/jniLibs/*/*.so' > /dev/null; then
+            ./gradlew --no-daemon :app:uploadCrashlyticsSymbolFileRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}"
+          fi
       - name: Verify cached Nightly APK
         if: steps.cached.outputs.id != '0'
         run: node apps/electron/nightly-mobile.mjs verify candidate/candidate.json release-assets

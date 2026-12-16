@@ -2,13 +2,20 @@ import type { BrowserWindow } from 'electron'
 import { IpcMethod } from 'electron-ipc-decorator'
 import {
   ElectronPublicBrowserBoundsInputSchema,
+  ElectronPublicBrowserClearSiteDataInputSchema,
   ElectronPublicBrowserCreateInputSchema,
   ElectronPublicBrowserIdInputSchema,
+  ElectronPublicBrowserImportCookiesInputSchema,
   ElectronPublicBrowserNavigateInputSchema,
   ElectronPublicBrowserVisibilityInputSchema,
   type ElectronPublicBrowserBoundsInput,
+  type ElectronPublicBrowserClearSiteDataInput,
+  type ElectronPublicBrowserClearSiteDataResult,
   type ElectronPublicBrowserCreateInput,
   type ElectronPublicBrowserIdInput,
+  type ElectronPublicBrowserImportCookiesInput,
+  type ElectronPublicBrowserImportCookiesResult,
+  type ElectronPublicBrowserListProfilesResult,
   type ElectronPublicBrowserNavigateInput,
   type ElectronPublicBrowserResult,
   type ElectronPublicBrowserVisibilityInput
@@ -110,5 +117,39 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
   async destroy(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
     return getIpcServiceDeps().publicBrowserService.destroy(this.getSenderWindow(), input.browserId)
+  }
+
+  @IpcMethod()
+  async clearSiteData(
+    raw: ElectronPublicBrowserClearSiteDataInput
+  ): Promise<ElectronPublicBrowserClearSiteDataResult> {
+    const input = ElectronPublicBrowserClearSiteDataInputSchema.parse(raw)
+    return await getIpcServiceDeps().publicBrowserService.clearSiteData(
+      this.getSenderWindow(),
+      input.browserId,
+      input.url
+    )
+  }
+
+  @IpcMethod()
+  async listExternalProfiles(): Promise<ElectronPublicBrowserListProfilesResult> {
+    return await getIpcServiceDeps().browserCookieImportService.listProfiles()
+  }
+
+  @IpcMethod()
+  async importCookies(
+    raw: ElectronPublicBrowserImportCookiesInput
+  ): Promise<ElectronPublicBrowserImportCookiesResult> {
+    const input = ElectronPublicBrowserImportCookiesInputSchema.parse(raw)
+    const ownerWindow = this.getSenderWindow()
+    const { browserCookieImportService, publicBrowserService } = getIpcServiceDeps()
+    const reloadIfUnchanged = publicBrowserService.captureReloadGuard(ownerWindow, input.browserId)
+    return await browserCookieImportService.importCookiesForUrl({
+      source: input.source,
+      profileId: input.profileId,
+      url: input.url,
+      targetSession: publicBrowserService.getSharedSession(),
+      onImported: reloadIfUnchanged
+    })
   }
 }

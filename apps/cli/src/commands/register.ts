@@ -21,6 +21,12 @@ const commands = [
     load: async () => (await import('./logout')).logoutCommand,
   },
   {
+    name: 'uninstall',
+    description: 'Remove Lody from this machine; keeps data unless --purge',
+    usage: '[options]',
+    load: async () => (await import('./uninstall')).uninstallCommand,
+  },
+  {
     name: 'start',
     description: 'Start agent service in native mode',
     usage: '[options]',
