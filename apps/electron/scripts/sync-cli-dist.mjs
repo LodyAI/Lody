@@ -12,6 +12,7 @@ import {
   installSorbetTargetBinaries,
   stageCliRuntimePackages
 } from './cli-native-deps.mjs'
+import { stageRustCli } from './cli-rust-binary.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -63,6 +64,7 @@ if (!fs.existsSync(sourceDir)) {
 fs.rmSync(destDir, { recursive: true, force: true })
 copyDir(sourceDir, destDir)
 writeCliPackageMetadata()
+stageRustCli({ platform: process.platform, arch: process.arch }, { dir: destDir, hostSync: true })
 
 // The CLI bundle keeps native addons external, so the embedded copy needs
 // resources/cli/node_modules plus the per-platform prebuilt bindings. The host

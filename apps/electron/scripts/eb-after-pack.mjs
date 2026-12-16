@@ -12,6 +12,7 @@ import {
   stagedNodeModulesDir,
   stagedSqliteBindingPath
 } from './cli-native-deps.mjs'
+import { verifyPackedRustCli } from './cli-rust-binary.mjs'
 import {
   hasCodeSigningCredentials,
   shouldAdHocSignSparkleApp,
@@ -112,6 +113,7 @@ export default async function afterPack(context) {
   // beforePack staged both native bindings for this exact target, so mirror their
   // staged-relative locations rather than guessing the per-platform file names here.
   const nativeTarget = { platform: platform === 'mas' ? 'darwin' : platform, arch: archName }
+  verifyPackedRustCli(packedCliDir, nativeTarget)
   const packedNodeModulesDir = path.join(packedCliDir, 'node_modules')
   const packedFromStaged = (stagedPath) =>
     path.join(packedNodeModulesDir, path.relative(stagedNodeModulesDir, stagedPath))

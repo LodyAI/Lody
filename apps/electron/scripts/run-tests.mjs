@@ -65,7 +65,7 @@ export const ELECTRON_TEST_GROUPS = [
       '--import',
       './scripts/node-test-ts-resolve.mjs'
     ],
-    files: ['scripts/cli-native-deps.test.mjs']
+    files: ['scripts/cli-native-deps.test.mjs', 'scripts/cli-rust-binary.test.mjs']
   },
   ...['e2ee-runtime', 'e2ee-account-runtime'].flatMap((name) =>
     ['', '-part-2', '-part-3'].map((suffix) => ({

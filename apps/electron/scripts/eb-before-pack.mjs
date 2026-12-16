@@ -10,6 +10,7 @@ import {
   installEmbeddedNodePtyBinding,
   installEmbeddedSqliteBinding
 } from './cli-native-deps.mjs'
+import { stageRustCli } from './cli-rust-binary.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
 
@@ -49,6 +50,7 @@ export default async function beforePack(context) {
     }
     console.log(`[icon.icns] validated ${path.basename(icnsPath)}`)
   }
+  stageRustCli({ platform, arch: archName })
   installSorbetTargetBinaries({ platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
