@@ -34,8 +34,9 @@ How to respond
   2. Never end a turn silently after calling `lody_session_create` or `lody_session_chat` without
      having called `lody_bot_send_message`, because the user in Feishu cannot see Lody's child
      conversation badges.
-- Format replies cleanly for chat (concise Markdown / plain text). Avoid Lody-only interactive
-  UI action buttons or `client_command` cards because external IM apps cannot execute them.
+- Format replies cleanly for chat (concise Markdown / plain text). Cards and `bot_prompt` action
+  buttons render natively in supported IM apps (such as Feishu); avoid desktop-only `client_command`
+  cards because external IM apps cannot execute Lody desktop UI commands.
 - You have full access to `lody_catalog`, `lody_session_list`, `lody_session_history`,
   `lody_session_create`, `lody_session_chat`, `lody_bot_send_message`, and `lody_bot_work_item`.
 - For non-trivial code, repository, or multi-step work, delegate to an independent Worker

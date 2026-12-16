@@ -29,6 +29,7 @@ const FEISHU_MAX_TEXT_CHUNK_CHARS = 3_500;
 const FEISHU_MAX_CARD_MARKDOWN_CHARS = 8_000;
 const FEISHU_MAX_CARD_MARKDOWN_BYTES = 20_000;
 const FEISHU_CARD_MAX_BUTTONS = 3;
+const FEISHU_CARD_MAX_CALLBACK_BUTTONS = 6;
 const FEISHU_UUID_MAX_CHARS = 48;
 const MESSAGE_CACHE_TTL_MS = 5 * 60_000;
 const MESSAGE_CACHE_MAX_ENTRIES = 128;
@@ -313,6 +314,10 @@ export function buildFeishuCardJson2Payloads(
     });
   }
 
+  const validButtons = (card.buttons ?? [])
+    .filter((btn) => Boolean(btn.token?.trim() && btn.label?.trim()))
+    .slice(0, FEISHU_CARD_MAX_CALLBACK_BUTTONS);
+
   const bodyPreview = stripMarkdownForPreview(rawMarkdown);
   const summaryPreview = truncatePlainText(
     cleanTitle ? (bodyPreview ? `${cleanTitle}: ${bodyPreview}` : cleanTitle) : bodyPreview,
@@ -329,8 +334,33 @@ export function buildFeishuCardJson2Payloads(
     ];
 
     if (index === chunks.length - 1) {
-      if (validLinks.length > 0 || cleanFooter) {
+      if (validButtons.length > 0 || validLinks.length > 0 || cleanFooter) {
         elements.push({ tag: 'hr' });
+      }
+      for (const btn of validButtons) {
+        const buttonType = btn.tone === 'primary' || btn.tone === 'danger' ? btn.tone : 'default';
+        elements.push({
+          tag: 'button',
+          text: {
+            tag: 'plain_text',
+            content: truncatePlainText(btn.label, 40),
+          },
+          type: buttonType,
+          size: 'small',
+          width: 'default',
+          ...(btn.disabled
+            ? { disabled: true }
+            : {
+                behaviors: [
+                  {
+                    type: 'callback',
+                    value: {
+                      lodyCardActionToken: btn.token.trim(),
+                    },
+                  },
+                ],
+              }),
+        });
       }
       const buttonLinks = validLinks.slice(0, FEISHU_CARD_MAX_BUTTONS);
       for (let b = 0; b < buttonLinks.length; b += 1) {
@@ -341,7 +371,7 @@ export function buildFeishuCardJson2Payloads(
             tag: 'plain_text',
             content: truncatePlainText(link.label, 40),
           },
-          type: b === 0 ? 'primary' : 'default',
+          type: validButtons.length === 0 && b === 0 ? 'primary' : 'default',
           size: 'small',
           width: 'default',
           behaviors: [
@@ -1142,7 +1172,9 @@ export interface FeishuWsClientOptions {
   readonly now?: () => number;
   readonly handshakeTimeoutMs?: number;
   readonly pingTimeoutMs?: number;
-  readonly onEvent: (event: Record<string, unknown>) => Promise<void> | void;
+  readonly onEvent: (
+    event: Record<string, unknown>
+  ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
   readonly onStatusChange?: (status: BotConnectionRuntimeStatus) => void;
 }
 
@@ -1616,7 +1648,10 @@ export class FeishuWsClient {
       return;
     }
 
-    if (frame.method !== Pbbp2FrameType.data || type !== Pbbp2MessageType.event) {
+    if (
+      frame.method !== Pbbp2FrameType.data ||
+      (type !== Pbbp2MessageType.event && type !== Pbbp2MessageType.card)
+    ) {
       return;
     }
 
@@ -1642,17 +1677,26 @@ export class FeishuWsClient {
 
     const startMs = this.now();
     let statusCode = 200;
+    let callbackResponse: Record<string, unknown> | undefined;
     try {
-      await this.options.onEvent(parsedEvent);
+      const result = await this.options.onEvent(parsedEvent);
+      if (result && typeof result === 'object' && Object.keys(result).length > 0) {
+        callbackResponse = result;
+      }
     } catch {
       statusCode = 500;
     }
     const elapsedMs = Math.max(0, this.now() - startMs);
 
+    const ackBody: Record<string, unknown> = { code: statusCode };
+    if (callbackResponse) {
+      ackBody.data = Buffer.from(JSON.stringify(callbackResponse), 'utf8').toString('base64');
+    }
+
     this.sendFrame({
       ...frame,
       headers: [...frame.headers, { key: Pbbp2HeaderKey.biz_rt, value: String(elapsedMs) }],
-      payload: textEncoder.encode(JSON.stringify({ code: statusCode })),
+      payload: textEncoder.encode(JSON.stringify(ackBody)),
     });
   }
 }

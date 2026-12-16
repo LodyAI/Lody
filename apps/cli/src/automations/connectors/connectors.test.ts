@@ -37,7 +37,12 @@ import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
 import { ConnectorPluginRegistry, createDefaultConnectorRegistry } from './registry';
 import { InMemoryConnectorSecretStore } from './secret-store';
 import { BotTriggerService } from './service';
-import type { ConnectorInput, ConnectorOutboundRichCard, ConnectorPluginRuntime } from './types';
+import type {
+  ConnectorInput,
+  ConnectorOutboundRichCard,
+  ConnectorPluginRuntime,
+  ExternalCardActionResponse,
+} from './types';
 
 function createTriggerHarness(options?: {
   registry?: ConnectorPluginRegistry;
@@ -3941,5 +3946,365 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(delta.nextCursor.repoStreamSince?.['acme/newrepo:issue.opened']).toBe(t1);
 
     h.service.dispose();
+  });
+
+  it('renders interactive card and standalone action buttons on Feishu and executes bot_prompt callbacks with auth & one-shot protection', async () => {
+    const workspaceId = 'ws-card-cb' as WorkspaceId;
+    const machineId = 'machine-card-cb' as MachineId;
+    const ownerUserId = 'user-owner';
+    const primarySessionId = 'bot-card-cb' as SessionId;
+    let now = Date.parse('2026-12-16T01:30:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        primarySessionId,
+        {
+          id: primarySessionId,
+          machineId,
+          userId: ownerUserId,
+          bot: { version: 1 },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      getMeta: () => ({
+        scan: async () =>
+          [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
+      }),
+      listDoc: async () =>
+        [...metaMap.values()].map((meta) => ({
+          docId: getSessionRoomId(meta.id),
+          meta,
+        })),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) {
+          metaMap.set(found.id, { ...found, ...patch });
+        } else if (patch.id) {
+          metaMap.set(patch.id, patch as SessionMeta);
+        }
+      },
+      flush: async () => {},
+    };
+    const ensureDoc = (id: SessionId) => {
+      let doc = docs.get(id);
+      if (!doc) {
+        doc = new SessionDocument(repo as never, id, async () => {}, logger);
+        composeTestSessionDoc(doc);
+        docs.set(id, doc);
+      }
+      return doc;
+    };
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => ensureDoc(id),
+    } as unknown as LoroDocumentManager;
+
+    let emitFromFeishu:
+      | ((input: ConnectorInput) => Promise<ExternalCardActionResponse | void>)
+      | null = null;
+    const sentReplies: Array<{
+      messageId: string;
+      text: string;
+      card?: ConnectorOutboundRichCard;
+    }> = [];
+    const enqueuedSessions: SessionId[] = [];
+
+    const fakeFeishuPlugin: ConnectorPluginRuntime = {
+      pluginId: 'feishu',
+      displayName: 'Feishu',
+      deliveryMode: 'push',
+      capabilities: ['channel', 'trigger'],
+      requiredSecretKeys: ['appSecret'],
+      checkAuth: async () => ({ status: 'needs_auth' }),
+      seedCursor: () => ({}),
+      testConnection: async () => ({
+        ok: true,
+        remoteBotName: 'Chief',
+        remoteBotId: 'ou_bot_cb',
+      }),
+      startConnection: async (args) => {
+        emitFromFeishu = args.onInput;
+        return {
+          remoteBotName: 'Chief',
+          remoteBotId: 'ou_bot_cb',
+          getRuntimeStatus: () => ({
+            connectionId: args.connectionId,
+            state: 'connected',
+            lastConnectedAt: now,
+          }),
+          messenger: {
+            sendMessage: async (msg) => {
+              sentReplies.push({
+                messageId: msg.chatId,
+                text: msg.text,
+                ...(msg.card ? { card: msg.card } : {}),
+              });
+              return { messageId: `om_send_${sentReplies.length}` };
+            },
+            replyMessage: async (msg) => {
+              sentReplies.push({
+                messageId: msg.messageId,
+                text: msg.text,
+                ...(msg.card ? { card: msg.card } : {}),
+              });
+              return { messageId: `om_reply_${sentReplies.length}` };
+            },
+          },
+          dispose: () => {},
+        };
+      },
+    };
+
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: ownerUserId,
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      registry: createDefaultConnectorRegistry().register(fakeFeishuPlugin),
+      secretStore: new InMemoryConnectorSecretStore(),
+      enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
+    });
+    service.start();
+
+    const connUpsert = await service.handleAction(primarySessionId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: 'conn_card_cb',
+        title: 'Feishu · Chief',
+        enabled: true,
+        config: {
+          pluginId: 'feishu',
+          settings: { appId: 'cli_card_cb', domain: 'feishu' },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            allowedGroupIds: [],
+          },
+        },
+        secrets: { appSecret: 'sec_card_cb' },
+      },
+    });
+    expect(connUpsert.ok).toBe(true);
+
+    // Pair owner DM and create channel context.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_card_cb',
+          conversationKey: 'p2p:t1:ou_owner',
+          tenantKey: 't1',
+          chatId: 'oc_dm_owner',
+          chatType: 'p2p',
+          senderId: 'ou_owner',
+          messageId: 'om_pair',
+        },
+        occurredAt: now,
+        text: 'hello',
+        messageType: 'text',
+      },
+    });
+    const pairCode = sentReplies[0]!.text.match(/(\d{6})/)![1]!;
+    await service.handleAction(primarySessionId, {
+      kind: 'connection_pair_confirm',
+      connectionId: 'conn_card_cb',
+      code: pairCode,
+    });
+    sentReplies.length = 0;
+
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_card_cb',
+          conversationKey: 'p2p:t1:ou_owner',
+          tenantKey: 't1',
+          chatId: 'oc_dm_owner',
+          chatType: 'p2p',
+          senderId: 'ou_owner',
+          messageId: 'om_user_1',
+        },
+        occurredAt: now + 1_000,
+        text: '给我一张决策卡片试试',
+        messageType: 'text',
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(1);
+    const channelSessionId = enqueuedSessions[0]!;
+
+    // 1. Bot sends a decision card with bot_prompt + client_command buttons.
+    const sent1 = await service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: channelSessionId,
+      messageId: 'bm_decision_1',
+      body: '下面附一张交互卡片测试',
+      card: {
+        kind: 'decision',
+        title: '卡片样式测试',
+        summary: '点任意按钮看看回传是否正常。',
+        actions: [
+          {
+            id: 'act_run',
+            label: '开始排查',
+            tone: 'primary',
+            intent: { kind: 'bot_prompt', prompt: '立即开始排查线上 502 问题' },
+          },
+          {
+            id: 'act_skip',
+            label: '暂不处理',
+            tone: 'danger',
+            intent: { kind: 'bot_prompt', prompt: '先忽略这次告警' },
+          },
+          {
+            id: 'act_desktop',
+            label: '打开设置面板',
+            tone: 'default',
+            intent: { kind: 'client_command', command: 'panel.open' },
+          },
+        ],
+      },
+    });
+    expect(sent1).toBe(true);
+    expect(sentReplies).toHaveLength(1);
+    const decisionCard = sentReplies[0]!.card!;
+    expect(decisionCard.title).toBe('卡片样式测试');
+    expect(decisionCard.tone).toBe('warning');
+    expect(decisionCard.buttons?.map((b) => ({ label: b.label, tone: b.tone }))).toEqual([
+      { label: '开始排查', tone: 'primary' },
+      { label: '暂不处理', tone: 'danger' },
+      { label: '打开设置面板', tone: 'default' },
+    ]);
+    const runToken = decisionCard.buttons![0]!.token;
+    const skipToken = decisionCard.buttons![1]!.token;
+    const desktopToken = decisionCard.buttons![2]!.token;
+    expect(runToken).toMatch(/^act_/);
+
+    // 2. Bot sends a standalone `actions` bubble (no `card` wrapper) -> also renders clickable buttons!
+    const sent2 = await service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: channelSessionId,
+      messageId: 'bm_standalone_2',
+      body: '测试2：用旧的 actions 字段再发一次按钮。',
+      actions: [
+        {
+          id: 'act_legacy',
+          label: '确认继续',
+          tone: 'primary',
+          intent: { kind: 'bot_prompt', prompt: '继续执行下一步' },
+        },
+      ],
+    });
+    expect(sent2).toBe(true);
+    expect(sentReplies[1]!.card?.title).toBeUndefined();
+    expect(sentReplies[1]!.card?.buttons?.map((b) => b.label)).toEqual(['确认继续']);
+
+    // 3. Unauthorized outsider clicking the button is blocked and does NOT consume the card.
+    const outsiderResp = await emitFromFeishu!({
+      kind: 'card_action',
+      action: {
+        pluginId: 'feishu',
+        connectionId: 'conn_card_cb',
+        tenantKey: 't1',
+        operatorId: 'ou_stranger',
+        messageId: 'om_card_sent_1',
+        chatId: 'oc_dm_owner',
+        actionToken: runToken,
+        occurredAt: now + 2_000,
+      },
+    });
+    expect(outsiderResp?.toast?.type).toBe('warning');
+    expect(outsiderResp?.toast?.content).toContain('权限');
+    expect(enqueuedSessions).toHaveLength(1);
+
+    // 4. Desktop-only client_command returns info toast without consuming the card.
+    const desktopResp = await emitFromFeishu!({
+      kind: 'card_action',
+      action: {
+        pluginId: 'feishu',
+        connectionId: 'conn_card_cb',
+        tenantKey: 't1',
+        operatorId: 'ou_owner',
+        messageId: 'om_card_sent_1',
+        chatId: 'oc_dm_owner',
+        actionToken: desktopToken,
+        occurredAt: now + 2_500,
+      },
+    });
+    expect(desktopResp?.toast?.type).toBe('info');
+    expect(desktopResp?.toast?.content).toContain('桌面端');
+    expect(enqueuedSessions).toHaveLength(1);
+
+    // 5. Authorized owner clicks `开始排查` -> resolves card in-place and enqueues turn in same channel session!
+    const okResp = await emitFromFeishu!({
+      kind: 'card_action',
+      action: {
+        pluginId: 'feishu',
+        connectionId: 'conn_card_cb',
+        eventId: 'evt_click_1',
+        tenantKey: 't1',
+        operatorId: 'ou_owner',
+        messageId: 'om_card_sent_1',
+        chatId: 'oc_dm_owner',
+        actionToken: runToken,
+        occurredAt: now + 3_000,
+      },
+    });
+    expect(okResp?.toast).toEqual({ type: 'success', content: '已选择：开始排查' });
+    expect(okResp?.updatedCard?.buttons).toBeUndefined();
+    expect(okResp?.updatedCard?.footer).toBe('✅ 已选择：开始排查');
+    expect(enqueuedSessions).toHaveLength(2);
+    const channelQueue = (await ensureDoc(channelSessionId).getDocState()).mq;
+    expect(channelQueue).toHaveLength(2);
+    expect(channelQueue[1]!.acpSessionConfig.prompt).toContain('立即开始排查线上 502 问题');
+
+    // 6. Clicking another button on the same already-resolved card is idempotently ignored.
+    const repeatResp = await emitFromFeishu!({
+      kind: 'card_action',
+      action: {
+        pluginId: 'feishu',
+        connectionId: 'conn_card_cb',
+        tenantKey: 't1',
+        operatorId: 'ou_owner',
+        messageId: 'om_card_sent_1',
+        chatId: 'oc_dm_owner',
+        actionToken: skipToken,
+        occurredAt: now + 4_000,
+      },
+    });
+    expect(repeatResp?.toast).toEqual({ type: 'info', content: '已完成操作：开始排查' });
+    expect(enqueuedSessions).toHaveLength(2);
+
+    service.dispose();
   });
 });

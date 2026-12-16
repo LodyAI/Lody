@@ -56,6 +56,28 @@ export interface ConnectorHostContext {
  * - `'conversation'`: routed through the Channel pipeline (identity verification /
  *   pairing gate -> persistent `contextKind: 'channel'` Bot context -> outbound reply).
  */
+export interface ExternalCardActionEvent {
+  readonly pluginId: ConnectorPluginId;
+  readonly connectionId: string;
+  readonly eventId?: string;
+  readonly tenantKey: string;
+  readonly operatorId: string;
+  readonly messageId?: string;
+  readonly chatId?: string;
+  /** Opaque server-issued token echoed back from the clicked interactive button. */
+  readonly actionToken: string;
+  readonly occurredAt: number;
+}
+
+export interface ExternalCardActionResponse {
+  readonly toast?: {
+    readonly type: 'success' | 'info' | 'warning' | 'error';
+    readonly content: string;
+  };
+  /** Optional updated card rendered in-place immediately on the clicked message card. */
+  readonly updatedCard?: ConnectorOutboundRichCard;
+}
+
 export type ConnectorInput =
   | {
       readonly kind: 'event';
@@ -65,13 +87,26 @@ export type ConnectorInput =
   | {
       readonly kind: 'conversation';
       readonly message: ExternalConversationMessage;
+    }
+  | {
+      readonly kind: 'card_action';
+      readonly action: ExternalCardActionEvent;
     };
 
 export type ConnectorOutboundCardTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+export type ConnectorOutboundButtonTone = 'primary' | 'default' | 'danger';
 
 export interface ConnectorOutboundLink {
   readonly label: string;
   readonly url: string;
+}
+
+export interface ConnectorOutboundCallbackButton {
+  /** Opaque server-issued token identifying this button action (never raw prompts). */
+  readonly token: string;
+  readonly label: string;
+  readonly tone?: ConnectorOutboundButtonTone;
+  readonly disabled?: boolean;
 }
 
 /**
@@ -85,6 +120,7 @@ export interface ConnectorOutboundRichCard {
   readonly tone?: ConnectorOutboundCardTone;
   readonly markdown: string;
   readonly links?: readonly ConnectorOutboundLink[];
+  readonly buttons?: readonly ConnectorOutboundCallbackButton[];
   readonly footer?: string;
 }
 
@@ -143,7 +179,7 @@ export interface ConnectorConnectionStartArgs<
     readonly name?: string;
     readonly id?: string;
   };
-  readonly onInput: (input: ConnectorInput) => Promise<void>;
+  readonly onInput: (input: ConnectorInput) => Promise<ExternalCardActionResponse | void>;
   readonly onStatusChange?: (status: BotConnectionRuntimeStatus) => void;
 }
 

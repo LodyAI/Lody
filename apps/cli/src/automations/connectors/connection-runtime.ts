@@ -1,5 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import {
+  BotActionIntentSchema,
   BotConnectionConfigSchema,
   SessionStatusFactory,
   createSessionBotMarker,
@@ -8,6 +9,7 @@ import {
   isLoroRepoDocDeleted,
   maskExternalId,
   normalizeSessionTurnInputConfig,
+  type BotActionSpec,
   type BotChannelContextSummary,
   type BotConnectionConfig,
   type BotConnectionDoc,
@@ -44,11 +46,15 @@ import type {
   ConnectorConnectionHandle,
   ConnectorHostContext,
   ConnectorInput,
+  ConnectorOutboundCallbackButton,
   ConnectorOutboundCardTone,
   ConnectorOutboundRichCard,
+  ExternalCardActionEvent,
+  ExternalCardActionResponse,
 } from './types';
 
 const PAIRING_TTL_MS = 10 * 60_000;
+const CARD_ACTIONS_RETENTION_PER_CONNECTION = 500;
 const PAIRING_MAX_ATTEMPTS = 5;
 const SEEN_EVENTS_RETENTION_PER_CONNECTION = 2_000;
 
@@ -131,15 +137,35 @@ export interface ChannelTurnOutcomeInput {
   readonly errorMessage?: string;
 }
 
+type StoredCardActionRow = {
+  token: string;
+  card_group_id: string;
+  connection_id: string;
+  context_session_id: string;
+  chat_id: string;
+  chat_type: string;
+  anchor_message_id: string | null;
+  action_id: string;
+  label: string;
+  intent_json: string;
+  card_json: string;
+  resolved_at: number | null;
+  resolved_by_external_user_id: string | null;
+  resolved_action_label: string | null;
+  created_at: number;
+};
+
 export interface ExtractedBotMessage {
   readonly id: string;
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
+  readonly actions?: readonly BotActionSpec[];
 }
 
 export interface ExtractedAssistantReply {
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
+  readonly actions?: readonly BotActionSpec[];
   readonly hasStandaloneActions: boolean;
   /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
   readonly botMessages?: readonly ExtractedBotMessage[];
@@ -187,27 +213,31 @@ function summarizeLine(raw: string, maxChars = 180): string {
   return `${firstLine.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
-function buildOutboundCardFromBotSpec(
+function buildOutboundBaseCardFromBotSpec(
   body: string,
-  card?: BotProactiveCardSpec
-): ConnectorOutboundRichCard | undefined {
-  if (!card) return undefined;
+  card?: BotProactiveCardSpec,
+  actions?: readonly BotActionSpec[]
+): { baseCard: ConnectorOutboundRichCard; actions: readonly BotActionSpec[] } | undefined {
+  const effectiveActions = card?.actions?.length ? card.actions : (actions ?? []);
+  if (!card && effectiveActions.length === 0) return undefined;
   const parts: string[] = [];
   if (body.trim()) {
     parts.push(body.trim());
   }
-  if (card.summary?.trim() && !body.includes(card.summary.trim())) {
+  if (card?.summary?.trim() && !body.includes(card.summary.trim())) {
     parts.push(card.summary.trim());
   }
-  const markdown = parts.join('\n\n').trim();
-  if (!markdown && !card.title?.trim()) return undefined;
+  const markdown = parts.join('\n\n').trim() || card?.title?.trim() || '';
+  if (!markdown) return undefined;
   const tone: ConnectorOutboundCardTone =
-    card.kind === 'decision' ? 'warning' : card.kind === 'review_ready' ? 'success' : 'info';
+    card?.kind === 'decision' ? 'warning' : card?.kind === 'review_ready' ? 'success' : 'info';
   return {
-    ...(card.title?.trim() ? { title: card.title.trim() } : {}),
-    tone,
-    markdown: markdown || card.title.trim(),
-    ...(card.actions.length > 0 ? { footer: '如需执行快捷操作，请在 Lody 中查看该卡片。' } : {}),
+    baseCard: {
+      ...(card?.title?.trim() ? { title: card.title.trim() } : {}),
+      tone,
+      markdown,
+    },
+    actions: effectiveActions,
   };
 }
 
@@ -376,6 +406,28 @@ export class BotConnectionRuntime {
       );
       CREATE INDEX IF NOT EXISTS bot_connector_groups_seen
         ON bot_connector_groups(connection_id, last_seen_at);
+
+      CREATE TABLE IF NOT EXISTS bot_channel_card_actions (
+        token TEXT PRIMARY KEY,
+        card_group_id TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        context_session_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        chat_type TEXT NOT NULL DEFAULT 'p2p',
+        anchor_message_id TEXT,
+        action_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        intent_json TEXT NOT NULL,
+        card_json TEXT NOT NULL,
+        resolved_at INTEGER,
+        resolved_by_external_user_id TEXT,
+        resolved_action_label TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS bot_channel_card_actions_group
+        ON bot_channel_card_actions(card_group_id);
+      CREATE INDEX IF NOT EXISTS bot_channel_card_actions_conn
+        ON bot_channel_card_actions(connection_id, created_at);
     `);
     this.ensureChannelContextColumns();
   }
@@ -637,7 +689,7 @@ export class BotConnectionRuntime {
             }
           : {}),
         onInput: async (input) => {
-          await this.handleIncomingInput(row.id, configParsed.data.pluginId, input);
+          return await this.handleIncomingInput(row.id, configParsed.data.pluginId, input);
         },
         onStatusChange: (status) => {
           this.liveStatuses.set(row.id, status);
@@ -1220,6 +1272,9 @@ export class BotConnectionRuntime {
         .prepare(`DELETE FROM bot_connector_groups WHERE connection_id = ?`)
         .run(connectionId);
       this.deps.connection.raw
+        .prepare(`DELETE FROM bot_channel_card_actions WHERE connection_id = ?`)
+        .run(connectionId);
+      this.deps.connection.raw
         .prepare(`DELETE FROM bot_channel_contexts WHERE connection_id = ?`)
         .run(connectionId);
       this.deps.connection.raw
@@ -1510,13 +1565,399 @@ export class BotConnectionRuntime {
     connectionId: string,
     pluginId: ConnectorPluginId,
     input: ConnectorInput
-  ): Promise<void> {
+  ): Promise<ExternalCardActionResponse | void> {
     if (this.disposed) return;
     if (input.kind === 'event') {
       await this.deps.onConnectionTriggerEvents?.(connectionId, pluginId, input);
       return;
     }
+    if (input.kind === 'card_action') {
+      return await this.handleCardAction(connectionId, input.action);
+    }
     await this.handleConversationMessage(connectionId, input.message);
+  }
+
+  private registerInteractiveCardActions(args: {
+    ctxRow: StoredChannelContextRow;
+    body: string;
+    card?: BotProactiveCardSpec;
+    actions?: readonly BotActionSpec[];
+  }): ConnectorOutboundRichCard | undefined {
+    const built = buildOutboundBaseCardFromBotSpec(args.body, args.card, args.actions);
+    if (!built) return undefined;
+    if (built.actions.length === 0) {
+      return built.baseCard;
+    }
+
+    const now = this.deps.now();
+    const cardGroupId = `cg_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const cardSnapshotJson = JSON.stringify(built.baseCard);
+    const buttons: ConnectorOutboundCallbackButton[] = [];
+
+    this.deps.connection.withImmediate(() => {
+      const insertStmt = this.deps.connection.raw.prepare(
+        `INSERT INTO bot_channel_card_actions (
+          token, card_group_id, connection_id, context_session_id, chat_id, chat_type,
+          anchor_message_id, action_id, label, intent_json, card_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const action of built.actions.slice(0, 6)) {
+        const label = action.label.trim();
+        if (!label) continue;
+        const token = `act_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+        insertStmt.run(
+          token,
+          cardGroupId,
+          args.ctxRow.connection_id,
+          args.ctxRow.context_session_id,
+          args.ctxRow.chat_id,
+          args.ctxRow.chat_type || 'p2p',
+          args.ctxRow.last_inbound_message_id ?? null,
+          action.id,
+          label,
+          JSON.stringify(action.intent),
+          cardSnapshotJson,
+          now
+        );
+        buttons.push({
+          token,
+          label,
+          ...(action.tone ? { tone: action.tone } : {}),
+        });
+      }
+      // Keep card-action table bounded per connection.
+      const countRow = this.deps.connection.raw
+        .prepare(`SELECT COUNT(*) AS cnt FROM bot_channel_card_actions WHERE connection_id = ?`)
+        .get(args.ctxRow.connection_id) as { cnt: number };
+      if (countRow.cnt > CARD_ACTIONS_RETENTION_PER_CONNECTION + 100) {
+        this.deps.connection.raw
+          .prepare(
+            `DELETE FROM bot_channel_card_actions
+             WHERE connection_id = ? AND token NOT IN (
+               SELECT token FROM bot_channel_card_actions
+               WHERE connection_id = ?
+               ORDER BY created_at DESC
+               LIMIT ?
+             )`
+          )
+          .run(
+            args.ctxRow.connection_id,
+            args.ctxRow.connection_id,
+            CARD_ACTIONS_RETENTION_PER_CONNECTION
+          );
+      }
+    });
+
+    if (buttons.length === 0) {
+      return built.baseCard;
+    }
+    return {
+      ...built.baseCard,
+      buttons,
+    };
+  }
+
+  private async handleCardAction(
+    connectionId: string,
+    action: ExternalCardActionEvent
+  ): Promise<ExternalCardActionResponse> {
+    const connRow = this.getRow(connectionId);
+    if (!connRow || !connRow.enabled) {
+      return { toast: { type: 'warning', content: '当前连接已暂停，无法执行该操作。' } };
+    }
+    const configParsed = BotConnectionConfigSchema.safeParse(JSON.parse(connRow.config_json));
+    if (!configParsed.success) {
+      return { toast: { type: 'error', content: '连接配置无效。' } };
+    }
+    const config = configParsed.data;
+
+    const actionRow = this.deps.connection.raw
+      .prepare(
+        `SELECT * FROM bot_channel_card_actions WHERE connection_id = ? AND token = ? LIMIT 1`
+      )
+      .get(connectionId, action.actionToken) as StoredCardActionRow | undefined;
+    if (!actionRow) {
+      return { toast: { type: 'warning', content: '该卡片按钮已失效，请重新发消息。' } };
+    }
+
+    const identity = this.deps.connection.raw
+      .prepare(
+        `SELECT * FROM bot_connector_identities
+         WHERE connection_id = ? AND external_user_id = ? AND (tenant_key = ? OR tenant_key = '')
+         ORDER BY bound_at DESC
+         LIMIT 1`
+      )
+      .get(connectionId, action.operatorId, action.tenantKey) as StoredIdentityRow | undefined;
+
+    const ownerUserId = connRow.owner_user_id || this.deps.userId;
+    const isOwner = Boolean(identity && identity.lody_user_id === ownerUserId);
+    const isAuthorizedGroup =
+      actionRow.chat_type === 'group' && config.channel.allowedGroupIds.includes(actionRow.chat_id);
+    if (!isOwner && !isAuthorizedGroup) {
+      return { toast: { type: 'warning', content: '当前没有操作该卡片的权限。' } };
+    }
+
+    const resolvedRow = this.deps.connection.raw
+      .prepare(
+        `SELECT resolved_action_label FROM bot_channel_card_actions
+         WHERE card_group_id = ? AND resolved_at IS NOT NULL
+         LIMIT 1`
+      )
+      .get(actionRow.card_group_id) as { resolved_action_label: string | null } | undefined;
+    if (resolvedRow) {
+      return {
+        toast: {
+          type: 'info',
+          content: resolvedRow.resolved_action_label
+            ? `已完成操作：${resolvedRow.resolved_action_label}`
+            : '该卡片已完成操作。',
+        },
+      };
+    }
+
+    let intentParsed: ReturnType<typeof BotActionIntentSchema.safeParse>;
+    try {
+      intentParsed = BotActionIntentSchema.safeParse(JSON.parse(actionRow.intent_json));
+    } catch {
+      return { toast: { type: 'error', content: '卡片操作数据异常。' } };
+    }
+    if (!intentParsed.success) {
+      return { toast: { type: 'error', content: '卡片操作格式不支持。' } };
+    }
+    const intent = intentParsed.data;
+    if (intent.kind === 'client_command') {
+      return {
+        toast: {
+          type: 'info',
+          content: '该操作需要桌面端确认，请在 Lody 中打开卡片完成。',
+        },
+      };
+    }
+
+    const ctxRow = this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_channel_contexts WHERE context_session_id = ?`)
+      .get(actionRow.context_session_id) as StoredChannelContextRow | undefined;
+    if (!ctxRow) {
+      return { toast: { type: 'warning', content: '关联的 Bot 对话已不存在。' } };
+    }
+
+    const botId = (connRow.bot_id as BotId | null) ?? (ctxRow.bot_id as BotId | null) ?? null;
+    const botDoc = botId
+      ? await readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId)
+      : null;
+    const primarySessionId =
+      botDoc?.activeSessionId ??
+      (ctxRow.primary_session_id as SessionId) ??
+      (connRow.bot_session_id as SessionId);
+    const primaryRecord = await this.deps.manager.repo
+      .getDocMeta(getSessionRoomId(primarySessionId))
+      .catch(() => undefined);
+    const primaryMeta = primaryRecord?.meta as SessionMeta | undefined;
+    if (
+      !primaryRecord ||
+      !primaryMeta ||
+      isLoroRepoDocDeleted(primaryRecord) ||
+      primaryMeta.isArchived
+    ) {
+      return {
+        toast: { type: 'warning', content: '当前 Bot 主对话已归档，请先在 Lody 中开启对话。' },
+      };
+    }
+    if (primaryMeta.collaborationStopped) {
+      return {
+        toast: { type: 'warning', content: '当前 Bot 已暂停执行，请在 Lody 中恢复后再试。' },
+      };
+    }
+    const cliType = primaryMeta.cliType;
+    const agentType = primaryMeta.agentType;
+    if (!cliType || !agentType) {
+      return { toast: { type: 'warning', content: 'Bot 尚未配置可用的 Agent 运行时。' } };
+    }
+
+    const contextSessionId = ctxRow.context_session_id as SessionId;
+    const contextRecord = await this.deps.manager.repo
+      .getDocMeta(getSessionRoomId(contextSessionId))
+      .catch(() => undefined);
+    const contextMeta = contextRecord?.meta as SessionMeta | undefined;
+    if (!contextRecord || !contextMeta || isLoroRepoDocDeleted(contextRecord)) {
+      return { toast: { type: 'warning', content: '关联的渠道对话上下文已不存在。' } };
+    }
+
+    const now = this.deps.now();
+    const claimed = this.deps.connection.withImmediate(() => {
+      const res = this.deps.connection.raw
+        .prepare(
+          `UPDATE bot_channel_card_actions
+           SET resolved_at = ?, resolved_by_external_user_id = ?, resolved_action_label = ?
+           WHERE card_group_id = ? AND resolved_at IS NULL`
+        )
+        .run(now, action.operatorId, actionRow.label, actionRow.card_group_id);
+      return res.changes > 0;
+    });
+    if (!claimed) {
+      return { toast: { type: 'info', content: '该卡片已处理。' } };
+    }
+
+    const actionPromptText =
+      intent.kind === 'bot_prompt'
+        ? `[用户点击了卡片按钮「${actionRow.label}」]\n${intent.prompt}`
+        : `[用户点击了卡片按钮「${actionRow.label}」，请向会话 ${intent.sessionId} 发送以下指令]\n${intent.prompt}`;
+    const anchorMessageId =
+      action.messageId?.trim() ||
+      actionRow.anchor_message_id?.trim() ||
+      ctxRow.last_inbound_message_id?.trim() ||
+      `card_${actionRow.token}`;
+
+    const syntheticMessage: ExternalConversationMessage = {
+      ref: {
+        pluginId: ctxRow.plugin_id as ConnectorPluginId,
+        connectionId,
+        conversationKey: ctxRow.conversation_key,
+        tenantKey: action.tenantKey || ctxRow.tenant_key,
+        chatId: ctxRow.chat_id,
+        chatType: ctxRow.chat_type === 'group' ? 'group' : 'p2p',
+        ...(ctxRow.thread_id ? { threadId: ctxRow.thread_id } : {}),
+        senderId: action.operatorId,
+        messageId: anchorMessageId,
+      },
+      ...(action.eventId ? { eventId: action.eventId } : {}),
+      occurredAt: action.occurredAt || now,
+      text: actionPromptText,
+      messageType: 'card_action',
+    };
+
+    const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
+    const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
+    const historyCount = await primaryBackend.readHistoryCount();
+    const recentRows = await primaryBackend.readHistoryDirectory(
+      Math.max(0, historyCount - 12),
+      historyCount
+    );
+    const defaults = resolveTurnDispatchDefaultsFromHistory(
+      recentRows.flatMap((entry) =>
+        entry.scalars?.role === 'user'
+          ? [
+              {
+                role: 'user' as const,
+                inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+              },
+            ]
+          : []
+      ),
+      primaryMeta
+    );
+
+    const prompt = formatBotChannelMessagePrompt({
+      message: syntheticMessage,
+      verifiedOwner: isOwner,
+    });
+    const userTurnId = randomUUID();
+    const workItemId =
+      ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
+    const acpSessionConfig = {
+      ...normalizeSessionTurnInputConfig(defaults),
+      prompt,
+      inputBlocks: [{ type: 'text' as const, text: prompt }],
+      cliType,
+      agentType,
+      ...(contextMeta.acpSessionId ? { resume: contextMeta.acpSessionId } : {}),
+    };
+    const e2eeIntent = this.deps.manager.isEncryptedWorkspace()
+      ? await this.deps.manager.signMachineInput({
+          sessionId: contextSessionId,
+          targetMachineId: this.deps.machineId,
+          userTurnId,
+          inputConfig: acpSessionConfig,
+        })
+      : undefined;
+
+    const effectiveBotId = botId ?? (await this.deps.resolveBotIdForSession(primarySessionId));
+    const providerLabel = this.pluginDisplayName(ctxRow.plugin_id);
+    await this.upsertChannelWorkItem({
+      botId: effectiveBotId,
+      primarySessionId,
+      workItemId,
+      updater: (existing) => ({
+        id: workItemId,
+        ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+        title: ctxRow.title,
+        stage: 'working',
+        origin: 'channel',
+        pluginId: ctxRow.plugin_id as ConnectorPluginId,
+        contextSessionId,
+        summary: summarizeLine(`卡片操作：${actionRow.label}`, 240),
+        progressNote: `Processing ${providerLabel} card action…`,
+        mode: existing?.mode ?? 'delegated',
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      }),
+    });
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `UPDATE bot_channel_contexts
+           SET primary_session_id = ?,
+               last_inbound_message_id = ?,
+               last_inbound_user_turn_id = ?,
+               work_item_id = ?,
+               turn_count = turn_count + 1,
+               last_used_at = ?
+           WHERE connection_id = ? AND conversation_key = ?`
+        )
+        .run(
+          primarySessionId,
+          anchorMessageId,
+          userTurnId,
+          workItemId,
+          now,
+          connectionId,
+          ctxRow.conversation_key
+        );
+      this.deps.connection.raw
+        .prepare(
+          `INSERT OR REPLACE INTO bot_channel_inbound_turns (
+            context_session_id, user_turn_id, message_id, thread_id, created_at
+          ) VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(contextSessionId, userTurnId, anchorMessageId, ctxRow.thread_id ?? null, now);
+    });
+
+    const contextDoc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
+    await contextDoc.pushMessageQueue({
+      task: prompt,
+      userId: ownerUserId,
+      userTurnId,
+      operationId: `channel-card:${connectionId}:${actionRow.token}`,
+      timestamp: new Date(now).toISOString(),
+      isEditing: false,
+      editingStartedAt: undefined,
+      project: contextMeta.project,
+      acpSessionConfig,
+      e2eeIntent,
+    });
+    await this.deps.signalQueue(contextDoc, contextMeta);
+    this.deps.enqueueSessionCheck?.(contextSessionId);
+
+    let updatedCard: ConnectorOutboundRichCard | undefined;
+    try {
+      const storedCard = JSON.parse(actionRow.card_json) as ConnectorOutboundRichCard;
+      updatedCard = {
+        ...storedCard,
+        buttons: undefined,
+        footer: `✅ 已选择：${actionRow.label}`,
+      };
+    } catch {
+      updatedCard = undefined;
+    }
+
+    return {
+      toast: {
+        type: 'success',
+        content: `已选择：${actionRow.label}`,
+      },
+      ...(updatedCard ? { updatedCard } : {}),
+    };
   }
 
   /**
@@ -2236,6 +2677,7 @@ export class BotConnectionRuntime {
     messageId: string;
     body: string;
     card?: BotProactiveCardSpec;
+    actions?: readonly BotActionSpec[];
   }): Promise<boolean> {
     if (this.disposed) return false;
     const ctxRow = this.deps.connection.raw
@@ -2245,7 +2687,6 @@ export class BotConnectionRuntime {
 
     const replyText = formatBotMessageText(args.body, args.card);
     if (!replyText) return false;
-    const replyCard = buildOutboundCardFromBotSpec(args.body, args.card);
 
     const deliveryKey = `msg:${args.messageId}`;
     const now = this.deps.now();
@@ -2260,6 +2701,13 @@ export class BotConnectionRuntime {
       return res.changes > 0;
     });
     if (!claimed) return false;
+
+    const replyCard = this.registerInteractiveCardActions({
+      ctxRow,
+      body: args.body,
+      card: args.card,
+      actions: args.actions,
+    });
 
     const candidateTurnIds: string[] = [];
     if (args.turnId?.trim()) {
@@ -2355,13 +2803,26 @@ export class BotConnectionRuntime {
         .map((m) => formatBotMessageText(m.body, m.card))
         .filter(Boolean);
       replyText = unsentParts.join('\n\n').trim();
-      if (unsentMessages.length === 1 && unsentMessages[0]?.card) {
-        replyCard = buildOutboundCardFromBotSpec(unsentMessages[0].body, unsentMessages[0].card);
+      if (
+        unsentMessages.length === 1 &&
+        (unsentMessages[0]?.card || unsentMessages[0]?.actions?.length)
+      ) {
+        replyCard = this.registerInteractiveCardActions({
+          ctxRow,
+          body: unsentMessages[0].body,
+          card: unsentMessages[0].card,
+          actions: unsentMessages[0].actions,
+        });
       }
     } else {
       replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-      if (extracted.card) {
-        replyCard = buildOutboundCardFromBotSpec(extracted.body, extracted.card);
+      if (extracted.card || extracted.actions?.length) {
+        replyCard = this.registerInteractiveCardActions({
+          ctxRow,
+          body: extracted.body,
+          card: extracted.card,
+          actions: extracted.actions,
+        });
       }
       // Safety net for weaker models that delegate via lody_session_create / lody_session_chat
       // and end their turn without calling lody_bot_send_message or emitting fallback text.

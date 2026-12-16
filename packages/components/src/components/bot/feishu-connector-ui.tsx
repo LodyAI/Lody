@@ -1070,7 +1070,8 @@ export function FeishuConnectForm({
                 'bot.triggers.feishu.setupStep2',
                 'Under Events & Callbacks, choose WebSocket long-connection (no public IP needed) and subscribe to'
               )}{' '}
-              <code {...stylex.props(styles.guideCode)}>im.message.receive_v1</code>.
+              <code {...stylex.props(styles.guideCode)}>im.message.receive_v1</code>,{' '}
+              <code {...stylex.props(styles.guideCode)}>card.action.trigger</code>.
             </span>
             <span>
               3.{' '}

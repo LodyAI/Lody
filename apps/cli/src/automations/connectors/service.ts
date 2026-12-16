@@ -17,6 +17,7 @@ import {
   normalizeSessionTurnInputConfig,
   schedulePolicyTriggerId,
   selectPrunableTriggerWorkItemIds,
+  type BotActionSpec,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -2311,8 +2312,14 @@ export class BotTriggerService {
   ): Promise<{
     body: string;
     card?: BotProactiveCardSpec;
+    actions?: BotActionSpec[];
     hasStandaloneActions: boolean;
-    botMessages: Array<{ id: string; body: string; card?: BotProactiveCardSpec }>;
+    botMessages: Array<{
+      id: string;
+      body: string;
+      card?: BotProactiveCardSpec;
+      actions?: BotActionSpec[];
+    }>;
     dispatchedWork: boolean;
   }> {
     try {
@@ -2326,9 +2333,15 @@ export class BotTriggerService {
       }
 
       const botBodies: string[] = [];
-      const botMessages: Array<{ id: string; body: string; card?: BotProactiveCardSpec }> = [];
+      const botMessages: Array<{
+        id: string;
+        body: string;
+        card?: BotProactiveCardSpec;
+        actions?: BotActionSpec[];
+      }> = [];
       const fallbackTexts: string[] = [];
       let card: BotProactiveCardSpec | undefined;
+      let standaloneActions: BotActionSpec[] | undefined;
       let hasStandaloneActions = false;
       let dispatchedWork = false;
 
@@ -2349,15 +2362,19 @@ export class BotTriggerService {
               card = candidateCard;
             }
           }
-          if (itemId && (itemBody || itemCard)) {
+          let itemActions: BotActionSpec[] | undefined;
+          if (Array.isArray(rec.actions) && rec.actions.length > 0) {
+            itemActions = rec.actions as BotActionSpec[];
+            standaloneActions = itemActions;
+            hasStandaloneActions = true;
+          }
+          if (itemId && (itemBody || itemCard || itemActions?.length)) {
             botMessages.push({
               id: itemId,
               body: itemBody,
               ...(itemCard ? { card: itemCard } : {}),
+              ...(itemActions?.length ? { actions: itemActions } : {}),
             });
-          }
-          if (Array.isArray(rec.actions) && rec.actions.length > 0) {
-            hasStandaloneActions = true;
           }
         } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
           fallbackTexts.push(rec.text.trim());
@@ -2378,6 +2395,7 @@ export class BotTriggerService {
       return {
         body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
         ...(card ? { card } : {}),
+        ...(standaloneActions?.length ? { actions: standaloneActions } : {}),
         hasStandaloneActions,
         botMessages,
         dispatchedWork,

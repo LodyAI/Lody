@@ -5,6 +5,7 @@ import type {
   ExternalConversationMessage,
 } from '@lody/shared';
 import {
+  buildFeishuCardJson2Payloads,
   FeishuApiClient,
   FeishuWsClient,
   type FeishuDomain,
@@ -17,6 +18,7 @@ import type {
   ConnectorHostContext,
   ConnectorMessenger,
   ConnectorPluginRuntime,
+  ExternalCardActionEvent,
 } from './types';
 
 export const FeishuConnectionSettingsSchema = z.object({
@@ -176,6 +178,92 @@ export function parseFeishuInboundMessage(args: {
   };
 }
 
+export function parseFeishuCardActionEvent(args: {
+  connectionId: string;
+  envelope: Record<string, unknown>;
+  now?: () => number;
+}): ExternalCardActionEvent | null {
+  const raw = args.envelope as {
+    header?: {
+      event_id?: string;
+      event_type?: string;
+      create_time?: string;
+      tenant_key?: string;
+    };
+    event?: {
+      operator?: {
+        open_id?: string;
+        user_id?: string;
+        tenant_key?: string;
+      };
+      action?: {
+        value?: Record<string, unknown>;
+        tag?: string;
+      };
+      context?: {
+        open_message_id?: string;
+        open_chat_id?: string;
+      };
+    };
+    // Legacy card callback shape fallback:
+    open_id?: string;
+    tenant_key?: string;
+    open_message_id?: string;
+    open_chat_id?: string;
+    action?: {
+      value?: Record<string, unknown>;
+    };
+  };
+
+  const eventType = raw.header?.event_type;
+  const isSchema2Callback = eventType === 'card.action.trigger';
+  const actionValue = isSchema2Callback ? raw.event?.action?.value : raw.action?.value;
+  if (!isSchema2Callback && (!actionValue || typeof actionValue !== 'object')) {
+    return null;
+  }
+
+  const tokenRaw = actionValue?.lodyCardActionToken;
+  const actionToken = typeof tokenRaw === 'string' ? tokenRaw.trim() : '';
+  if (!actionToken) return null;
+
+  const operatorId = (
+    (isSchema2Callback ? raw.event?.operator?.open_id : raw.open_id) ?? ''
+  ).trim();
+  if (!operatorId) return null;
+
+  const tenantKey = (
+    raw.header?.tenant_key ??
+    raw.event?.operator?.tenant_key ??
+    raw.tenant_key ??
+    ''
+  ).trim();
+  const messageId = (
+    (isSchema2Callback ? raw.event?.context?.open_message_id : raw.open_message_id) ?? ''
+  ).trim();
+  const chatId = (
+    (isSchema2Callback ? raw.event?.context?.open_chat_id : raw.open_chat_id) ?? ''
+  ).trim();
+  const createTimeNum = Number(raw.header?.create_time);
+  const occurredAt =
+    Number.isFinite(createTimeNum) && createTimeNum > 0
+      ? createTimeNum > 1e15
+        ? Math.floor(createTimeNum / 1_000)
+        : createTimeNum
+      : (args.now ?? Date.now)();
+
+  return {
+    pluginId: 'feishu',
+    connectionId: args.connectionId,
+    ...(raw.header?.event_id ? { eventId: raw.header.event_id } : {}),
+    tenantKey,
+    operatorId,
+    ...(messageId ? { messageId } : {}),
+    ...(chatId ? { chatId } : {}),
+    actionToken,
+    occurredAt,
+  };
+}
+
 export function createFeishuConnectorPlugin(options?: {
   createWebSocket?: FeishuWsFactory;
   now?: () => number;
@@ -298,6 +386,33 @@ export function createFeishuConnectorPlugin(options?: {
         now: options?.now,
         onStatusChange: args.onStatusChange,
         onEvent: async (envelope) => {
+          const cardAction = parseFeishuCardActionEvent({
+            connectionId: args.connectionId,
+            envelope,
+            now: options?.now,
+          });
+          if (cardAction) {
+            const response = await args.onInput({ kind: 'card_action', action: cardAction });
+            if (!response) return;
+            const callbackPayload: Record<string, unknown> = {};
+            if (response.toast) {
+              callbackPayload.toast = {
+                type: response.toast.type,
+                content: response.toast.content,
+              };
+            }
+            if (response.updatedCard) {
+              const built = buildFeishuCardJson2Payloads(response.updatedCard)[0];
+              if (built) {
+                callbackPayload.card = {
+                  type: 'raw',
+                  data: built.payload,
+                };
+              }
+            }
+            return callbackPayload;
+          }
+
           const parsed = parseFeishuInboundMessage({
             connectionId: args.connectionId,
             config: args.config,
@@ -305,8 +420,9 @@ export function createFeishuConnectorPlugin(options?: {
             envelope,
             now: options?.now,
           });
-          if (!parsed) return;
+          if (!parsed) return undefined;
           await args.onInput({ kind: 'conversation', message: parsed });
+          return undefined;
         },
       });
 

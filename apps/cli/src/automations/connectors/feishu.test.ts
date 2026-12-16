@@ -10,7 +10,11 @@ import {
   splitFeishuTextChunks,
   type FeishuWsSocketLike,
 } from './feishu-client';
-import { createFeishuConnectorPlugin, parseFeishuInboundMessage } from './feishu';
+import {
+  createFeishuConnectorPlugin,
+  parseFeishuCardActionEvent,
+  parseFeishuInboundMessage,
+} from './feishu';
 import {
   decodePbbp2Frame,
   encodePbbp2Frame,
@@ -882,5 +886,207 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       expect(chunk.endsWith('\n```')).toBe(true);
     }
     expect(buildFeishuCardJson2Payloads({ markdown: '   ' })).toEqual([]);
+  });
+
+  it('renders interactive callback buttons in Card JSON 2.0 and ACKs pbbp2 card.action.trigger with base64 toast + updated card', async () => {
+    const built = buildFeishuCardJson2Payloads({
+      title: '卡片样式测试',
+      tone: 'warning',
+      markdown: '请选择下一步操作。',
+      buttons: [
+        { token: 'act_confirm_1', label: '立即执行', tone: 'primary' },
+        { token: 'act_cancel_2', label: '驳回', tone: 'danger' },
+        { token: 'act_done_3', label: '已禁用', tone: 'default', disabled: true },
+      ],
+    });
+    expect(built).toHaveLength(1);
+    const bodyElements = (built[0]!.payload.body as { elements: Array<Record<string, unknown>> })
+      .elements;
+    expect(bodyElements).toEqual([
+      { tag: 'markdown', content: '请选择下一步操作。' },
+      { tag: 'hr' },
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '立即执行' },
+        type: 'primary',
+        size: 'small',
+        width: 'default',
+        behaviors: [{ type: 'callback', value: { lodyCardActionToken: 'act_confirm_1' } }],
+      },
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '驳回' },
+        type: 'danger',
+        size: 'small',
+        width: 'default',
+        behaviors: [{ type: 'callback', value: { lodyCardActionToken: 'act_cancel_2' } }],
+      },
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '已禁用' },
+        type: 'default',
+        size: 'small',
+        width: 'default',
+        disabled: true,
+      },
+    ]);
+
+    // End-to-end Feishu plugin WebSocket handling for a `type: "card"` `card.action.trigger` frame.
+    const sockets: FakeWsSocket[] = [];
+    let resolveConnected!: () => void;
+    const connectedReady = new Promise<void>((resolve) => {
+      resolveConnected = resolve;
+    });
+    let resolveAckSent!: () => void;
+    const ackSentReady = new Promise<void>((resolve) => {
+      resolveAckSent = resolve;
+    });
+    const plugin = createFeishuConnectorPlugin({
+      now: () => 1_700_000_000_000,
+      createWebSocket: () => {
+        const sock = new FakeWsSocket();
+        const origSend = sock.send.bind(sock);
+        sock.send = (data, cb) => {
+          origSend(data, cb);
+          resolveAckSent();
+        };
+        sockets.push(sock);
+        queueMicrotask(() => sock.simulateOpen());
+        return sock;
+      },
+    });
+    const receivedInputs: unknown[] = [];
+    const handle = await plugin.startConnection!({
+      connectionId: 'conn_feishu_cb',
+      config: {
+        pluginId: 'feishu',
+        settings: { appId: 'cli_cb_1', domain: 'feishu' },
+        channel: {
+          enableDm: true,
+          enableGroupAt: true,
+          replyToMessage: true,
+          accessPolicy: 'owner_only',
+          allowedGroupIds: [],
+        },
+      },
+      secrets: { appSecret: 'sec_cb_1' },
+      knownRemoteBot: { name: 'Chief', id: 'ou_bot_cb' },
+      ctx: {
+        workspaceId: 'ws-1',
+        machineId: 'm-1',
+        userId: 'u-1',
+        resolveCredential: async () => null,
+        invalidateCredential: () => {},
+        listWorkspaceHints: async () => ({ suggestedRepos: [] }),
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url === 'https://open.feishu.cn/callback/ws/endpoint') {
+            return new Response(
+              JSON.stringify({
+                code: 0,
+                data: {
+                  URL: 'wss://msg-frontier.feishu.cn/ws/v2?device_id=d1&service_id=44',
+                  ClientConfig: { PingInterval: 120, ReconnectCount: 1, ReconnectInterval: 15 },
+                },
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response('not found', { status: 404 });
+        },
+      },
+      onStatusChange: (status) => {
+        if (status.state === 'connected') resolveConnected();
+      },
+      onInput: async (input) => {
+        receivedInputs.push(input);
+        if (input.kind === 'card_action') {
+          return {
+            toast: { type: 'success', content: '已选择：立即执行' },
+            updatedCard: {
+              title: '卡片样式测试',
+              tone: 'warning',
+              markdown: '请选择下一步操作。',
+              footer: '✅ 已选择：立即执行',
+            },
+          };
+        }
+      },
+    });
+
+    await connectedReady;
+    const sock = sockets[0]!;
+    const cardEventEnvelope = {
+      schema: '2.0',
+      header: {
+        event_id: 'evt_card_1',
+        event_type: 'card.action.trigger',
+        create_time: '1700000000123000',
+        tenant_key: 't_cb',
+      },
+      event: {
+        operator: { open_id: 'ou_owner_cb', tenant_key: 't_cb' },
+        action: { tag: 'button', value: { lodyCardActionToken: 'act_confirm_1' } },
+        context: { open_message_id: 'om_card_msg_1', open_chat_id: 'oc_dm_1' },
+      },
+    };
+    expect(
+      parseFeishuCardActionEvent({
+        connectionId: 'conn_feishu_cb',
+        envelope: cardEventEnvelope,
+      })
+    ).toEqual({
+      pluginId: 'feishu',
+      connectionId: 'conn_feishu_cb',
+      eventId: 'evt_card_1',
+      tenantKey: 't_cb',
+      operatorId: 'ou_owner_cb',
+      messageId: 'om_card_msg_1',
+      chatId: 'oc_dm_1',
+      actionToken: 'act_confirm_1',
+      occurredAt: 1700000000123,
+    });
+
+    sock.emit(
+      'message',
+      encodePbbp2Frame({
+        seqId: 9n,
+        logId: 99n,
+        service: 44,
+        method: Pbbp2FrameType.data,
+        headers: [
+          { key: Pbbp2HeaderKey.type, value: Pbbp2MessageType.card },
+          { key: Pbbp2HeaderKey.message_id, value: 'mid_card_1' },
+          { key: Pbbp2HeaderKey.sum, value: '1' },
+          { key: Pbbp2HeaderKey.seq, value: '0' },
+        ],
+        payload: new TextEncoder().encode(JSON.stringify(cardEventEnvelope)),
+      })
+    );
+    await ackSentReady;
+
+    expect(receivedInputs).toHaveLength(1);
+    expect(sock.sentFrames).toHaveLength(1);
+    const ackFrame = decodePbbp2Frame(sock.sentFrames[0]!);
+    const ackJson = JSON.parse(new TextDecoder().decode(ackFrame.payload)) as {
+      code: number;
+      data?: string;
+    };
+    expect(ackJson.code).toBe(200);
+    expect(typeof ackJson.data).toBe('string');
+    const decodedResp = JSON.parse(Buffer.from(ackJson.data!, 'base64').toString('utf8')) as {
+      toast?: { type: string; content: string };
+      card?: { type: string; data: { schema: string; body: { elements: unknown[] } } };
+    };
+    expect(decodedResp.toast).toEqual({ type: 'success', content: '已选择：立即执行' });
+    expect(decodedResp.card?.type).toBe('raw');
+    expect(decodedResp.card?.data.schema).toBe('2.0');
+    expect(decodedResp.card?.data.body.elements).toContainEqual({
+      tag: 'markdown',
+      text_size: 'notation',
+      content: '✅ 已选择：立即执行',
+    });
+
+    handle.dispose();
   });
 });

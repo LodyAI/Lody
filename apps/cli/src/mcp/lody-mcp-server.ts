@@ -7207,6 +7207,7 @@ export function buildSessionToolServer(
               messageId: messageId!,
               body: output.markdown ?? '',
               ...(normalizedCard ? { card: normalizedCard } : {}),
+              ...(normalizedActions?.length ? { actions: normalizedActions } : {}),
             })
             .catch(() => {});
         }
