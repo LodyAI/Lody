@@ -157,6 +157,7 @@ const readOwned = (
 export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, Output>(options: {
   workspaceId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   client: LoroStreamsJsonStreamClient;
   acceptResponse: (
     prepared: E2eePreparedDispatch,
@@ -170,7 +171,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
   admit?: () => Promise<void>;
 }) {
   const scope = yield* Effect.scope;
-  const responseStream = e2eeRpcResponseStream(options.workspaceId, options.requesterDevice);
+  const responseStream = e2eeRpcResponseStream(options.workspaceId, options.requesterDeviceId);
   const pending = new Map<
     string,
     {
@@ -286,6 +287,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
         if (
           closed ||
           prepared.requesterDevice !== options.requesterDevice ||
+          prepared.requesterDeviceId !== options.requesterDeviceId ||
           pending.size >= 128 ||
           pending.has(prepared.requestId)
         )
@@ -336,6 +338,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
 export const makeEncryptedStreamsRpc = (options: {
   workspaceId: string;
   requesterDevice: string;
+  requesterDeviceId: string;
   client: LoroStreamsJsonStreamClient;
   acceptResponse: (
     prepared: E2eePreparedDispatch,

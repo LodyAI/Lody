@@ -162,6 +162,7 @@ try {
     makeEncryptedStreamsRpc({
       workspaceId: f.workspaceId,
       requesterDevice: Buffer.from(f.ledger.owner.publicKey.toBytes()).toString('hex'),
+      requesterDeviceId: Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex'),
       client: streamClient('encrypted', false),
       acceptResponse: (original, input, frame) =>
         Effect.runPromise(f.sender.acceptResponse(original.targetMachineId, input, frame)),

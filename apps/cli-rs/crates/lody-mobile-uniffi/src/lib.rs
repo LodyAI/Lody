@@ -428,6 +428,16 @@ pub fn create_mobile_lody_client(
 pub fn open_mobile_lody_client_production(
     config: MobileProductionConfig,
 ) -> Result<Arc<MobileLodyClient>, MobileClientError> {
+    open_mobile_lody_client_with_ca(config, None)
+}
+
+/// Rust hosts can provide the same PEM bundle used for Streams to the auth,
+/// control and RPC clients. Apple's platform verifier ignores SSL_CERT_FILE.
+/// Native UniFFI callers retain platform trust and the original config ABI.
+pub fn open_mobile_lody_client_with_ca(
+    config: MobileProductionConfig,
+    custom_ca_bundle_path: Option<PathBuf>,
+) -> Result<Arc<MobileLodyClient>, MobileClientError> {
     ensure_rustls_crypto_provider();
     if config.base_data_dir.trim().is_empty() {
         return Err(MobileClientError::invalid_input(
@@ -526,7 +536,10 @@ pub fn open_mobile_lody_client_production(
             iroh_relays: None,
             capabilities,
         },
-        network: BackendNetworkPolicy::default(),
+        network: BackendNetworkPolicy {
+            custom_ca_bundle_path,
+            ..Default::default()
+        },
     };
     profile.validate()?;
     let user_id = config

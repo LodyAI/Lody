@@ -195,6 +195,7 @@ export async function startFakeE2eeCloud(options: {
   enableStreamsWebSocket?: boolean;
   now?: () => number;
   resolveGatewayBaseUrl?: (req: IncomingMessage) => string | undefined;
+  verifyConvexToken?: (token: string) => boolean;
   isAuthorizedAccount?: (accountId: string, req?: IncomingMessage) => boolean;
   isValidCliToken?: (token: string, workspaceId?: string) => { userId: string } | null;
   allocateWorkspaceId?: (input: E2eeWorkspaceCreateRequest) => string;
@@ -615,6 +616,7 @@ export async function startFakeE2eeCloud(options: {
     hooks: {
       now,
       resolveGatewayBaseUrl: options.resolveGatewayBaseUrl,
+      verifyConvexToken: options.verifyConvexToken,
       websocket: (req, frame) => {
         const url = new URL(req.url ?? '/', baseUrl);
         if (frame === undefined) {

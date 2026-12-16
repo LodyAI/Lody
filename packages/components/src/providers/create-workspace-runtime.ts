@@ -371,6 +371,7 @@ type RuntimeDeps = {
   waitForContentAdmission?: (signal: AbortSignal) => Promise<void>;
   e2ee?: WorkspaceE2eeTransport;
   e2eeLocalIdentity?: E2eeLocalDataIdentity;
+  e2eeDeviceId?: string;
   /** Cancels an initialization retired by the provider before publication. */
   signal?: AbortSignal;
   accountId?: string | null;
@@ -2542,7 +2543,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       return;
     }
     const requesterDevice = deps.e2eeLocalIdentity?.signingPublicKey;
-    if (!requesterDevice || !/^[0-9a-f]{64}$/.test(requesterDevice)) return;
+    const requesterDeviceId = deps.e2eeDeviceId;
+    if (
+      !requesterDevice ||
+      !/^[0-9a-f]{64}$/.test(requesterDevice) ||
+      !requesterDeviceId ||
+      !/^[0-9a-f]{64}$/.test(requesterDeviceId)
+    )
+      return;
     const generation = targetGeneration ?? webAttachGeneration;
     const isCurrent = () =>
       !disposePromise && Boolean(authToken) && generation === webAttachGeneration;
@@ -2552,7 +2560,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (!isCurrent()) return;
         const dispatch = getOrCreateEncryptedDispatch(createEncryptedDispatchLegacy);
         if (!isCurrent()) return;
-        await dispatch.warm(requesterDevice);
+        await dispatch.warm(requesterDevice, requesterDeviceId);
       } catch (error) {
         if (isCurrent()) {
           console.warn('Failed to pre-warm encrypted machine RPC channel', {

@@ -1330,16 +1330,36 @@ impl E2eeBackend for ConvexE2eeBackend {
             let cred = self
                 .resolve_required_credential(&inv.workspace_id, Some(&inv.genesis_hash))
                 .await?;
+            // The pairing runtime identifies the admission by its 32-byte record
+            // hash. Convex mailbox puts use the same 16-byte slot as key rounds.
+            let delivery = if let Some(d) = inv.delivery {
+                let routing = envelope_routing(&from_hex(&d.frame_hex)?).map_err(|e| {
+                    BackendError::Protocol(format!("invalid pairing envelope: {e}"))
+                })?;
+                if to_lower_hex(&routing.genesis) != inv.genesis_hash {
+                    return Err(BackendError::Protocol(
+                        "pairing envelope genesis mismatch".into(),
+                    ));
+                }
+                Some(CloudPublishDelivery {
+                    id: compute_epoch_delivery_id(
+                        &routing.genesis,
+                        routing.epoch,
+                        &routing.sender_device_id,
+                        &routing.recipient_device_id,
+                    )?,
+                    frame_hex: d.frame_hex,
+                })
+            } else {
+                None
+            };
             invitations.push(CloudPublishInvitation {
                 workspace_id: inv.workspace_id,
                 credential: cred.expose_secret().to_string(),
                 cli_token: cli_tok.as_ref().map(|t| t.expose_secret().to_string()),
                 genesis_hash: inv.genesis_hash,
                 admission_record_hex: inv.admission_record_hex,
-                delivery: inv.delivery.map(|d| CloudPublishDelivery {
-                    id: d.id,
-                    frame_hex: d.frame_hex,
-                }),
+                delivery,
             });
             redacted_creds.push(cred);
         }

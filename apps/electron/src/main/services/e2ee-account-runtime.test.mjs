@@ -1962,6 +1962,84 @@ void test('workspace-scoped cold identity IPC composes with isolated custody wit
   await ipc.close('workspace')
 })
 
+void test('every management command that publishes an epoch distributes it to remaining recipients', async () => {
+  const sender = Object.assign(new EventEmitter(), {
+    id: 19,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  let epoch = 0
+  // Per command: the native outcome and whether its run published a new epoch.
+  let next = { outcome: 'Committed', publishes: false }
+  const owner = {
+    accountId: 'acc1',
+    bootstrap: { deviceCredential: () => Effect.succeed('synthetic-credential') },
+    readers: new Map([['workspace', new Set([sender.id])]]),
+    host: {
+      status: () => Effect.sync(() => ({ epoch })),
+      manage: () =>
+        Effect.sync(() => {
+          if (next.publishes) epoch++
+          return next.outcome
+        })
+    }
+  }
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    '../ipc-service-deps': { getIpcServiceDeps: () => ({}) },
+    '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+    'electron-ipc-decorator': {
+      IpcMethod: () => (_target, _name, descriptor) => descriptor,
+      getIpcContext: () => ({ event: { sender } })
+    },
+    '../../platform': { isLocalPlatform: () => false },
+    '../../services/e2ee-bootstrap.mjs': {},
+    '../../services/e2ee-account-runtime': {
+      withDesktopE2eeAccount: (work) => Effect.runPromise(work(owner)),
+      runDesktopE2eeOperation: (_accountId, work) => Effect.runPromise(work),
+      peekDesktopE2eeReader: (_workspaceId, _reader, work) => Effect.runPromise(work(owner)),
+      desktopE2eeCloudClient: async () => ({ accountId: 'acc1', client: {} })
+    },
+    '../assert-sender': { assertProductWindowSender: () => {} }
+  })
+  const ipc = new E2eeIpc()
+  const rounds = []
+  ipc.refreshLedger = async (_workspaceId, options) => {
+    rounds.push(options.keyMode)
+  }
+  const run = async (publishes, call, outcome = 'Committed') => {
+    next = { outcome, publishes }
+    rounds.length = 0
+    await call()
+    return [...rounds]
+  }
+  const member = 'ab'.repeat(16)
+  const device = 'cd'.repeat(32)
+  assert.deepEqual(await run(true, () => ipc.updateKeys('workspace')), ['distribute'])
+  assert.deepEqual(await run(true, () => ipc.revokeDeviceAndRotate('workspace', device)), [
+    'distribute'
+  ])
+  assert.deepEqual(
+    await run(true, () => ipc.manage('workspace', { type: 'revokeCloudMachine', target: device })),
+    ['distribute']
+  )
+  // An explicit rotate whose epoch was already published still offers the round.
+  assert.deepEqual(await run(false, () => ipc.updateKeys('workspace')), ['distribute'])
+  // Membership/device commands publish no epoch themselves...
+  assert.deepEqual(await run(false, () => ipc.revokeDevice('workspace', device)), [])
+  assert.deepEqual(await run(false, () => ipc.removeMember('workspace', member)), [])
+  assert.deepEqual(await run(false, () => ipc.setMemberRole('workspace', member, 'admin')), [])
+  assert.deepEqual(await run(false, () => ipc.transferOwnership('workspace', member)), [])
+  // ...but each first finishes a rotation an interrupted command left pending.
+  assert.deepEqual(await run(true, () => ipc.removeMember('workspace', member)), ['distribute'])
+  assert.deepEqual(await run(true, () => ipc.revokeDevice('workspace', device)), ['distribute'])
+  // A lost CAS publishes nothing and reports the conflict without a round.
+  await assert.rejects(
+    run(false, () => ipc.updateKeys('workspace'), 'Conflict'),
+    /e2ee_management_conflict/
+  )
+  assert.deepEqual(rounds, [])
+})
+
 void test('real preload bridge admits only confirmed trusted reset IPC and archives native originals', async (t) => {
   const { api } = await nativeAccountFixture(t)
   const first = await createAccountWorkspace(api, 'workspace')

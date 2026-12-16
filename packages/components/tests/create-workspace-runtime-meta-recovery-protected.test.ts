@@ -1725,6 +1725,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         requestId: '11'.repeat(16),
         targetMachineId: 'remote-machine',
         requesterDevice: '22'.repeat(32),
+        requesterDeviceId: '45'.repeat(32),
         expiresAt: 123456,
         frameHex: 'synthetic-original-ciphertext',
       };
@@ -2065,6 +2066,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId: 'req-1',
           targetMachineId: 'machine-1',
           requesterDevice: 'dev-1',
+          requesterDeviceId: '45'.repeat(32),
           frameHex: '00',
         }),
         acceptDispatchResponse: async () => ({ type: 'accepted', requestId: 'req-1' }) as never,
@@ -2072,6 +2074,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId: 'req-1',
           targetMachineId: 'machine-1',
           requesterDevice: 'dev-1',
+          requesterDeviceId: '45'.repeat(32),
           frameHex: '00',
         }),
         acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
@@ -2204,6 +2207,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId: input.userTurnId === 'turn-1' ? requestId1 : requestId2,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId: '45'.repeat(32),
           frameHex,
         }),
         acceptDispatchResponse: async (_machineId, input) =>
@@ -2215,6 +2219,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId: requestId2,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId: '45'.repeat(32),
           frameHex,
         }),
         acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
@@ -2568,6 +2573,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
 
     const requesterDevice = '22'.repeat(32);
+    const requesterDeviceId = '45'.repeat(32);
     const requestId = 'aa'.repeat(16);
     const frameHex = 'cd'.repeat(150);
     const rpcTokenCalls: Array<{ rejectedToken?: string }> = [];
@@ -2681,6 +2687,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId,
           frameHex,
         }),
         acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
@@ -2688,6 +2695,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId,
           frameHex,
         }),
         acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
@@ -2699,6 +2707,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         genesisHash: '11'.repeat(32),
         signingPublicKey: requesterDevice,
       },
+      e2eeDeviceId: requesterDeviceId,
       workspaceSlug: 'workspace',
       workspaceId: 'workspace-1' as WorkspaceId,
       apiBaseUrl: 'https://api.example.test',
@@ -2725,7 +2734,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
 
       await vi.waitFor(() => expect(liveCalls).toHaveLength(1));
       expect(liveCalls[0]).toEqual({
-        streamId: `workspace-1:e2ee-rpc:res:${requesterDevice}`,
+        streamId: `workspace-1:e2ee-rpc:res:${requesterDeviceId}`,
         autoCreate: { contentType: 'application/json', ttlSeconds: 86400 },
       });
       expect(mocks.machineRpcConstructors.mock.calls).toEqual([]);
@@ -2813,6 +2822,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
 
     const requesterDevice = '33'.repeat(32);
+    const requesterDeviceId = '55'.repeat(32);
     const requestId = 'bb'.repeat(16);
     const frameHex = 'cd'.repeat(150);
     let rpcTokenAttempts = 0;
@@ -2893,6 +2903,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId,
           frameHex,
         }),
         acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
@@ -2900,6 +2911,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId,
           frameHex,
         }),
         acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
@@ -2911,6 +2923,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         genesisHash: '11'.repeat(32),
         signingPublicKey: requesterDevice,
       },
+      e2eeDeviceId: requesterDeviceId,
       workspaceSlug: 'workspace',
       workspaceId: 'workspace-1' as WorkspaceId,
       apiBaseUrl: 'https://api.example.test',
@@ -2929,7 +2942,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       failRpcToken = false;
       dispatchWindowEvent('online');
       await vi.waitFor(() =>
-        expect(liveCalls).toEqual([`workspace-1:e2ee-rpc:res:${requesterDevice}`])
+        expect(liveCalls).toEqual([`workspace-1:e2ee-rpc:res:${requesterDeviceId}`])
       );
       expect(rpcTokenAttempts).toBe(2);
 
@@ -2955,6 +2968,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
 
     const requesterDevice = '44'.repeat(32);
+    const requesterDeviceId = '66'.repeat(32);
     const requestId = 'cc'.repeat(16);
     const frameHex = 'cd'.repeat(150);
     let rpcTokenStarted!: () => void;
@@ -3015,6 +3029,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId,
           frameHex,
         }),
         acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
@@ -3022,6 +3037,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           requestId,
           targetMachineId: 'machine-1',
           requesterDevice,
+          requesterDeviceId,
           frameHex,
         }),
         acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
@@ -3033,6 +3049,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         genesisHash: '11'.repeat(32),
         signingPublicKey: requesterDevice,
       },
+      e2eeDeviceId: requesterDeviceId,
       workspaceSlug: 'workspace',
       workspaceId: 'workspace-1' as WorkspaceId,
       apiBaseUrl: 'https://api.example.test',

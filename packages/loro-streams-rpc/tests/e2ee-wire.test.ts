@@ -459,6 +459,7 @@ describe('encrypted streams 503 backoff and WAN timeout', () => {
             makeEncryptedStreamsChannel<{ tag: string }, string>({
               workspaceId: 'ws-1',
               requesterDevice: 'aa'.repeat(32),
+              requesterDeviceId: '45'.repeat(32),
               client,
               acceptResponse: async (_prepared, _input, frame) => `ok:${frame.slice(0, 4)}`,
             })
@@ -472,6 +473,7 @@ describe('encrypted streams 503 backoff and WAN timeout', () => {
             {
               requestId,
               requesterDevice: 'aa'.repeat(32),
+              requesterDeviceId: '45'.repeat(32),
               targetMachineId: 'machine-1',
               frameHex,
             } as never,

@@ -351,6 +351,89 @@ test(
         pending.request
       );
 
+      const sync = new WebSocket(`${server.wsOrigin}/api/1.0.0/sync`, {
+        ca: caPem,
+        headers: { authorization: `Bearer ${convexJwt}` },
+      });
+      try {
+        const frames = on(sync, 'message', { signal: AbortSignal.timeout(10000) });
+        const receive = async () => {
+          const { value } = await frames.next();
+          assert.ok(value);
+          return JSON.parse(value[0].toString());
+        };
+        const send = (frame: object) => sync.send(JSON.stringify(frame));
+        await once(sync, 'open', { signal: AbortSignal.timeout(5000) });
+        send({
+          type: 'Connect',
+          sessionId: randomUUID(),
+          connectionCount: 0,
+          lastCloseReason: null,
+        });
+        let version = { ts: 'AAAAAAAAAAA=', querySet: 0, identity: 0 };
+        const transition = async (identity: number, querySet: number) => {
+          const frame = await receive();
+          assert.equal(frame.type, 'Transition');
+          assert.deepEqual(frame.startVersion, version);
+          assert.equal(frame.endVersion.identity, identity);
+          assert.equal(frame.endVersion.querySet, querySet);
+          assert.notEqual(frame.endVersion.ts, version.ts);
+          version = frame.endVersion;
+          return frame.modifications;
+        };
+        const query = async () => {
+          const baseVersion = version.querySet;
+          send({
+            type: 'ModifyQuerySet',
+            baseVersion,
+            newVersion: baseVersion + 1,
+            modifications: [
+              {
+                type: 'Add',
+                queryId: baseVersion,
+                udfPath: 'machinePairing:getRequest',
+                args: [pendingArgs],
+              },
+            ],
+          });
+          return (await transition(version.identity, baseVersion + 1))[0].value;
+        };
+        assert.equal(await query(), null);
+        const cancel = (requestId: number) =>
+          send({
+            type: 'Mutation',
+            requestId,
+            udfPath: 'machinePairing:cancelRequest',
+            args: [pendingArgs],
+          });
+        cancel(0);
+        const denied = await receive();
+        assert.equal(denied.type, 'MutationResponse');
+        assert.equal(denied.success, false);
+        assert.equal(denied.ts, undefined);
+        send({ type: 'Authenticate', tokenType: 'User', baseVersion: 0, value: convexJwt });
+        await transition(1, 1);
+        assert.deepEqual(await query(), pending.request);
+        cancel(1);
+        const reply = await receive();
+        assert.equal(reply.type, 'MutationResponse');
+        assert.equal(reply.success, true);
+        await transition(1, 2);
+        assert.equal(version.ts, reply.ts);
+        assert.deepEqual(await query(), { ...pending.request, status: 'cancelled' });
+        send({ type: 'Authenticate', tokenType: 'None', baseVersion: 1 });
+        await transition(2, 3);
+        assert.equal(await query(), null);
+        send({ type: 'Authenticate', tokenType: 'User', baseVersion: 2, value: signInBody.token });
+        const failure = await receive();
+        assert.equal(failure.type, 'AuthError');
+        assert.equal(failure.baseVersion, 2);
+        assert.equal(failure.authUpdateAttempted, true);
+        assert.equal(await query(), null);
+      } finally {
+        sync.terminate();
+      }
+
       const visibleMachines = await convex<Array<{ machineId: string }>>(
         'query',
         'machines:listVisibleMachines',
@@ -787,7 +870,7 @@ test(
       assert.equal(mpDownRes.status, 200);
       assert.deepEqual(Buffer.from(await mpDownRes.arrayBuffer()), mpBytes);
 
-      for (let i = 1; i < 5; i++) {
+      for (let i = 0; i < 5; i++) {
         assert.equal((await createPairing(signInBody.token)).status, 200);
       }
       assert.equal((await createPairing(signInBody.token)).status, 429);

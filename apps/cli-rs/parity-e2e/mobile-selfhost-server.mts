@@ -32,12 +32,14 @@ import {
   type MachinePairingView,
 } from '../../../packages/shared/src/machine-pairing.ts';
 import type {
+  E2eeAccountPairingApproval,
   E2eeAccountPairingReplies,
   E2eeAccountPairingRequests,
   E2eeAccountPairingSummary,
   E2eeAppendRecordRequest,
   E2eeJoinRequests,
   E2eeJoinSession,
+  E2eeMailboxPutReceipt,
   E2eeMemberOffer,
   E2eeMemberRequest,
   E2eeMemberRequests,
@@ -55,6 +57,7 @@ import {
   accountUserId,
   decodeMemberEvidence,
   decodeRecord,
+  envelopeRouting,
   signGenesisRecord,
 } from '../../../packages/e2ee-core/src/protocol/index.ts';
 import { makeNodeE2eeCustody } from '../../../packages/e2ee-core/src/adapters/node-custody/index.ts';
@@ -1112,6 +1115,7 @@ export async function startMobileSelfhostServer(
       enableStreamsWebSocket: true,
       proxyPresenceToRiverrun: true,
       resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
+      verifyConvexToken: (token) => verifyJwt(token) !== null,
       isAuthorizedAccount: (accountId) => authUsers.has(accountId),
       isValidCliToken: (tok) => cliTokens.get(tok) ?? null,
       onWorkspaceCreated: ({ workspaceId: wsId, accountId, name, slug, genesisHash }) => {
@@ -2038,7 +2042,11 @@ export async function startMobileSelfhostServer(
               lookupId: entry.lookupId,
               requestHex: entry.requestHex,
               requestTagHex: entry.requestTagHex,
-              workspaces: entry.workspaces,
+              workspaces: entry.workspaces.map(({ workspaceId, genesisHash }) => ({
+                workspaceId,
+                genesisHash,
+                checkpoint: null,
+              })),
             };
           }
 
@@ -2061,30 +2069,39 @@ export async function startMobileSelfhostServer(
               throw new Error('e2ee_pairing_unavailable');
             }
             const deliveredWorkspaces: string[] = [];
-            const invitations = (payload.invitations ?? []).map((inv) => {
-              if (inv.delivery) deliveredWorkspaces.push(inv.workspaceId);
-              return {
-                workspaceId: inv.workspaceId,
-                genesisHash: inv.genesisHash,
-                ...(inv.admissionRecordHex ? { admissionRecordHex: inv.admissionRecordHex } : {}),
-                ...(inv.delivery
-                  ? {
-                      mailboxPreview: {
-                        epoch: 0,
-                        items: [{ sender: inv.workspaceId, frameHex: inv.delivery.frameHex }],
-                        next: null,
-                        slot: {
-                          genesis: inv.genesisHash,
-                          epoch: 0,
-                          recipient: '00'.repeat(32),
-                          revision: 1,
-                          status: 'EnvelopeStored' as const,
-                        },
-                      },
-                    }
-                  : {}),
-              };
-            });
+            const invitations: E2eeAccountPairingApproval['invitations'] = [];
+            for (const inv of payload.invitations ?? []) {
+              const { workspaceId, genesisHash, admissionRecordHex, delivery } = inv;
+              const invitation: (typeof invitations)[number] = { workspaceId, genesisHash };
+              if (admissionRecordHex) invitation.admissionRecordHex = admissionRecordHex;
+              if (delivery) {
+                const routing = envelopeRouting(Buffer.from(delivery.frameHex, 'hex'));
+                if (routing._tag === 'Failure' || routing.success.genesis !== genesisHash) {
+                  throw new Error('e2ee_invalid_envelope');
+                }
+                const { sender } = routing.success;
+                const { slot, frameHex } = (await callFakeE2eeConvex(
+                  'mutation',
+                  'e2eeMailbox:put',
+                  {
+                    workspaceId,
+                    credential: inv.credential,
+                    cliToken: inv.cliToken,
+                    id: delivery.id,
+                    frameHex: delivery.frameHex,
+                    includeReceipt: true,
+                  }
+                )) as E2eeMailboxPutReceipt;
+                invitation.mailboxPreview = {
+                  epoch: slot.epoch,
+                  items: [{ sender, frameHex }],
+                  next: null,
+                  slot,
+                };
+                deliveredWorkspaces.push(workspaceId);
+              }
+              invitations.push(invitation);
+            }
             entry.status = 'approved';
             entry.approvals.push({
               approvalHex: payload.approvalHex,

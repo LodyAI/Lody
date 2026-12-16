@@ -151,29 +151,6 @@ export async function createDesktop() {
       ]
     })
     const ctx = app.context()
-    // The mobile fixture advances its Convex timestamp on a mutation without
-    // a Transition. Bridge only that gap, never query results or Streams frames.
-    await ctx.routeWebSocket(/\/api\/[^/]+\/sync(?:\?|$)/, (socket) => {
-      const upstream = socket.connectToServer()
-      let version = { ts: 'AAAAAAAAAAA=', querySet: 0, identity: 0 }
-      upstream.onMessage((data) => {
-        const frame = JSON.parse(data.toString())
-        if (frame.type === 'Transition') version = frame.endVersion
-        socket.send(data)
-        if (frame.type === 'MutationResponse' && frame.ts && frame.ts !== version.ts) {
-          const next = { ...version, ts: frame.ts }
-          socket.send(
-            JSON.stringify({
-              type: 'Transition',
-              startVersion: version,
-              endVersion: next,
-              modifications: []
-            })
-          )
-          version = next
-        }
-      })
-    })
     ctx.on('weberror', (e) => {
       pageErrors.push(e.error().message)
     })
@@ -185,7 +162,6 @@ export async function createDesktop() {
         reactErrors.push(m.text())
     })
     page = await app.firstWindow()
-    await page.reload()
     await page.waitForFunction(() => !!Reflect.get(window, 'ipc'))
     expect(
       await page.evaluate(
@@ -348,10 +324,15 @@ export async function createDesktop() {
     await invoke('auth.setActive', { organizationId: workspaceId })
     await page.evaluate(() => {
       localStorage.setItem('lody-language', JSON.stringify('en'))
-      location.hash = '/desktop-core/sessions'
     })
     await page.reload()
     await owned()
+    await page.waitForFunction(
+      () => Reflect.get(window, '__LODY_E2E_BRIDGE__')?.getState().runtimeReady
+    )
+    await page.evaluate(() =>
+      Reflect.get(window, '__LODY_E2E_BRIDGE__').navigate('/desktop-core/chat')
+    )
     await expect
       .poll(() => page.evaluate(() => Reflect.get(window, '__LODY_E2E_BRIDGE__')?.getState()), {
         timeout: 15000
@@ -463,84 +444,12 @@ export async function createDesktop() {
       )
       .toBeGreaterThan(0)
   }
-  async function preview(workspaceId: string, sessionId: string, path: string) {
-    const { e2eeRpcRequestStream, e2eeRpcResponseStream } =
-      await import('../../../packages/loro-streams-rpc/src/e2ee-resource.ts')
-    const { e2eeRpcEnvelope } =
-      await import('../../../packages/loro-streams-rpc/src/e2ee-streams.ts')
-    const { createLoroStreamsJsonStreamClient } =
-      await import('../../../packages/loro-streams-rpc/src/rpc.ts')
-    const { token, bucketId, gatewayBaseUrl } = await invoke<{
-      token: string
-      bucketId: string
-      gatewayBaseUrl: string
-    }>('e2ee.contentStreamsToken', workspaceId, undefined, true)
-    expect(bucketId).toBe('lody-ec')
-    expect(new URL(gatewayBaseUrl).origin).toBe(url)
-    const { deviceId } = await invoke<{ deviceId: string }>('e2ee.status', workspaceId)
-    const machineId = server.readyInfo.machineId
-    const input = {
-      requestId: randomUUID().replaceAll('-', ''),
-      request: {
-        workspaceId,
-        machineId,
-        method: 'code-collab/open-text',
-        params: { sessionId, rootId: 'main', path },
-        timeoutMs: 15000
-      }
-    }
-    const original = await invoke<{ requestId: string; frameHex: string; frames?: string[] }>(
-      'e2ee.prepareFeatureRpc',
-      workspaceId,
-      input
-    )
-    expect(original.requestId).toBe(input.requestId)
-    const client = createLoroStreamsJsonStreamClient({
-      baseUrl: gatewayBaseUrl,
-      bucketId,
-      getToken: async () => token
-    })
-    const requests = e2eeRpcRequestStream(workspaceId, machineId)
-    const replies = e2eeRpcResponseStream(workspaceId, deviceId)
-    await client.ensureJsonStream(requests, 86400)
-    await client.ensureJsonStream(replies, 86400)
-    for (const frame of original.frames ?? [original.frameHex])
-      await client.appendJson(requests, e2eeRpcEnvelope({ id: input.requestId, frame }))
-    const endpoint = new URL('/ds/' + bucketId + '/' + encodeURIComponent(replies), gatewayBaseUrl)
-    endpoint.searchParams.set('offset', '-1')
-    let response: unknown
-    await expect
-      .poll(
-        async () => {
-          const res = await fetch(endpoint, { headers: { authorization: 'Bearer ' + token } })
-          if (!res.ok) throw new Error('Encrypted response stream HTTP ' + res.status)
-          const text = await res.text()
-          if (!text) return false
-          for (const item of JSON.parse(text)) {
-            const envelope = e2eeRpcEnvelope(item)
-            if (envelope.id !== input.requestId) continue
-            response = await invoke(
-              'e2ee.acceptFeatureRpcResponse',
-              workspaceId,
-              input,
-              envelope.frame
-            )
-            if (response) return true
-          }
-          return false
-        },
-        { timeout: 15000 }
-      )
-      .toBe(true)
-    return response
-  }
   return {
     transfers,
     setup,
     configure,
     restart,
     waitForStream,
-    preview,
     canary,
     invoke,
     server,

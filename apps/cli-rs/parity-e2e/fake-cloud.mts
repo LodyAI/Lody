@@ -90,6 +90,7 @@ export type FakeCloudHooks = {
     url: URL;
     body: Buffer;
   }) => Promise<Buffer | null>;
+  verifyConvexToken?: (token: string) => boolean;
   websocket?: (req: http.IncomingMessage, frame?: Buffer | string) => void;
   /** Return undefined to use the ordinary fake cloud's response. */
   convex?: (path: string, args: unknown, req?: http.IncomingMessage) => unknown | Promise<unknown>;
@@ -888,9 +889,17 @@ export async function startFakeCloudServer(opts: {
       wss.handleUpgrade(req, socket, head, (ws: any) => {
         wsSockets.add(ws);
         ws.on('close', () => wsSockets.delete(ws));
-        let querySetVersion = 0;
-        let identityVersion = 0;
+        delete req.headers.authorization;
+        delete req.headers.cookie;
         let ts = 0n;
+        let version = { querySet: 0, identity: 0, ts: encodeU64LeBase64(ts) };
+        function transition(changes: Partial<typeof version>, modifications: unknown[] = []) {
+          const endVersion = { ...version, ...changes, ts: encodeU64LeBase64(++ts) };
+          ws.send(
+            JSON.stringify({ type: 'Transition', startVersion: version, endVersion, modifications })
+          );
+          version = endVersion;
+        }
 
         let pending = Promise.resolve();
         async function handleFrame(data: Buffer | string) {
@@ -902,34 +911,27 @@ export async function startFakeCloudServer(opts: {
               return;
             }
             if (msg.type === 'Authenticate') {
-              const startVersion = {
-                querySet: querySetVersion,
-                ts: encodeU64LeBase64(ts),
-                identity: identityVersion,
-              };
-              identityVersion = (msg.baseVersion ?? identityVersion) + 1;
-              ts += 1n;
-              const endVersion = {
-                querySet: querySetVersion,
-                ts: encodeU64LeBase64(ts),
-                identity: identityVersion,
-              };
-              ws.send(
-                JSON.stringify({
-                  type: 'Transition',
-                  startVersion,
-                  endVersion,
-                  modifications: [],
-                })
-              );
+              delete req.headers.authorization;
+              const user =
+                msg.tokenType === 'User' &&
+                typeof msg.value === 'string' &&
+                opts.hooks?.verifyConvexToken?.(msg.value);
+              if (msg.baseVersion !== version.identity || (!user && msg.tokenType !== 'None')) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'AuthError',
+                    error: 'Invalid Convex authentication',
+                    baseVersion: version.identity,
+                    authUpdateAttempted: true,
+                  })
+                );
+                return;
+              }
+              if (user) req.headers.authorization = `Bearer ${msg.value}`;
+              transition({ identity: version.identity + 1 });
               return;
             }
             if (msg.type === 'ModifyQuerySet') {
-              const startVersion = {
-                querySet: querySetVersion,
-                ts: encodeU64LeBase64(ts),
-                identity: identityVersion,
-              };
               const outMods: any[] = [];
               for (const m of msg.modifications ?? []) {
                 if (m.type === 'Add') {
@@ -950,21 +952,7 @@ export async function startFakeCloudServer(opts: {
                   });
                 }
               }
-              querySetVersion = msg.newVersion ?? querySetVersion + 1;
-              ts += 1n;
-              const endVersion = {
-                querySet: querySetVersion,
-                ts: encodeU64LeBase64(ts),
-                identity: identityVersion,
-              };
-              ws.send(
-                JSON.stringify({
-                  type: 'Transition',
-                  startVersion,
-                  endVersion,
-                  modifications: outMods,
-                })
-              );
+              transition({ querySet: msg.newVersion ?? version.querySet + 1 }, outMods);
               return;
             }
             if (msg.type === 'Mutation') {
@@ -974,16 +962,16 @@ export async function startFakeCloudServer(opts: {
                 (result) => ({ success: true, result }),
                 (error) => ({ success: false, result: String(error) })
               );
-              ts += 1n;
               ws.send(
                 JSON.stringify({
                   type: 'MutationResponse',
                   requestId: msg.requestId,
                   ...reply,
-                  ts: encodeU64LeBase64(ts),
+                  ...(reply.success ? { ts: encodeU64LeBase64(ts + 1n) } : {}),
                   logLines: [],
                 })
               );
+              if (reply.success) transition({});
               return;
             }
             if (msg.type === 'Action') {
