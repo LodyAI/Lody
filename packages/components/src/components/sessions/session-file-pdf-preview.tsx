@@ -42,6 +42,12 @@ import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
 import { createLocalPdfRangeTransport, PDF_RANGE_CHUNK_BYTES } from '@/lib/pdf-file-preview';
+import {
+  pdfDocumentCache,
+  type PdfDocumentLease,
+  type PdfDocumentResource,
+} from '@/lib/pdf-document-cache';
+import type { LocalPdfRangeTransport } from '@/lib/pdf-range-transport';
 import { SessionFileNoticeCard } from './session-file-error-state';
 import { SessionFilePdfThumbnails } from './session-file-pdf-thumbnails';
 
@@ -189,6 +195,8 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
 
     let disposed = false;
     let loadingTask: Pick<PDFDocumentLoadingTask, 'promise' | 'destroy'> | undefined;
+    let documentLease: PdfDocumentLease | undefined;
+    let loadAbortController: AbortController | undefined;
     const abortController = new AbortController();
     const eventBus = new EventBus();
     const linkService = new PDFLinkService({
@@ -272,44 +280,69 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     setPdfDocument(null);
     setMatchesCount({ current: 0, total: 0 });
 
-    void (async () => {
-      try {
-        if (typeof source === 'string' && source.startsWith('lody-resource://')) {
-          const rangeTransport = await createLocalPdfRangeTransport({
-            url: source,
-            signal: abortController.signal,
-            onError: () => {
-              if (!disposed) setFailedSource(source);
-            },
-          });
+    const attachDocument = (document: PDFDocumentProxy) => {
+      linkService.setDocument(document);
+      pdfViewer.setDocument(document);
+      setPdfDocument(document);
+      setLoading(false);
+    };
+    const failSource = () => {
+      if (disposed) return;
+      setLoading(false);
+      setFailedSource(source);
+    };
+    const localPdfKey =
+      typeof source === 'string' && source.startsWith('lody-resource://') ? source : undefined;
+    const cachedLease = localPdfKey ? pdfDocumentCache.acquire(localPdfKey) : undefined;
+    if (cachedLease) {
+      documentLease = cachedLease;
+      cachedLease.setErrorHandler(failSource);
+      attachDocument(cachedLease.document);
+    } else {
+      void (async () => {
+        try {
+          let rangeTransport: LocalPdfRangeTransport | undefined;
+          if (localPdfKey) {
+            loadAbortController = new AbortController();
+            rangeTransport = await createLocalPdfRangeTransport({
+              url: localPdfKey,
+              signal: loadAbortController.signal,
+              onError: failSource,
+            });
+            if (disposed) {
+              rangeTransport.abort();
+              return;
+            }
+            loadingTask = rangeTransport.open(PDF_RANGE_CHUNK_BYTES);
+          } else {
+            loadingTask = getDocument({
+              ...(typeof source === 'string' ? { url: source } : { data: source.slice() }),
+              disableStream: true,
+              disableAutoFetch: true,
+              rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
+            });
+          }
+          const loadedDocument = await loadingTask.promise;
           if (disposed) {
-            rangeTransport.abort();
             return;
           }
-          loadingTask = rangeTransport.open(PDF_RANGE_CHUNK_BYTES);
-        } else {
-          loadingTask = getDocument({
-            ...(typeof source === 'string' ? { url: source } : { data: source.slice() }),
-            disableStream: true,
-            disableAutoFetch: true,
-            rangeChunkSize: PDF_RANGE_CHUNK_BYTES,
-          });
+          if (localPdfKey && rangeTransport) {
+            const task = loadingTask;
+            const resource: PdfDocumentResource = {
+              document: loadedDocument,
+              setErrorHandler: (handler) => rangeTransport.setErrorHandler(handler),
+              dispose: () => task.destroy(),
+            };
+            const lease = pdfDocumentCache.register(localPdfKey, resource);
+            documentLease = lease;
+            lease.setErrorHandler(failSource);
+          }
+          attachDocument(loadedDocument);
+        } catch {
+          failSource();
         }
-        const loadedDocument = await loadingTask.promise;
-        if (disposed) {
-          return;
-        }
-        linkService.setDocument(loadedDocument);
-        pdfViewer.setDocument(loadedDocument);
-        setPdfDocument(loadedDocument);
-        setLoading(false);
-      } catch {
-        if (!disposed) {
-          setLoading(false);
-          setFailedSource(source);
-        }
-      }
-    })();
+      })();
+    }
 
     return () => {
       disposed = true;
@@ -331,7 +364,15 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       viewerElement.replaceChildren();
       viewerRef.current = null;
       eventBusRef.current = null;
-      if (loadingTask) void loadingTask.destroy().catch(() => {});
+      if (documentLease) {
+        const lease = documentLease;
+        documentLease = undefined;
+        lease.setErrorHandler(null);
+        lease.release();
+      } else {
+        loadAbortController?.abort();
+        if (loadingTask) void loadingTask.destroy().catch(() => {});
+      }
     };
   }, [source, loadError]);
 

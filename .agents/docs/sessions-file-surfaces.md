@@ -252,7 +252,12 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   [PDF side-panel layout](../notes/implemented/bug-fix/2026-10-24-pdf-side-panel-layout.md).
   Keep the project-owned, bundled Worker entry and its `WorkerMessageHandler`
   export for the main-thread fallback. Clear the viewer document before aborting
-  its lifetime. The PDF.js patch makes global selection listeners belong to all
+  its lifetime. Local PDF documents loaded through `lody-resource://` are cached
+  under their revision-scoped capability URL: up to two idle documents stay warm
+  for 30 seconds, viewers hold a lease while mounted, and a range failure
+  invalidates and disposes the entry while notifying active viewers. Each cached
+  document keeps its own loading task and dedicated Worker; do not share a
+  `workerPort`. The PDF.js patch makes global selection listeners belong to all
   live text layers, so closing one viewer cannot disable another; removing the
   final layer releases them. Preserve these responsibilities on dependency
   upgrades. See [PDF Worker and listener ownership](../notes/implemented/bug-fix/2026-10-17-pdf-worker-build-compatibility.md).

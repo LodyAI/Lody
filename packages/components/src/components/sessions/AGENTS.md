@@ -152,7 +152,7 @@ preview admission, repository-action priority and workspace diff presentation.
 - Local paths use the OWNING machine's workspace root + workspace-relative path;
   `lib/session-local-file-path.ts` rejects absolute/`..`.
 - Static viewer shells; Office engines load on activation/idle; pause hidden video.
-  PDFs: 64 KiB ranges, 8 MP canvases; retain bundled Worker entry/export.
+  PDFs: 64 KiB ranges, 8 MP canvases, bounded local document cache; retain bundled Worker entry/export.
 
 ## [Stories](../../../../../.agents/docs/sessions-stories.md)
 
