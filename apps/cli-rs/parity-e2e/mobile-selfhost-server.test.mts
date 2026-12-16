@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -10,6 +10,28 @@ import { test } from 'node:test';
 import { Agent, fetch as undiciFetch } from 'undici';
 import type Ws from '../../cli/node_modules/@types/ws/index.d.ts';
 import type { MachinePairingCreateResponse } from '../../../packages/shared/src/machine-pairing.ts';
+import { Effect, Exit, Result, Scope } from '../../cli/node_modules/effect/dist/index.js';
+import { makeNodeE2eeCustody } from '../../../packages/e2ee-core/src/adapters/node-custody/index.ts';
+import {
+  Bytes,
+  accountUserId,
+  derivePairingKeys,
+  encodePairingRequest,
+  hashRecordBytes,
+  pairingRequestTag,
+  prepareLedgerCommand,
+  prepareMemberJoin,
+  signDeviceCredentialBinding,
+  signGenesisRecord,
+  signLedgerRecord,
+  verifyLedger,
+  type LedgerView,
+} from '../../../packages/e2ee-core/src/protocol/index.ts';
+import {
+  encodeMemberKeyPackage,
+  memberOfferCheckpoint,
+  signMemberOffer,
+} from '../../../packages/e2ee-client/src/member.ts';
 import {
   DS_WS_SUBPROTOCOL_V1_1,
   decodeServerFrame,
@@ -1126,3 +1148,1147 @@ test('--split-origins separates Convex, site and worker HTTPS routes', async (t)
   assert.equal(upload.status, 200);
   assert.partialDeepStrictEqual(await upload.json(), { image: { type: 'image' } });
 });
+
+async function openTestCustody(dir: string) {
+  const wrappingKey = randomBytes(32);
+  const scope = Effect.runSync(Scope.make());
+  const custody = await Effect.runPromise(
+    makeNodeE2eeCustody({
+      directory: dir,
+      wrapper: {
+        protection: 'os-keystore',
+        wrap: async (value: string) => {
+          const nonce = randomBytes(12);
+          const cipher = createCipheriv('aes-256-gcm', wrappingKey, nonce);
+          return Buffer.concat([
+            nonce,
+            cipher.update(Buffer.from(value, 'utf8')),
+            cipher.final(),
+            cipher.getAuthTag(),
+          ]);
+        },
+        unwrap: async (value: Uint8Array) => {
+          const decipher = createDecipheriv('aes-256-gcm', wrappingKey, value.subarray(0, 12));
+          decipher.setAuthTag(value.subarray(-16));
+          return {
+            result: Buffer.concat([
+              decipher.update(value.subarray(12, -16)),
+              decipher.final(),
+            ]).toString('utf8'),
+            shouldReEncrypt: false,
+          };
+        },
+      },
+    }).pipe(Scope.provide(scope))
+  );
+  return {
+    custody,
+    close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+  };
+}
+
+const expectOkResult = <T,>(res: Result.Result<T, unknown>): T => {
+  assert.ok(Result.isSuccess(res), `Protocol Result failed: ${JSON.stringify(res)}`);
+  return res.success;
+};
+
+test(
+  'multi-workspace + multi-user auth, org lifecycle, auth:*, e2eeMembers, and e2eeJoinMailbox roundtrip',
+  { timeout: 60_000 },
+  async (t) => {
+    const server = await startMobileSelfhostServer({
+      splitOrigins: true,
+      startDaemon: false,
+      buildIfMissing: false,
+    });
+    const custodyRoot = mkdtempSync(join(tmpdir(), 'lody-selfhost-multi-custody-'));
+    const ownerNode = await openTestCustody(join(custodyRoot, 'owner'));
+    const memberNode = await openTestCustody(join(custodyRoot, 'member'));
+    const guestNode = await openTestCustody(join(custodyRoot, 'guest'));
+    const ownerJoinNode = await openTestCustody(join(custodyRoot, 'owner-join'));
+    t.after(async () => {
+      await ownerJoinNode.close();
+      await guestNode.close();
+      await memberNode.close();
+      await ownerNode.close();
+      await server.close();
+      rmSync(custodyRoot, { recursive: true, force: true });
+    });
+
+    assert.ok(server.caCertPath);
+    const caPem = readFileSync(server.caCertPath);
+    const dispatcher = new Agent({ connect: { ca: caPem, rejectUnauthorized: true } });
+    t.after(() => dispatcher.close());
+
+    const { convexUrl, siteUrl, testAccount } = server.readyInfo;
+    const postJson = (url: string, body: unknown, bearer?: string) =>
+      undiciFetch(url, {
+        dispatcher,
+        method: 'POST',
+        body: JSON.stringify(body),
+        headers: {
+          'content-type': 'application/json',
+          ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        },
+      });
+    const getJson = (url: string, bearer?: string) =>
+      undiciFetch(url, {
+        dispatcher,
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+      });
+
+    const signIn = async (email: string, password: string) => {
+      const res = await postJson(siteUrl + '/api/auth/sign-in/email', { email, password });
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as {
+        token: string;
+        user: { id: string; name: string; email: string };
+      };
+      const jwtRes = await getJson(siteUrl + '/api/auth/convex/token', data.token);
+      assert.equal(jwtRes.status, 200);
+      const { token: jwt } = (await jwtRes.json()) as { token: string };
+      return { ...data, jwt };
+    };
+
+    const signUp = async (name: string, email: string, password: string) => {
+      const res = await postJson(siteUrl + '/api/auth/sign-up/email', { name, email, password });
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as {
+        token: string;
+        user: { id: string; name: string; email: string };
+      };
+      const jwtRes = await getJson(siteUrl + '/api/auth/convex/token', data.token);
+      assert.equal(jwtRes.status, 200);
+      const { token: jwt } = (await jwtRes.json()) as { token: string };
+      return { ...data, jwt };
+    };
+
+    const convexCall = async <T = unknown,>(
+      kind: 'query' | 'mutation' | 'action',
+      path: string,
+      args: Record<string, unknown>,
+      jwt?: string
+    ): Promise<T> => {
+      const res = await postJson(
+        `${convexUrl}/api/${kind}`,
+        { path, args: [args], format: 'convex_encoded_json' },
+        jwt
+      );
+      const payload = (await res.json()) as {
+        status?: string;
+        value?: T;
+        errorMessage?: string;
+      };
+      if (res.status !== 200 || payload.status !== 'success') {
+        throw new Error(`Convex ${kind} ${path} failed (${res.status}): ${payload.errorMessage}`);
+      }
+      return payload.value as T;
+    };
+
+    const owner = await signIn(testAccount.email, testAccount.password);
+    const runTag = randomBytes(4).toString('hex');
+    const member = await signUp('Member User', `member-${runTag}@lody.dev`, 'Pass1234!');
+    const guest = await signUp('Guest User', `guest-${runTag}@lody.dev`, 'Pass1234!');
+
+    assert.notEqual(owner.user.id, member.user.id);
+    assert.notEqual(member.user.id, guest.user.id);
+    assert.notEqual(owner.jwt, member.jwt);
+    assert.ok(
+      Result.isSuccess(accountUserId(member.user.id)),
+      'Sign-up ID must be Crockford base32'
+    );
+    assert.ok(
+      Result.isSuccess(accountUserId(guest.user.id)),
+      'Sign-up ID must be Crockford base32'
+    );
+
+    const updateProfileRes = await postJson(
+      siteUrl + '/api/auth/update-user',
+      { name: 'Member Updated' },
+      member.token
+    );
+    assert.equal(updateProfileRes.status, 200);
+    const updatedSession = (await (
+      await getJson(siteUrl + '/api/auth/get-session', member.token)
+    ).json()) as { user: { name: string } };
+    assert.equal(updatedSession.user.name, 'Member Updated');
+
+    const slug = `team-ws-${runTag}`;
+    assert.deepEqual(
+      await convexCall('query', 'auth:isWorkspaceSlugAvailable', { slug }, owner.jwt),
+      { available: true }
+    );
+    const createOrgRes = await postJson(
+      siteUrl + '/api/auth/organization/create',
+      { name: 'Team Plaintext WS', slug },
+      owner.token
+    );
+    assert.equal(createOrgRes.status, 200);
+    const createdOrg = (await createOrgRes.json()) as { id: string; name: string; slug: string };
+    assert.deepEqual(
+      await convexCall('query', 'auth:isWorkspaceSlugAvailable', { slug }, owner.jwt),
+      { available: false }
+    );
+
+    const inviteRes = await postJson(
+      siteUrl + '/api/auth/organization/invite-member',
+      { organizationId: createdOrg.id, email: member.user.email, role: 'member' },
+      owner.token
+    );
+    assert.equal(inviteRes.status, 200);
+    const invitation = (await inviteRes.json()) as { id: string; organizationId: string };
+
+    const invPreview = await convexCall<{
+      status: string;
+      organizationName: string;
+      role: string;
+    }>('query', 'auth:getInvitationPreview', { invitationId: invitation.id }, member.jwt);
+    assert.equal(invPreview.status, 'available');
+    assert.equal(invPreview.organizationName, 'Team Plaintext WS');
+    assert.equal(invPreview.role, 'member');
+
+    const fpBeforeAccept = await convexCall<string>(
+      'query',
+      'auth:getMyWorkspaceMembershipFingerprint',
+      {},
+      member.jwt
+    );
+    const acceptRes = await postJson(
+      siteUrl + '/api/auth/organization/accept-invitation',
+      { invitationId: invitation.id },
+      member.token
+    );
+    assert.equal(acceptRes.status, 200);
+
+    const fpAfterAccept = await convexCall<string>(
+      'query',
+      'auth:getMyWorkspaceMembershipFingerprint',
+      {},
+      member.jwt
+    );
+    const guestFp = await convexCall<string>(
+      'query',
+      'auth:getMyWorkspaceMembershipFingerprint',
+      {},
+      guest.jwt
+    );
+    const unauthFp = await convexCall<string | null>(
+      'query',
+      'auth:getMyWorkspaceMembershipFingerprint',
+      {}
+    );
+    assert.ok(typeof fpAfterAccept === 'string' && fpAfterAccept.length === 64);
+    assert.notEqual(fpAfterAccept, fpBeforeAccept);
+    assert.notEqual(fpAfterAccept, guestFp);
+    assert.equal(unauthFp, null);
+
+    await convexCall(
+      'mutation',
+      'auth:transferWorkspaceOwnership',
+      { workspaceId: createdOrg.id, targetMemberId: member.user.id },
+      owner.jwt
+    );
+    const fullOrg = (await (
+      await getJson(
+        `${siteUrl}/api/auth/organization/get-full-organization?organizationId=${createdOrg.id}`,
+        member.token
+      )
+    ).json()) as { members: Array<{ userId: string; role: string }> };
+    assert.equal(fullOrg.members.find((m) => m.userId === member.user.id)?.role, 'owner');
+
+    const delOrgRes = await postJson(
+      siteUrl + '/api/auth/organization/delete',
+      { organizationId: createdOrg.id },
+      member.token
+    );
+    assert.equal(delOrgRes.status, 200);
+    assert.deepEqual(
+      await convexCall('query', 'auth:isWorkspaceSlugAvailable', { slug }, owner.jwt),
+      { available: true }
+    );
+
+    // Multi-workspace E2EE + e2eeMembers + e2eeJoinMailbox full cryptographic roundtrip
+    const ownerPrepared = await Effect.runPromise(ownerNode.custody.prepareDevice());
+    const ownerMembershipId = expectOkResult(Bytes.membershipId(randomBytes(16)));
+    const ownerAcctId = expectOkResult(accountUserId(owner.user.id));
+    const epoch0Key = expectOkResult(Bytes.epochKey(randomBytes(32)));
+    const { genesis, record: genesisRecord } = await Effect.runPromise(
+      signGenesisRecord({
+        signer: ownerPrepared.ledgerSigner,
+        initialKey: epoch0Key,
+        membershipId: ownerMembershipId,
+        userId: ownerAcctId,
+      })
+    );
+    const ownerDev = await Effect.runPromise(
+      ownerNode.custody.retainDevice(genesis, ownerPrepared)
+    );
+    const ownerCred = await Effect.runPromise(
+      ownerNode.custody.prepareDeviceCredential(genesis, ownerDev.deviceId)
+    );
+    const genesisHex = Buffer.from(genesisRecord).toString('hex');
+    const genesisHashHex = Buffer.from(genesis.toBytes()).toString('hex');
+    const ownerDevIdHex = Buffer.from(ownerDev.deviceId).toString('hex');
+    const e2eeCreateReq = {
+      developerMode: true as const,
+      name: 'Second E2EE Workspace',
+      slug: `e2ee-ws-${runTag}`,
+      accountId: owner.user.id,
+      requestId: `create-${runTag}`,
+      genesisRecordHex: genesisHex,
+      deviceCredentialHash: ownerCred.credentialHash,
+    };
+    const e2eeWs = await convexCall<{ workspaceId: string; genesisHash: string }>(
+      'action',
+      'e2eeWorkspaces:create',
+      e2eeCreateReq,
+      owner.jwt
+    );
+    assert.ok(e2eeWs.workspaceId);
+    assert.equal(e2eeWs.genesisHash, genesisHashHex);
+
+    const ownerDevAccess = {
+      workspaceId: e2eeWs.workspaceId,
+      accountId: owner.user.id,
+      deviceId: ownerDevIdHex,
+      credential: ownerCred.credential,
+    };
+
+    const view1: LedgerView = expectOkResult(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord],
+        checkpoint: { head: hashRecordBytes(genesisRecord), length: 1 },
+      })
+    );
+    const inviteToken = randomBytes(16).toString('hex');
+    const offerExpiry = Date.now() + 300_000;
+    const signedOffer = await Effect.runPromise(
+      signMemberOffer(
+        {
+          version: 2,
+          mode: 'email',
+          workspaceId: e2eeWs.workspaceId,
+          genesisHash: genesisHashHex,
+          token: inviteToken,
+          endorser: ownerDevIdHex,
+          ...memberOfferCheckpoint(view1),
+          expiresAt: offerExpiry,
+        },
+        ownerDev.ledgerSigner
+      )
+    );
+    await convexCall(
+      'mutation',
+      'e2eeMembers:createInvitation',
+      { ...ownerDevAccess, offer: signedOffer, email: member.user.email },
+      owner.jwt
+    );
+
+    const memberPreview = await convexCall<{ status: string; workspaceName: string }>(
+      'query',
+      'e2eeMembers:preview',
+      { token: inviteToken },
+      member.jwt
+    );
+    assert.equal(memberPreview.status, 'available');
+    assert.equal(memberPreview.workspaceName, 'Second E2EE Workspace');
+
+    const memberPrepared = await Effect.runPromise(memberNode.custody.prepareDevice());
+    const memberReqIdBytes = randomBytes(16);
+    const memberReqId = expectOkResult(Bytes.requestId(memberReqIdBytes));
+    const memberAcctId = expectOkResult(accountUserId(member.user.id));
+    const memberJoin = await Effect.runPromise(
+      prepareMemberJoin({
+        genesis,
+        requestId: memberReqId,
+        userId: memberAcctId,
+        expiresAt: offerExpiry,
+        signer: memberPrepared.ledgerSigner,
+      })
+    );
+    const memberDev = await Effect.runPromise(
+      memberNode.custody.retainDevice(genesis, memberPrepared)
+    );
+    const memberCred = await Effect.runPromise(
+      memberNode.custody.prepareDeviceCredential(genesis, memberDev.deviceId)
+    );
+    const bindingSig = await Effect.runPromise(
+      signDeviceCredentialBinding({
+        genesis,
+        pairingSessionId: memberReqIdBytes,
+        credentialHash: Buffer.from(memberCred.credentialHash, 'hex'),
+        signer: memberDev.ledgerSigner,
+      })
+    );
+    const keyPackageHex = encodeMemberKeyPackage({
+      evidence: memberJoin.evidence,
+      credentialHash: memberCred.credentialHash,
+      bindingSignature: bindingSig,
+    });
+
+    const submitted = await convexCall<{ id: string; requestId: string; state: string }>(
+      'mutation',
+      'e2eeMembers:submit',
+      { token: inviteToken, keyPackageHex },
+      member.jwt
+    );
+    assert.equal(submitted.state, 'pending');
+
+    const pendingList = await convexCall<{
+      items: Array<{ requestId: string }>;
+      invitations: unknown[];
+    }>('query', 'e2eeMembers:pending', ownerDevAccess, owner.jwt);
+    assert.ok(pendingList.items.some((it) => it.requestId === submitted.requestId));
+
+    const readReq = await convexCall<{ requestId: string }>(
+      'query',
+      'e2eeMembers:read',
+      { ...ownerDevAccess, requestId: submitted.requestId },
+      owner.jwt
+    );
+    assert.equal(readReq.requestId, submitted.requestId);
+
+    // Owner declares initial capabilities at position 1, then admits Member on the ledger and claims
+    const capCmd = expectOkResult(
+      prepareLedgerCommand(view1, expectOkResult(Bytes.deviceId(ownerDev.deviceId)), {
+        _tag: 'DeclareCapabilities',
+        capabilities: [1, 2],
+      })
+    );
+    const capRecord = await Effect.runPromise(signLedgerRecord(capCmd, ownerDev.ledgerSigner));
+    await convexCall(
+      'action',
+      'e2eeWorkspaces:appendRecord',
+      {
+        ...ownerDevAccess,
+        requestId: `cap-${runTag}`,
+        recordHex: Buffer.from(capRecord).toString('hex'),
+      },
+      owner.jwt
+    );
+    const view2: LedgerView = expectOkResult(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord, capRecord],
+        checkpoint: { head: hashRecordBytes(capRecord), length: 2 },
+      })
+    );
+    const admitCmd = expectOkResult(
+      prepareLedgerCommand(view2, expectOkResult(Bytes.deviceId(ownerDev.deviceId)), {
+        _tag: 'AdmitMember',
+        membershipId: expectOkResult(Bytes.membershipId(memberJoin.request.requestId.toBytes())),
+        request: memberJoin.request,
+      })
+    );
+    const admitRecord = await Effect.runPromise(signLedgerRecord(admitCmd, ownerDev.ledgerSigner));
+    await convexCall(
+      'action',
+      'e2eeWorkspaces:appendRecord',
+      {
+        ...ownerDevAccess,
+        requestId: `admit-${runTag}`,
+        recordHex: Buffer.from(admitRecord).toString('hex'),
+      },
+      owner.jwt
+    );
+
+    const claimRes = await convexCall<{ requestId: string; state: string }>(
+      'mutation',
+      'e2eeMembers:claim',
+      { workspaceId: e2eeWs.workspaceId, requestId: submitted.requestId },
+      member.jwt
+    );
+    assert.equal(claimRes.state, 'committed');
+    assert.equal(claimRes.requestId, submitted.requestId);
+
+    const memberWorkspaces = await convexCall<Array<{ id: string; role: string }>>(
+      'query',
+      'e2eeMembers:workspaces',
+      {},
+      member.jwt
+    );
+    assert.equal(memberWorkspaces.length, 1);
+    assert.equal(memberWorkspaces[0]!.id, e2eeWs.workspaceId);
+
+    const guestWorkspaces = await convexCall<Array<{ id: string }>>(
+      'query',
+      'e2eeMembers:workspaces',
+      {},
+      guest.jwt
+    );
+    assert.equal(guestWorkspaces.length, 0);
+
+    // Test reject + revoke + retire lifecycle on a second invitation
+    const rejectToken = randomBytes(16).toString('hex');
+    const rejectOffer = await Effect.runPromise(
+      signMemberOffer(
+        {
+          version: 2,
+          mode: 'link',
+          workspaceId: e2eeWs.workspaceId,
+          genesisHash: genesisHashHex,
+          token: rejectToken,
+          endorser: ownerDevIdHex,
+          ...memberOfferCheckpoint(view1),
+          expiresAt: Date.now() + 300_000,
+        },
+        ownerDev.ledgerSigner
+      )
+    );
+    await convexCall(
+      'mutation',
+      'e2eeMembers:createInvitation',
+      { ...ownerDevAccess, offer: rejectOffer },
+      owner.jwt
+    );
+    const guestPrepared = await Effect.runPromise(guestNode.custody.prepareDevice());
+    const guestReqIdBytes = randomBytes(16);
+    const guestJoin = await Effect.runPromise(
+      prepareMemberJoin({
+        genesis,
+        requestId: expectOkResult(Bytes.requestId(guestReqIdBytes)),
+        userId: expectOkResult(accountUserId(guest.user.id)),
+        expiresAt: rejectOffer.expiresAt,
+        signer: guestPrepared.ledgerSigner,
+      })
+    );
+    const guestDev = await Effect.runPromise(
+      guestNode.custody.retainDevice(genesis, guestPrepared)
+    );
+    const guestCred = await Effect.runPromise(
+      guestNode.custody.prepareDeviceCredential(genesis, guestDev.deviceId)
+    );
+    const guestPkg = encodeMemberKeyPackage({
+      evidence: guestJoin.evidence,
+      credentialHash: guestCred.credentialHash,
+      bindingSignature: await Effect.runPromise(
+        signDeviceCredentialBinding({
+          genesis,
+          pairingSessionId: guestReqIdBytes,
+          credentialHash: Buffer.from(guestCred.credentialHash, 'hex'),
+          signer: guestDev.ledgerSigner,
+        })
+      ),
+    });
+    const guestReq = await convexCall<{ requestId: string; state: string }>(
+      'mutation',
+      'e2eeMembers:submit',
+      { token: rejectToken, keyPackageHex: guestPkg },
+      guest.jwt
+    );
+    assert.equal(guestReq.state, 'pending');
+    const rejected = await convexCall<{ state: string }>(
+      'mutation',
+      'e2eeMembers:reject',
+      { ...ownerDevAccess, requestId: guestReq.requestId },
+      owner.jwt
+    );
+    assert.equal(rejected.state, 'rejected');
+    const retired = await convexCall<{ state: string }>(
+      'mutation',
+      'e2eeMembers:retire',
+      { token: rejectToken, keyPackageHex: guestPkg },
+      guest.jwt
+    );
+    assert.equal(retired.state, 'rejected');
+    const revokedInv = await convexCall<{ revoked: boolean }>(
+      'mutation',
+      'e2eeMembers:revoke',
+      { ...ownerDevAccess, token: rejectToken },
+      owner.jwt
+    );
+    assert.equal(revokedInv.revoked, true);
+    assert.deepEqual(
+      await convexCall('query', 'e2eeMembers:preview', { token: rejectToken }, guest.jwt),
+      { status: 'unavailable' }
+    );
+
+    // Full e2eeJoinMailbox:* roundtrip (begin -> status -> readRequest -> publish -> claim + cancel)
+    const joinPrepared = await Effect.runPromise(ownerJoinNode.custody.prepareDevice());
+    const joinSessionBytes = randomBytes(16);
+    const joinSessionHex = Buffer.from(joinSessionBytes).toString('hex');
+    const joinDev = await Effect.runPromise(
+      ownerJoinNode.custody.retainDevice(genesis, joinPrepared)
+    );
+    const joinCred = await Effect.runPromise(
+      ownerJoinNode.custody.prepareDeviceCredential(genesis, joinDev.deviceId)
+    );
+    const joinBegin = await convexCall<{ status: string; pairingSessionId: string }>(
+      'mutation',
+      'e2eeJoinMailbox:begin',
+      {
+        workspaceId: e2eeWs.workspaceId,
+        pairingSessionId: joinSessionHex,
+        genesisHash: genesisHashHex,
+        signingPublicKey: Buffer.from(joinDev.publicKey.toBytes()).toString('hex'),
+        credentialHash: joinCred.credentialHash,
+        requestHex: Buffer.from('join-request-' + runTag).toString('hex'),
+      },
+      owner.jwt
+    );
+    assert.equal(joinBegin.status, 'pending');
+
+    const joinStatus = await convexCall<{ status: string }>(
+      'query',
+      'e2eeJoinMailbox:status',
+      { workspaceId: e2eeWs.workspaceId, pairingSessionId: joinSessionHex },
+      owner.jwt
+    );
+    assert.equal(joinStatus.status, 'pending');
+
+    const joinRead = await convexCall<{ signingPublicKey: string; requestHex: string }>(
+      'query',
+      'e2eeJoinMailbox:readRequest',
+      { ...ownerDevAccess, pairingSessionId: joinSessionHex },
+      owner.jwt
+    );
+    assert.equal(
+      joinRead.signingPublicKey,
+      Buffer.from(joinDev.publicKey.toBytes()).toString('hex')
+    );
+
+    const joinPublished = await convexCall<{ status: string }>(
+      'mutation',
+      'e2eeJoinMailbox:publish',
+      {
+        ...ownerDevAccess,
+        pairingSessionId: joinSessionHex,
+        invitationHex: Buffer.from('sealed-invite-' + runTag).toString('hex'),
+      },
+      owner.jwt
+    );
+    assert.equal(joinPublished.status, 'published');
+
+    const joinClaimed = await convexCall<{
+      status: string;
+      publisher: string | null;
+      invitationHex: string | null;
+    }>(
+      'query',
+      'e2eeJoinMailbox:claim',
+      { workspaceId: e2eeWs.workspaceId, pairingSessionId: joinSessionHex },
+      owner.jwt
+    );
+    assert.equal(joinClaimed.status, 'published');
+    assert.equal(joinClaimed.publisher, ownerDevIdHex);
+    assert.equal(joinClaimed.invitationHex, Buffer.from('sealed-invite-' + runTag).toString('hex'));
+
+    const cancelSessionHex = Buffer.from(randomBytes(16)).toString('hex');
+    await convexCall(
+      'mutation',
+      'e2eeJoinMailbox:begin',
+      {
+        workspaceId: e2eeWs.workspaceId,
+        pairingSessionId: cancelSessionHex,
+        genesisHash: genesisHashHex,
+        signingPublicKey: Buffer.from(joinDev.publicKey.toBytes()).toString('hex'),
+        credentialHash: joinCred.credentialHash,
+        requestHex: Buffer.from('cancel-request-' + runTag).toString('hex'),
+      },
+      owner.jwt
+    );
+    const cancelledJoin = await convexCall<{ status: string }>(
+      'mutation',
+      'e2eeJoinMailbox:cancel',
+      { workspaceId: e2eeWs.workspaceId, pairingSessionId: cancelSessionHex },
+      owner.jwt
+    );
+    assert.equal(cancelledJoin.status, 'cancelled');
+  }
+);
+
+test(
+  'e2eeAccountPairing:listPending, accountSecurityEvents:list, deviceAuth:validateCliToken, fast POST /__reset, and wire canary audit',
+  { timeout: 60_000 },
+  async (t) => {
+    const server = await startMobileSelfhostServer({
+      splitOrigins: true,
+      startDaemon: false,
+      buildIfMissing: false,
+    });
+    t.after(() => server.close());
+
+    assert.ok(server.caCertPath);
+    const caPem = readFileSync(server.caCertPath);
+    const dispatcher = new Agent({ connect: { ca: caPem, rejectUnauthorized: true } });
+    t.after(() => dispatcher.close());
+
+    const { convexUrl, siteUrl, testAccount, e2eeWorkspaceId } = server.readyInfo;
+    const postJson = (url: string, body: unknown, bearer?: string) =>
+      undiciFetch(url, {
+        dispatcher,
+        method: 'POST',
+        body: JSON.stringify(body),
+        headers: {
+          'content-type': 'application/json',
+          ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        },
+      });
+    const getJson = (url: string, bearer?: string) =>
+      undiciFetch(url, {
+        dispatcher,
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+      });
+    const convexCall = async <T = unknown,>(
+      kind: 'query' | 'mutation' | 'action',
+      path: string,
+      args: Record<string, unknown>,
+      jwt?: string
+    ): Promise<T> => {
+      const res = await postJson(
+        `${convexUrl}/api/${kind}`,
+        { path, args: [args], format: 'convex_encoded_json' },
+        jwt
+      );
+      const payload = (await res.json()) as { status?: string; value?: T; errorMessage?: string };
+      if (res.status !== 200 || payload.status !== 'success') {
+        throw new Error(`Convex ${kind} ${path} failed (${res.status}): ${payload.errorMessage}`);
+      }
+      return payload.value as T;
+    };
+
+    const signInRes = await postJson(siteUrl + '/api/auth/sign-in/email', {
+      email: testAccount.email,
+      password: testAccount.password,
+    });
+    assert.equal(signInRes.status, 200);
+    const { token: ownerTok } = (await signInRes.json()) as { token: string };
+    const { token: ownerJwt } = (await (
+      await getJson(siteUrl + '/api/auth/convex/token', ownerTok)
+    ).json()) as { token: string };
+
+    // 1. CLI device authorization + deviceAuth:validateCliToken (both TS direct & Convex formats)
+    const devCodeRes = await postJson(siteUrl + '/api/auth/device/code', {
+      client_id: 'lody-cli',
+    });
+    assert.equal(devCodeRes.status, 200);
+    const devCode = (await devCodeRes.json()) as {
+      device_code: string;
+      user_code: string;
+      verification_uri: string;
+    };
+    const devCheck = await getJson(
+      `${siteUrl}/api/auth/device?user_code=${encodeURIComponent(devCode.user_code)}`,
+      ownerTok
+    );
+    assert.equal(devCheck.status, 200);
+    assert.partialDeepStrictEqual(await devCheck.json(), { status: 'pending' });
+
+    const approveRes = await postJson(
+      siteUrl + '/api/cli/device/approve',
+      { userCode: devCode.user_code },
+      ownerTok
+    );
+    assert.equal(approveRes.status, 200);
+
+    const tokenRes = await postJson(siteUrl + '/api/auth/device/token', {
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      device_code: devCode.device_code,
+      client_id: 'lody-cli',
+    });
+    assert.equal(tokenRes.status, 200);
+    const { access_token: cliToken } = (await tokenRes.json()) as { access_token: string };
+    assert.ok(cliToken.startsWith('lody_cli_'));
+
+    const directValidate = await postJson(siteUrl + '/api/query', {
+      path: 'deviceAuth:validateCliToken',
+      args: [{ token: cliToken }],
+    });
+    assert.equal(directValidate.status, 200);
+    assert.partialDeepStrictEqual(await directValidate.json(), {
+      valid: true,
+      userId: testAccount.userId,
+      user: { email: testAccount.email },
+    });
+
+    const invalidValidate = await postJson(siteUrl + '/api/query', {
+      path: 'deviceAuth:validateCliToken',
+      args: [{ token: 'bogus_cli_token' }],
+    });
+    assert.equal(invalidValidate.status, 200);
+    assert.deepEqual(await invalidValidate.json(), { valid: false, reason: 'invalid_token' });
+
+    const convexValidate = await convexCall<{ valid: boolean; userId: string }>(
+      'query',
+      'deviceAuth:validateCliToken',
+      { token: cliToken }
+    );
+    assert.equal(convexValidate.valid, true);
+    assert.equal(convexValidate.userId, testAccount.userId);
+
+    // 2. e2eeAccountPairing:listPending parity & accountSecurityEvents:list
+    const pairingSecret = randomBytes(16);
+    const pairingKeys = expectOkResult(derivePairingKeys(pairingSecret));
+    const expiresAt = Date.now() + 180_000;
+    const pairingReq = {
+      account: testAccount.email,
+      lookupId: pairingKeys.lookupId,
+      direction: 'requester-shows' as const,
+      deviceName: 'Test Pairing Device',
+      expiresAt,
+      rows: [
+        {
+          genesis: randomBytes(32),
+          possessionEvidence: randomBytes(16),
+          credentialHash: randomBytes(32),
+        },
+      ],
+    };
+    const reqBytes = expectOkResult(encodePairingRequest(pairingReq));
+    const reqTag = expectOkResult(pairingRequestTag(pairingKeys, pairingReq));
+    const lookupHex = Buffer.from(pairingKeys.lookupId).toString('hex');
+    const createdPairing = await convexCall<{ requestId: string; status: string }>(
+      'mutation',
+      'e2eeAccountPairing:submit',
+      {
+        lookupId: lookupHex,
+        deviceName: 'Test Pairing Device',
+        expiresAt,
+        requestHex: Buffer.from(reqBytes).toString('hex'),
+        requestTagHex: Buffer.from(reqTag).toString('hex'),
+        workspaces: [{ workspaceId: e2eeWorkspaceId, genesisHash: '00'.repeat(32) }],
+      },
+      ownerJwt
+    );
+    assert.equal(createdPairing.status, 'pending');
+
+    const pendingA = await convexCall<Array<{ requestId: string }>>(
+      'query',
+      'e2eeAccountPairing:pending',
+      {},
+      ownerJwt
+    );
+    const pendingB = await convexCall<Array<{ requestId: string }>>(
+      'query',
+      'e2eeAccountPairing:listPending',
+      {},
+      ownerJwt
+    );
+    assert.deepEqual(pendingB, pendingA);
+    assert.ok(pendingB.some((p) => p.requestId === createdPairing.requestId));
+
+    await convexCall(
+      'mutation',
+      'e2eeRecoveryVault:reserveReplacementVault',
+      { vaultId: `vault-${randomBytes(4).toString('hex')}` },
+      ownerJwt
+    );
+    const secPage = await convexCall<{
+      events: Array<{ id: string; kind: string }>;
+      nextCursor: string | null;
+    }>('query', 'accountSecurityEvents:list', { limit: 10 }, ownerJwt);
+    assert.ok(secPage.events.some((e) => e.kind === 'vault_replacement_reserved'));
+
+    // 3. Wire canary detection across newly added routes & fast POST /__reset (<200ms)
+    const canarySecret = `CANARY_MULTI_${randomBytes(6).toString('hex')}`;
+    const regCanary = await postJson(convexUrl + '/__audit/canaries', {
+      label: 'userPrompt',
+      text: canarySecret,
+    });
+    assert.equal(regCanary.status, 201);
+
+    await postJson(siteUrl + '/api/auth/update-user', { name: `Leaked ${canarySecret}` }, ownerTok);
+    await postJson(
+      convexUrl + '/api/mutation',
+      {
+        path: 'e2eeJoinMailbox:begin',
+        args: [
+          {
+            workspaceId: e2eeWorkspaceId,
+            pairingSessionId: canarySecret,
+            genesisHash: '00'.repeat(32),
+            signingPublicKey: '00'.repeat(32),
+            credentialHash: '00'.repeat(32),
+            requestHex: 'aa',
+          },
+        ],
+        format: 'convex_encoded_json',
+      },
+      ownerJwt
+    );
+
+    const violationsRes = await getJson(convexUrl + '/__audit/violations');
+    assert.equal(violationsRes.status, 200);
+    const violations = (await violationsRes.json()) as Array<{
+      label: string;
+      route: string;
+      surface: string;
+    }>;
+    assert.ok(
+      violations.some((v) => v.label === 'userPrompt' && v.route.includes('update-user')),
+      `Expected wire canary leak detection on /api/auth/update-user, got: ${JSON.stringify(violations)}`
+    );
+    assert.ok(
+      violations.some((v) => v.label === 'userPrompt' && v.surface === 'body'),
+      `Expected body canary violation on mutation route, got: ${JSON.stringify(violations)}`
+    );
+
+    const resetRes = await postJson(convexUrl + '/__reset', { hard: false });
+    assert.equal(resetRes.status, 200);
+    const resetBody = (await resetRes.json()) as { ok: boolean; resetMs: number };
+    assert.equal(resetBody.ok, true);
+    assert.ok(
+      resetBody.resetMs < 200,
+      `Expected POST /__reset < 200ms, got ${resetBody.resetMs}ms`
+    );
+
+    const postResetViolations = (await (
+      await getJson(convexUrl + '/__audit/violations')
+    ).json()) as unknown[];
+    assert.equal(postResetViolations.length, 0);
+
+    const afterResetSignIn = await postJson(siteUrl + '/api/auth/sign-in/email', {
+      email: testAccount.email,
+      password: testAccount.password,
+    });
+    assert.equal(afterResetSignIn.status, 200);
+    const { token: freshTok } = (await afterResetSignIn.json()) as { token: string };
+    const { token: freshJwt } = (await (
+      await getJson(siteUrl + '/api/auth/convex/token', freshTok)
+    ).json()) as { token: string };
+    assert.deepEqual(await convexCall('query', 'e2eeAccountPairing:listPending', {}, freshJwt), []);
+    const secAfter = await convexCall<{ events: unknown[] }>(
+      'query',
+      'accountSecurityEvents:list',
+      { limit: 10 },
+      freshJwt
+    );
+    assert.equal(secAfter.events.length, 0);
+    assert.deepEqual(
+      await (
+        await postJson(siteUrl + '/api/query', {
+          path: 'deviceAuth:validateCliToken',
+          args: [{ token: cliToken }],
+        })
+      ).json(),
+      { valid: false, reason: 'invalid_token' }
+    );
+  }
+);
+
+test(
+  '--ws-daemon CLI flag and enableDaemonStreamsWs: true run real Rust daemon over /ds/ws',
+  { timeout: 120_000 },
+  async (t) => {
+    const cliReadyDir = mkdtempSync(join(tmpdir(), 'lody-selfhost-ws-cli-'));
+    const cliReadyFile = join(cliReadyDir, 'ready.json');
+    const cliPort = await getFreePort();
+    const cliChild = spawn(
+      process.execPath,
+      [
+        '--no-use-env-proxy',
+        '--import',
+        './apps/electron/scripts/node-test-ts-resolve.mjs',
+        'apps/cli-rs/parity-e2e/mobile-selfhost-server.mts',
+        '--http-only',
+        '--ws-daemon',
+        '--port',
+        String(cliPort),
+        '--ready-file',
+        cliReadyFile,
+        '--no-daemon',
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    try {
+      await waitUntil(
+        () => (existsSync(cliReadyFile) ? JSON.parse(readFileSync(cliReadyFile, 'utf8')) : null),
+        'mobile-selfhost-server --ws-daemon ready file',
+        20_000
+      );
+      cliChild.kill('SIGTERM');
+      await once(cliChild as unknown as NodeJS.EventEmitter, 'exit', {
+        signal: AbortSignal.timeout(10_000),
+      });
+    } finally {
+      if (cliChild.exitCode === null) cliChild.kill('SIGKILL');
+      rmSync(cliReadyDir, { recursive: true, force: true });
+    }
+
+    const server = await startMobileSelfhostServer({
+      enableDaemonStreamsWs: true,
+      buildIfMissing: false,
+    });
+    t.after(() => server.close());
+
+    assert.ok(server.caCertPath);
+    const caPem = readFileSync(server.caCertPath);
+    const tlsAgent = new Agent({ connect: { ca: caPem, rejectUnauthorized: true } });
+    t.after(() => tlsAgent.close());
+    const httpsFetch = (pathOrUrl: string, init: Record<string, unknown> = {}) => {
+      const target = pathOrUrl.startsWith('http') ? pathOrUrl : `${server.httpsOrigin}${pathOrUrl}`;
+      return undiciFetch(target, {
+        ...init,
+        dispatcher: tlsAgent,
+      } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
+    };
+
+    const signInRes = await httpsFetch('/api/auth/sign-in/email', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: server.readyInfo.testAccount.email,
+        password: server.readyInfo.testAccount.password,
+      }),
+    });
+    assert.equal(signInRes.status, 200);
+    const { token: sessionToken } = (await signInRes.json()) as { token: string };
+    const { token: convexJwt } = (await (
+      await httpsFetch('/api/auth/convex/token', {
+        headers: { authorization: `Bearer ${sessionToken}` },
+      })
+    ).json()) as { token: string };
+    const { token: streamsToken } = (await (
+      await httpsFetch('/api/loro-streams/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${convexJwt}` },
+        body: JSON.stringify({ workspaceId: server.readyInfo.workspaceId }),
+      })
+    ).json()) as { token: string };
+
+    // Wait for Rust daemon to connect and announce machine presence over /ds/ws
+    const presenceWs = new WebSocket(`${server.wsOrigin}/ds/ws`, DS_WS_SUBPROTOCOL_V1_1, {
+      ca: caPem,
+      headers: { authorization: `Bearer ${streamsToken}` },
+    });
+    try {
+      const frames = on(presenceWs, 'message', { signal: AbortSignal.timeout(20_000) });
+      const nextFrame = async () => {
+        const { value } = await frames.next();
+        assert.ok(value);
+        return decodeServerFrame(new Uint8Array(value[0]), true);
+      };
+      assert.equal((await nextFrame()).type, 'auth_ok');
+      const joinOk = nextFrame();
+      presenceWs.send(
+        encodeClientFrame(
+          {
+            type: 'eph_join',
+            alias: 1,
+            stream: `lody/${server.readyInfo.workspaceId}:meta`,
+            channel: 'presence',
+            noEcho: true,
+          },
+          true
+        )
+      );
+      assert.equal((await joinOk).type, 'eph_join_ok');
+      const presence = new EphemeralStore(presenceShared.LODY_PRESENCE_TTL_MS);
+      try {
+        for (;;) {
+          const frame = await nextFrame();
+          assert.equal(frame.type, 'eph_data');
+          if (!frame.payload.length) continue;
+          presence.apply(frame.payload);
+          const states = presenceShared.parseLodyPresenceStates(presence.getAllStates());
+          if (
+            presenceShared
+              .collectOnlineMachineIdsFromPresence(states, Date.now())
+              .has(server.readyInfo.machineId)
+          ) {
+            break;
+          }
+        }
+      } finally {
+        presence.destroy();
+        await frames.return?.();
+      }
+    } finally {
+      presenceWs.terminate();
+    }
+
+    const wsId = server.readyInfo.workspaceId;
+    const sid = randomUUID();
+    const roomId = `session-${sid}`;
+    const nonce = randomBytes(12).toString('hex');
+    const sessStreamUrl = `${server.httpsOrigin}/ds/lody/${encodeURIComponent(`${wsId}:s:${sid}`)}`;
+    const putSess = await httpsFetch(sessStreamUrl, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        authorization: `Bearer ${streamsToken}`,
+      },
+    });
+    assert.ok(putSess.ok || putSess.status === 409);
+    await putSess.arrayBuffer();
+
+    const sessDoc = new LoroDoc();
+    const sessCrdt = new streamsLoro.StreamsCrdt({
+      streamUrl: sessStreamUrl,
+      adapter: streamsLoro.createLoroDocAdapter(sessDoc),
+      auth: async () => streamsToken,
+      fetch: (input: string, init?: RequestInit) =>
+        httpsFetch(input, init as Record<string, unknown>),
+    });
+    await sessCrdt.join();
+    const metaFlock = new Flock('ws-daemon-meta');
+    const metaCrdt = new streamsFlock.StreamsCrdt({
+      streamUrl: `${server.httpsOrigin}/ds/lody/${encodeURIComponent(`${wsId}:meta`)}`,
+      adapter: streamsFlock.createFlockAdapter(metaFlock),
+      auth: async () => streamsToken,
+      fetch: (input: string, init?: RequestInit) =>
+        httpsFetch(input, init as Record<string, unknown>),
+    });
+    await metaCrdt.join();
+
+    const turnId = `turn-${nonce}`;
+    appendSessionUserTurn(sessDoc, sid, turnId, `WS daemon roundtrip [NONCE:${nonce}]`, {
+      userId: server.readyInfo.testAccount.userId,
+      agentType: server.readyInfo.agentType,
+    });
+    assert.equal((await sessCrdt.sync()).ok, true);
+
+    metaFlock.set(['e', roomId], true);
+    metaFlock.set(['m', roomId, 'id'], sid);
+    metaFlock.set(['m', roomId, 'machineId'], server.readyInfo.machineId);
+    metaFlock.set(['m', roomId, 'userId'], server.readyInfo.testAccount.userId);
+    metaFlock.set(['m', roomId, 'cliType'], 'custom');
+    metaFlock.set(['m', roomId, 'agentType'], server.readyInfo.agentType);
+    metaFlock.set(['m', roomId, 'agentConfigId'], server.readyInfo.agentConfigId);
+    metaFlock.set(['m', roomId, 'isArchived'], false);
+    metaFlock.set(['m', roomId, 'createdAt'], new Date().toISOString());
+    metaFlock.set(['m', roomId, 'status'], { type: 'initializing' });
+    metaFlock.set(['m', roomId, 'historyBackend'], 'loro');
+    metaFlock.set(['m', roomId, 'latestUserMsgId'], turnId);
+    metaFlock.set(['m', roomId, 'project'], {
+      type: 'local',
+      id: server.readyInfo.localProjectId,
+      name: 'sample-repo',
+      path: server.projectDir,
+    });
+    assert.equal((await metaCrdt.sync()).ok, true);
+
+    const assistantReply = await waitUntil(
+      async () => {
+        await sessCrdt.sync();
+        const json = sessDoc.toJSON() as {
+          history?: Array<{
+            role?: string;
+            userTurnId?: string;
+            finished?: boolean;
+            items?: Array<{ type?: string; text?: string }>;
+          }>;
+        };
+        const hist = Array.isArray(json.history) ? json.history : [];
+        return (
+          hist.find(
+            (h) => h.role === 'assistant' && h.userTurnId === turnId && h.finished === true
+          ) ?? null
+        );
+      },
+      'daemon + scripted-acp assistant reply with LODY_LORO_STREAMS_WS_ENABLED=true',
+      25_000
+    );
+    const replyText = (assistantReply.items ?? [])
+      .filter((i) => i.type === 'text')
+      .map((i) => i.text ?? '')
+      .join('');
+    assert.ok(replyText.includes(nonce));
+
+    await sessCrdt.close?.();
+    await metaCrdt.close?.();
+    sessDoc.free();
+    metaFlock.free?.();
+  }
+);
