@@ -145,7 +145,7 @@ export function useBotActionExecutor(options: {
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const preferredMergeMethod = usePreferredPrMergeMethod();
   const acceptTasks = useAcceptBotTasks();
-  const { addSessionHistory } = useSessionActions();
+  const { addSessionHistory, requestSessionDispatch, touchSessionActivity } = useSessionActions();
 
   const persistActionResolution = useCallback(
     async (turnId: string, bubbleId: string, actionId: string, resolution: BotActionResolution) => {
@@ -606,7 +606,7 @@ export function useBotActionExecutor(options: {
           ...(targetMeta.acpSessionId ? { resume: targetMeta.acpSessionId } : {}),
         });
         let persistedOnAccept = false;
-        await addSessionHistory(
+        const entry = await addSessionHistory(
           targetSessionId,
           {
             role: 'user',
@@ -630,6 +630,13 @@ export function useBotActionExecutor(options: {
             },
           }
         );
+        void touchSessionActivity(targetSessionId).catch(() => {});
+        await requestSessionDispatch(targetSessionId, entry.id, {
+          entry,
+          inputConfig,
+          machineId: targetMeta.machineId,
+          receiptPersisted: true,
+        });
         if (!persistedOnAccept) {
           await persistActionResolution(turnId, bubbleId, action.id, {
             status: 'executed',
@@ -673,8 +680,10 @@ export function useBotActionExecutor(options: {
       onPrefillCoordinatorPrompt,
       onSendCoordinatorPrompt,
       persistActionResolution,
+      requestSessionDispatch,
       store,
       tasks,
+      touchSessionActivity,
     ]
   );
 

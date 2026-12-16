@@ -37,6 +37,7 @@ import { userAtom } from '@/atoms';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { usePermissionResponse } from '@/hooks/use-permission-response';
+import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail } from '@/hooks/use-conversation-view';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
@@ -761,6 +762,7 @@ function LiveChildAttentionCard({
   const currentUser = useAtomValue(userAtom);
   const childSessionId = session.id;
   const { history, addHistory } = useSessionDoc(childSessionId);
+  const { requestSessionDispatch, touchSessionActivity } = useSessionActions();
   const { availableTurns } = useConversationTail(history, { extendToLastUserTurn: true });
   const { respondToPermission, isReady } = usePermissionResponse();
   const [questionSendingOptionId, setQuestionSendingOptionId] = useState<string | null>(null);
@@ -805,7 +807,7 @@ function LiveChildAttentionCard({
       agentType: session.agentType,
       ...(session.acpSessionId ? { resume: session.acpSessionId } : {}),
     });
-    await addHistory(
+    const { entry } = await addHistory(
       {
         role: 'user',
         userId,
@@ -819,6 +821,13 @@ function LiveChildAttentionCard({
       },
       { delivery: { kind: 'dispatch' } }
     );
+    void touchSessionActivity(childSessionId).catch(() => {});
+    await requestSessionDispatch(childSessionId, entry.id, {
+      entry,
+      inputConfig,
+      machineId: session.machineId,
+      receiptPersisted: true,
+    });
   };
 
   if (activePermission && activePermission.isAskUserQuestion) {
