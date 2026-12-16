@@ -5148,8 +5148,7 @@ export async function sendSessionChatResult(
       undefined,
       chatActivityOptions
     );
-    // Bound setup separately: cold connections must not consume the offer's
-    // five-second response budget. Late setup must never send after fallback.
+    // Bound setup separately. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const inputConfig = steerInputConfig;
@@ -5177,7 +5176,6 @@ export async function sendSessionChatResult(
           userId: requesterUserId,
           timestamp: userTurn.timestamp,
           inputConfig,
-          timeoutMs: 5_000,
         });
       }
     );

@@ -4021,7 +4021,8 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionSteerResponse | null> {
     return (await this.sendRequest({
       method: 'session/steer',
-      timeoutMs: options.timeoutMs ?? 5_000,
+      // Allow the host's 15s adapter verdict plus cloud authorization and transport.
+      timeoutMs: options.timeoutMs ?? (this.options.signSessionControl ? 30_000 : 5_000),
       params: {
         sessionId: options.sessionId,
         expectedTurnId: options.expectedTurnId,

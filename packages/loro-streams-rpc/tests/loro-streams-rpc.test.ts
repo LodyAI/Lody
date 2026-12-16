@@ -4347,21 +4347,35 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
     }
   });
 
-  it('sends the exact signed cancel envelope without proxy rewriting or unsigned fallback', async () => {
+  it('sends the exact signed control envelope without proxy rewriting or unsigned fallback', async () => {
     let dispatcher: LoroStreamsRpcResponseDispatcher;
     let appended: unknown;
     const streamClient: LoroStreamsJsonStreamClient = {
       ensureJsonStream: async () => {},
       appendJson: async (_, payload) => {
         appended = payload;
-        const req = payload as { id: string; machineId: string };
+        const req = payload as {
+          id: string;
+          machineId: string;
+          method: 'session/steer' | 'session/cancel';
+        };
         await dispatcher.acceptAuthenticatedResponse({
           jsonrpc: '2.0',
           rpcVersion: '1',
           machineId: req.machineId,
-          method: 'session/cancel',
+          method: req.method,
           id: req.id,
-          result: { type: 'session/cancel_response', sessionId: 'session-x', success: true },
+          result:
+            req.method === 'session/steer'
+              ? {
+                  type: 'session/steer_response',
+                  sessionId: 'session-x',
+                  userTurnId: 'steer',
+                  applied: false,
+                  disposition: 'delivery-unknown',
+                  recoveryOwned: true,
+                }
+              : { type: 'session/cancel_response', sessionId: 'session-x', success: true },
         });
         return 'next';
       },
@@ -4395,8 +4409,7 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
           machineId: 'dest',
           workspaceId: 'ws',
           replyTo: 'ws:rpc:res:a',
-          method: 'session/cancel',
-          params: { turnId: 'turn', sessionId: 'session-x' },
+          params: { sessionId: 'session-x' },
         });
         return 'one-use';
       },
@@ -4406,10 +4419,26 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
       expect(
         await client.requestSessionCancel({ sessionId: 'session-x' as SessionId, turnId: 'turn' })
       ).toMatchObject({ success: true });
+      expect(JSON.parse(signed)).toMatchObject({
+        method: 'session/cancel',
+        params: { turnId: 'turn' },
+      });
       expect(appended).toEqual({
         ...JSON.parse(signed),
         params: { intent: signed, requestToken: 'one-use' },
       });
+      expect(
+        await client.requestSessionSteer({
+          sessionId: 'session-x',
+          expectedTurnId: 'turn',
+          userTurnId: 'steer',
+          userId: 'owner',
+          timestamp: '2026-07-11T00:00:00.000Z',
+          inputConfig: { prompt: 'change direction' },
+        })
+      ).toMatchObject({ disposition: 'delivery-unknown', recoveryOwned: true });
+      const steer = JSON.parse(signed);
+      expect(steer.expiresAt - steer.sentAt).toBeGreaterThan(15000);
     } finally {
       client.stop();
       dispatcher.stop();
