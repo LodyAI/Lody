@@ -383,6 +383,10 @@ function sender() {
 }
 /** Main-owned reader for a joined member's first full round after its key is installed. */
 const MEMBER_SETTLE_READER = -1
+/** Management commands whose own ledger record publishes the next epoch. */
+const EPOCH_PUBLISHING_COMMANDS: ReadonlySet<string> = new Set<
+  import('../../services/e2ee-management.mjs').DesktopE2eeManagementCommand['type']
+>(['rotate', 'revokeAndRotate', 'revokeCloudMachine'])
 const REFRESH_KEY_MODES: ReadonlySet<unknown> = new Set<E2eeRefreshKeyMode>([
   'none',
   'receive',
@@ -3267,8 +3271,15 @@ export class E2eeIpc extends ProductWindowIpcService {
       )
     // The publishing device distributes a newly published epoch to remaining recipients
     // (machines included). Publication already succeeded, so a failed round leaves the
-    // command's result unchanged.
-    if (command.type === 'rotate' || command.type === 'revokeAndRotate')
+    // command's result unchanged. Any command first finishes a rotation an interrupted
+    // earlier command left pending, so an advanced epoch also counts as publication.
+    const published =
+      EPOCH_PUBLISHING_COMMANDS.has(command.type) ||
+      (await peekDesktopE2eeReader(workspaceId, id, (owner) => owner.host.status(workspaceId)).then(
+        (after) => after.epoch > access.status.epoch,
+        () => false
+      ))
+    if (published)
       await this.refreshLedger(workspaceId, { keyMode: 'distribute' }).catch((error) => {
         console.warn('[e2ee] post-rotation key distribution failed', error)
       })
