@@ -1039,6 +1039,7 @@ const CLAUDE_STATIC_MODES: StaticBuiltinAcpCapabilities['modes'] = [
  *   short name fits better than a glyph).
  *
  * Classification is by semantics (see each mode's description), NOT by name.
+ * Mode IDs are normalized across vendor spellings before classification.
  */
 export type PermissionModeFaceKind =
   | 'read-only'
@@ -1052,8 +1053,26 @@ export type PermissionModeFace =
   | { kind: 'hidden' }
   | { kind: PermissionModeFaceKind; tone: 'neutral' | 'warning'; render: 'icon' | 'auto-label' };
 
+/**
+ * Mode IDs come from each ACP agent's own vocabulary: Claude Code uses
+ * camelCase (`acceptEdits`, `dontAsk`, `bypassPermissions`) while Antigravity
+ * and other ACP agents use kebab-case (`accept-edits`, ...). Normalize known
+ * spellings to one canonical kebab-case form so every mode face, icon, and
+ * label reads the same semantic mode identically. Unknown IDs pass through.
+ */
+const PERMISSION_MODE_ID_ALIASES: Readonly<Record<string, string>> = {
+  acceptEdits: 'accept-edits',
+  dontAsk: 'dont-ask',
+  bypassPermissions: 'bypass-permissions',
+};
+
+export function normalizePermissionModeId(modeId: string): string {
+  return PERMISSION_MODE_ID_ALIASES[modeId] ?? modeId;
+}
+
 export function classifyPermissionModeFace(modeId: string | null | undefined): PermissionModeFace {
-  switch (modeId) {
+  if (!modeId) return { kind: 'hidden' };
+  switch (normalizePermissionModeId(modeId)) {
     // Codex (CODEX_STATIC_MODES)
     case 'read-only':
       return { kind: 'read-only', tone: 'neutral', render: 'icon' };
@@ -1064,19 +1083,19 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
     case 'agent-full-access':
     case 'danger-full-access':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
-    // Claude (CLAUDE_STATIC_MODES)
+    // Claude (CLAUDE_STATIC_MODES), including Antigravity's kebab-case spellings
     case 'auto':
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'default':
       return { kind: 'hidden' };
-    case 'acceptEdits':
+    case 'accept-edits':
       return { kind: 'accept-edits', tone: 'neutral', render: 'icon' };
     case 'plan':
       return { kind: 'plan', tone: 'neutral', render: 'icon' };
-    case 'dontAsk':
+    case 'dont-ask':
       // "Don't Ask" skips the human approval prompt — flag it like full access.
       return { kind: 'deny', tone: 'warning', render: 'icon' };
-    case 'bypassPermissions':
+    case 'bypass-permissions':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
     case 'yolo':
     case 'always-approve':

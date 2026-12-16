@@ -7,6 +7,7 @@ import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
+  normalizePermissionModeId,
   readMessageAuthor,
   type AgentSwitchedMeta,
   type SessionLocalAttachment,
@@ -2303,9 +2304,10 @@ const formatConfigValue = (value: AcpConfigOptionValue, configId?: string): stri
 };
 
 const humanizeModeId = (modeId: string): string => {
-  if (modeId === 'default') return 'Default';
-  if (modeId === 'plan') return 'Plan';
-  if (modeId === 'acceptEdits') return 'Accept edits';
+  const normalized = normalizePermissionModeId(modeId);
+  if (normalized === 'default') return 'Default';
+  if (normalized === 'plan') return 'Plan';
+  if (normalized === 'accept-edits') return 'Accept edits';
   return humanizeConfigKey(modeId);
 };
 
