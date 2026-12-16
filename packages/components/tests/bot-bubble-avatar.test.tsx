@@ -195,6 +195,7 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
   it('renders equal-hierarchy options without duplicating bubble prose and collapses into a skipped receipt when choosing Not now', async () => {
     await initI18n('zh_CN');
     let dismissedCount = 0;
+    let customReplyCount = 0;
     const sampleCard = {
       kind: 'next_step' as const,
       title: '10 种 Lottie 头像可离线试玩',
@@ -225,6 +226,9 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
           card: sampleCard,
           hasBubbleBody: true,
           onExecuteAction: () => undefined,
+          onCustomReply: () => {
+            customReplyCount += 1;
+          },
           onDismiss: () => {
             dismissedCount += 1;
           },
@@ -235,6 +239,25 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
     expect(container!.textContent).not.toContain(sampleCard.title);
     expect(container!.textContent).not.toContain(sampleCard.summary);
     const optionBar = container!.querySelector('[data-bot-action-bar]');
+    const optionButtons = Array.from(
+      optionBar?.querySelectorAll<HTMLButtonElement>('button') ?? []
+    );
+    expect(optionButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      '检查小尺寸效果',
+      '自定义回复',
+      '暂不关注',
+    ]);
+    const customReplyBtn = optionBar?.querySelector<HTMLButtonElement>(
+      '[data-coordinator-card-custom-reply]'
+    );
+    expect(customReplyBtn).not.toBeNull();
+    await act(async () => {
+      customReplyBtn!.focus();
+      customReplyBtn!.click();
+    });
+    expect(customReplyCount).toBe(1);
+    expect(optionBar?.textContent).toContain('引用这条消息，在底部输入框中输入你的自定义回复。');
+
     const dismissBtn = optionBar?.querySelector<HTMLButtonElement>(
       '[data-coordinator-card-dismiss]'
     );

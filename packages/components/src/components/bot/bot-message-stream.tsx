@@ -1602,6 +1602,24 @@ function BotProactiveCardRow({
         superseded={isSuperseded}
         onOpenTask={coordinator?.openTask}
         onOpenPr={coordinator?.openPr}
+        onCustomReply={
+          coordinator?.onReplyToBubble
+            ? () =>
+                coordinator.onReplyToBubble!(
+                  createBotReplyRef({
+                    target: {
+                      kind: 'bot_bubble',
+                      turnId: messageId,
+                      bubbleId: entry.id,
+                    },
+                    existingThreadRootId:
+                      coordinator.activeThreadRootId ?? entry.replyTo?.threadRootId,
+                    author: 'bot',
+                    text: entry.body || resolvedCard.title,
+                  })
+                )
+            : undefined
+        }
         onDismiss={
           coordinator?.onDismissBubbleCard
             ? () =>

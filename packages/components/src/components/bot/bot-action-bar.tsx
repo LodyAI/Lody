@@ -8,13 +8,14 @@ import {
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
-import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { conversation } from '@/components/ai-gui/conversation.tokens.stylex';
 import {
   control,
   corner,
   duration,
   ease,
+  focus,
   radius,
   space,
   text,
@@ -28,6 +29,7 @@ import {
   GitMerge,
   GitPullRequest,
   MessageSquare,
+  Pencil,
   Play,
   Sparkles,
 } from 'lucide-react';
@@ -38,7 +40,9 @@ import type { ResolvedBotAction, ResolvedBotProactiveCard } from './bot-action-e
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 const COLLAPSE_EASE = 'cubic-bezier(0.2, 0, 0, 1)';
 const SUCCESS_FILM = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
-const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 14%)`;
+const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
+const INSET_FOCUS_RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
+const CUSTOM_REPLY_HINT_ID = '__custom_reply__';
 
 const styles = stylex.create({
   outerPresenceGrid: {
@@ -219,9 +223,19 @@ const styles = stylex.create({
   listStack: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 6,
+    gap: space[2],
     width: '100%',
     minWidth: 0,
+  },
+  listGroup: {
+    display: 'flex',
+    flexDirection: 'column',
+    width: '100%',
+    minWidth: 0,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    overflow: 'hidden',
   },
   listRow: {
     boxSizing: 'border-box',
@@ -230,38 +244,32 @@ const styles = stylex.create({
     gap: 10,
     width: '100%',
     minWidth: 0,
-    paddingBlock: 9,
-    paddingInline: 12,
+    paddingBlock: 10,
+    paddingInline: space[3],
     borderWidth: 0,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
+    borderStyle: 'none',
     backgroundColor: {
-      default: colors.raisedBackground,
-      ':hover': `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 4%)`,
+      default: 'transparent',
+      ':hover': colors.hoverFill,
     },
-    boxShadow: shadow.raised,
-    backgroundImage: sheen.raised,
+    boxShadow: { default: 'none', ':focus-visible': INSET_FOCUS_RING },
+    outlineStyle: 'none',
     color: colors.label,
     fontFamily: 'inherit',
     textAlign: 'start',
     cursor: 'pointer',
-    transitionProperty: 'background-color, opacity, transform',
+    transitionProperty: 'background-color, opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
-    ':active': { transform: 'translateY(1px)' },
   },
-  listRowPrimary: {
-    boxShadow: `0 0 0 1.5px ${colors.accent}, ${shadow.raised}`,
-  },
-  listRowPassive: {
-    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
-    backgroundImage: 'none',
-    boxShadow: 'none',
-    color: colors.secondaryLabel,
+  listRowSeparated: {
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
   },
   listRowStatic: {
     cursor: 'default',
-    ':active': { transform: 'none' },
+    backgroundColor: 'transparent',
   },
   listRowDisabled: {
     opacity: control.disabledOpacity,
@@ -272,28 +280,28 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-    width: 24,
-    height: 24,
+    width: 26,
+    height: 26,
     borderRadius: radius.small,
-    backgroundColor: colors.wellBackground,
+    cornerShape: corner.round,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
     color: colors.secondaryLabel,
   },
   listLeadPrimary: {
     backgroundColor: ACCENT_FILM,
+    boxShadow: 'none',
     color: colors.accent,
   },
   listLeadCompleted: {
     backgroundColor: SUCCESS_FILM,
+    boxShadow: 'none',
     color: colors.success,
-  },
-  listLeadPassive: {
-    backgroundColor: 'transparent',
-    color: colors.tertiaryLabel,
   },
   listBody: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 1,
+    gap: 2,
     flex: 1,
     minWidth: 0,
   },
@@ -308,6 +316,7 @@ const styles = stylex.create({
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     fontWeight: 500,
+    color: colors.label,
     overflowWrap: 'anywhere',
   },
   listDescription: {
@@ -321,9 +330,17 @@ const styles = stylex.create({
     alignItems: 'center',
     flexShrink: 0,
     color: colors.tertiaryLabel,
+    transitionProperty: 'color, transform',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   listTrailPrimary: {
     color: colors.accent,
+  },
+  listFooterRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
   },
   iconSlot: {
     flexShrink: 0,
@@ -382,12 +399,14 @@ export function BotDecisionOptionsList({
   actions,
   inFlightId,
   onSelectAction,
+  onCustomReply,
   onSkipForNow,
   layout = 'chips',
 }: {
   actions: readonly ResolvedBotAction[];
   inFlightId?: string | null;
   onSelectAction?: (action: BotActionSpec) => void;
+  onCustomReply?: () => void;
   onSkipForNow?: () => void;
   layout?: DecisionOptionsLayout;
 }) {
@@ -395,6 +414,11 @@ export function BotDecisionOptionsList({
   const busyAny = Boolean(inFlightId);
   const [hintId, setHintId] = useState<string | null>(null);
   const skipLabel = t('bot.card.skipForNow', 'Not now');
+  const customReplyLabel = t('bot.card.customReply', 'Custom reply');
+  const customReplyHint = t(
+    'bot.card.customReplyHint',
+    'Quote this message and type your own reply in the input box.'
+  );
 
   const resolveState = (resolved: ResolvedBotAction) => {
     const { spec, liveState } = resolved;
@@ -408,10 +432,15 @@ export function BotDecisionOptionsList({
 
   if (layout === 'chips') {
     const hinted =
-      actions.find((item) => item.spec.id === hintId) ??
-      actions.find((item) => item.spec.tone === 'primary' && item.liveState === 'ready') ??
-      null;
-    const hintText = hinted?.spec.description ?? hinted?.statusBadgeLabel ?? null;
+      hintId === CUSTOM_REPLY_HINT_ID
+        ? null
+        : (actions.find((item) => item.spec.id === hintId) ??
+          actions.find((item) => item.spec.tone === 'primary' && item.liveState === 'ready') ??
+          null);
+    const hintText =
+      hintId === CUSTOM_REPLY_HINT_ID
+        ? customReplyHint
+        : (hinted?.spec.description ?? hinted?.statusBadgeLabel ?? null);
     return (
       <div {...stylex.props(styles.chipsStack)} data-bot-action-bar="">
         <div {...stylex.props(styles.chipsRow)} onPointerLeave={() => setHintId(null)}>
@@ -455,6 +484,28 @@ export function BotDecisionOptionsList({
               </Button>
             );
           })}
+          {onCustomReply ? (
+            <Button
+              size="small"
+              shape="pill"
+              variant="secondary"
+              disabled={busyAny}
+              title={customReplyHint}
+              data-coordinator-card-custom-reply=""
+              onPointerEnter={() => setHintId(CUSTOM_REPLY_HINT_ID)}
+              onFocus={() => setHintId(CUSTOM_REPLY_HINT_ID)}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (busyAny) return;
+                onCustomReply();
+              }}
+            >
+              <span {...stylex.props(styles.chipInner)}>
+                <Pencil size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                <span {...stylex.props(styles.chipLabel)}>{customReplyLabel}</span>
+              </span>
+            </Button>
+          ) : null}
           {onSkipForNow ? (
             <Button
               size="small"
@@ -479,91 +530,93 @@ export function BotDecisionOptionsList({
 
   return (
     <div {...stylex.props(styles.listStack)} data-bot-action-bar="">
-      {actions.map((resolved) => {
-        const { spec, liveState, statusBadgeLabel } = resolved;
-        const { isBusy, isCompleted, interactive, isPrimary } = resolveState(resolved);
-        const defaultIcon =
-          spec.intent.kind === 'session_dispatch'
-            ? 'play'
-            : spec.intent.kind === 'client_command'
-              ? 'check'
-              : 'sparkles';
-        return (
-          <button
-            key={spec.id}
-            type="button"
-            disabled={!interactive}
-            data-coordinator-action-id={spec.id}
-            data-coordinator-action-state={isBusy ? 'running' : liveState}
+      {actions.length > 0 ? (
+        <div {...stylex.props(styles.listGroup)}>
+          {actions.map((resolved, index) => {
+            const { spec, liveState, statusBadgeLabel } = resolved;
+            const { isBusy, isCompleted, interactive, isPrimary } = resolveState(resolved);
+            const defaultIcon =
+              spec.intent.kind === 'session_dispatch'
+                ? 'play'
+                : spec.intent.kind === 'client_command'
+                  ? 'check'
+                  : 'sparkles';
+            return (
+              <button
+                key={spec.id}
+                type="button"
+                disabled={!interactive}
+                data-coordinator-action-id={spec.id}
+                data-coordinator-action-state={isBusy ? 'running' : liveState}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (!interactive) return;
+                  onSelectAction?.(spec);
+                }}
+                {...stylex.props(
+                  styles.listRow,
+                  index > 0 && styles.listRowSeparated,
+                  !interactive && styles.listRowStatic,
+                  liveState === 'disabled' && styles.listRowDisabled
+                )}
+              >
+                <span
+                  {...stylex.props(
+                    styles.listLead,
+                    isPrimary && styles.listLeadPrimary,
+                    isCompleted && styles.listLeadCompleted
+                  )}
+                >
+                  {isBusy ? (
+                    <Spinner label={null} {...stylex.props(styles.spinner)} />
+                  ) : isCompleted ? (
+                    <Check size={13} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                  ) : (
+                    <ActionIcon icon={spec.icon} defaultKind={defaultIcon} />
+                  )}
+                </span>
+                <span {...stylex.props(styles.listBody)}>
+                  <span {...stylex.props(styles.listTitleRow)}>
+                    <span {...stylex.props(styles.listLabel)}>{spec.label}</span>
+                    {isPrimary ? (
+                      <Badge tone="running">{t('bot.card.recommended', 'Recommended')}</Badge>
+                    ) : null}
+                    {statusBadgeLabel ? <Badge tone="neutral">{statusBadgeLabel}</Badge> : null}
+                  </span>
+                  {spec.description ? (
+                    <span {...stylex.props(styles.listDescription)}>{spec.description}</span>
+                  ) : null}
+                </span>
+                {interactive ? (
+                  <span
+                    {...stylex.props(styles.listTrail, isPrimary && styles.listTrailPrimary)}
+                    aria-hidden="true"
+                  >
+                    <ArrowRight size={14} />
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+      {onSkipForNow ? (
+        <div {...stylex.props(styles.listFooterRow)}>
+          <Button
+            size="small"
+            variant="ghost"
+            disabled={busyAny}
+            data-coordinator-card-dismiss=""
             onClick={(event) => {
               event.stopPropagation();
-              if (!interactive) return;
-              onSelectAction?.(spec);
+              if (busyAny) return;
+              onSkipForNow();
             }}
-            {...stylex.props(
-              styles.listRow,
-              isPrimary && interactive && styles.listRowPrimary,
-              !interactive && styles.listRowStatic,
-              liveState === 'disabled' && styles.listRowDisabled
-            )}
           >
-            <span
-              {...stylex.props(
-                styles.listLead,
-                isPrimary && styles.listLeadPrimary,
-                isCompleted && styles.listLeadCompleted
-              )}
-            >
-              {isBusy ? (
-                <Spinner label={null} {...stylex.props(styles.spinner)} />
-              ) : isCompleted ? (
-                <Check size={13} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
-              ) : (
-                <ActionIcon icon={spec.icon} defaultKind={defaultIcon} />
-              )}
-            </span>
-            <span {...stylex.props(styles.listBody)}>
-              <span {...stylex.props(styles.listTitleRow)}>
-                <span {...stylex.props(styles.listLabel)}>{spec.label}</span>
-                {isPrimary ? (
-                  <Badge tone="running">{t('bot.card.recommended', 'Recommended')}</Badge>
-                ) : null}
-                {statusBadgeLabel ? <Badge tone="neutral">{statusBadgeLabel}</Badge> : null}
-              </span>
-              {spec.description ? (
-                <span {...stylex.props(styles.listDescription)}>{spec.description}</span>
-              ) : null}
-            </span>
-            {interactive ? (
-              <span
-                {...stylex.props(styles.listTrail, isPrimary && styles.listTrailPrimary)}
-                aria-hidden="true"
-              >
-                <ArrowRight size={14} />
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
-      {onSkipForNow ? (
-        <button
-          type="button"
-          disabled={busyAny}
-          data-coordinator-card-dismiss=""
-          onClick={(event) => {
-            event.stopPropagation();
-            if (busyAny) return;
-            onSkipForNow();
-          }}
-          {...stylex.props(styles.listRow, styles.listRowPassive)}
-        >
-          <span {...stylex.props(styles.listLead, styles.listLeadPassive)}>
-            <Clock size={13} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
-          </span>
-          <span {...stylex.props(styles.listBody)}>
-            <span {...stylex.props(styles.listLabel)}>{skipLabel}</span>
-          </span>
-        </button>
+            <Clock size={13} aria-hidden="true" />
+            {skipLabel}
+          </Button>
+        </div>
       ) : null}
     </div>
   );
@@ -579,12 +632,14 @@ export function BotProactiveCard({
   hasBubbleBody = true,
   superseded = false,
   onExecuteAction,
+  onCustomReply,
   onDismiss,
 }: {
   card: ResolvedBotProactiveCard;
   hasBubbleBody?: boolean;
   superseded?: boolean;
   onExecuteAction?: (action: BotActionSpec) => Promise<void> | void;
+  onCustomReply?: () => void;
   onDismiss?: () => Promise<void> | void;
   onOpenTask?: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
@@ -784,6 +839,7 @@ export function BotProactiveCard({
                   actions={card.actions}
                   inFlightId={inFlightId}
                   onSelectAction={onExecuteAction ? handleActionClick : undefined}
+                  onCustomReply={onCustomReply}
                   onSkipForNow={
                     activeSummary === null && onDismiss ? handleDismissClick : undefined
                   }

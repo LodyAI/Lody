@@ -1,14 +1,17 @@
 import * as stylex from '@stylexjs/stylex';
 import type { BotActionSpec, SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { field } from '@lody/ui/field/field.tokens.stylex';
 import { Spinner } from '@lody/ui/spinner';
+import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   ArrowUp,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   CornerDownRight,
   Hand,
   X,
@@ -35,6 +38,8 @@ const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 const SPRING = 'cubic-bezier(0.34, 1.56, 0.64, 1)';
 const INK_HOVER = `color-mix(in oklab, ${colors.label}, ${colors.background} 10%)`;
 const INK_MUTED = `color-mix(in oklab, ${colors.background} 62%, ${colors.label})`;
+const FIELD_FOCUS_RING = `inset 0 0 0 ${field.ringWidth} ${field.ring}`;
+const INSET_FOCUS_RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
 
 const islandPop = stylex.keyframes({
   '0%': { opacity: 0, transform: 'translateY(-8px) scale(0.7, 0.8)' },
@@ -195,52 +200,67 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     display: 'flex',
     flexDirection: 'column',
-    gap: space[3],
-    width: 'min(560px, 100%)',
-    maxHeight: 'min(70vh, 640px)',
-    overflowY: 'auto',
+    width: 'min(520px, 100%)',
+    maxHeight: 'min(72vh, 620px)',
+    overflow: 'hidden',
     minWidth: 0,
-    padding: space[3],
-    borderRadius: 22,
+    borderRadius: 18,
     cornerShape: corner.shape,
-    backgroundColor: colors.raisedBackground,
+    backgroundColor: colors.elevatedBackground,
     boxShadow: shadow.large,
     color: colors.label,
     transformOrigin: 'top center',
     animationName: { default: islandPop, [REDUCED_MOTION]: 'none' },
-    animationDuration: '380ms',
+    animationDuration: '340ms',
     animationTimingFunction: SPRING,
   },
   topBar: {
+    flexShrink: 0,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
     minWidth: 0,
+    paddingBlock: space[3],
+    paddingInline: space[4],
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
   },
   titleGroup: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[2],
+    gap: 10,
     minWidth: 0,
   },
   panelAvatar: {
-    width: 28,
-    height: 28,
+    width: 26,
+    height: 26,
     flexShrink: 0,
     objectFit: 'contain',
   },
   titleText: {
     display: 'flex',
     flexDirection: 'column',
+    gap: 1,
     minWidth: 0,
   },
   eyebrow: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
-    fontWeight: 600,
-    color: colors.warning,
+    fontWeight: 500,
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
+  },
+  eyebrowDot: {
+    width: 6,
+    height: 6,
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: colors.warning,
   },
   taskLine: {
     display: 'flex',
@@ -257,6 +277,8 @@ const styles = stylex.create({
     color: { default: colors.label, ':hover': colors.accent },
     textAlign: 'start',
     cursor: 'pointer',
+    transitionProperty: 'color',
+    transitionDuration: duration.fast,
   },
   taskLineStatic: {
     cursor: 'default',
@@ -279,54 +301,92 @@ const styles = stylex.create({
     gap: 2,
     flexShrink: 0,
   },
+  panelBody: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    overflowY: 'auto',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    paddingBlock: 14,
+    paddingInline: space[4],
+  },
   bubbleQuoteBox: {
     boxSizing: 'border-box',
-    maxHeight: 168,
+    maxHeight: 152,
     overflowY: 'auto',
-    paddingBlock: space[2],
-    paddingInline: space[3],
-    borderRadius: radius.large,
-    borderStartStartRadius: radius.mini,
-    cornerShape: corner.shape,
-    backgroundColor: colors.wellBackground,
+    paddingInlineStart: space[3],
+    borderInlineStartWidth: 2,
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: colors.separator,
+    color: colors.label,
     minWidth: 0,
   },
-  composerRow: {
+  composerSection: {
+    flexShrink: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    paddingTop: space[3],
+    paddingBottom: 10,
+    paddingInline: space[4],
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    backgroundColor: colors.elevatedBackground,
+  },
+  composerShell: {
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'flex-end',
-    gap: space[1.5],
+    gap: space[2],
+    width: '100%',
     minWidth: 0,
-    padding: 4,
+    paddingBlock: 4,
     paddingInlineStart: space[3],
-    borderRadius: radius.large,
-    cornerShape: corner.shape,
-    backgroundColor: colors.wellBackground,
+    paddingInlineEnd: 4,
+    borderRadius: radius.medium,
+    cornerShape: corner.round,
+    backgroundColor: field.background,
     boxShadow: {
-      default: shadow.inset,
-      ':focus-within': `${shadow.inset}, 0 0 0 2px ${colors.accent}`,
+      default: field.well,
+      ':focus-within': FIELD_FOCUS_RING,
     },
+    cursor: 'text',
     transitionProperty: 'box-shadow',
     transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   composerField: {
-    boxSizing: 'border-box',
     flex: 1,
     minWidth: 0,
     minHeight: 28,
     maxHeight: 96,
-    resize: 'none',
-    paddingBlock: 5,
+    paddingBlock: 4,
     paddingInline: 0,
-    borderWidth: 0,
-    backgroundColor: 'transparent',
     color: colors.label,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
-    fontFamily: 'inherit',
-    outline: 'none',
-    '::placeholder': {
-      color: colors.tertiaryLabel,
-    },
+    fontWeight: 400,
+    letterSpacing: 'normal',
+  },
+  footerBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minHeight: 24,
+  },
+  dismissButton: {
+    marginInlineStart: -8,
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+  },
+  footerHint: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+    userSelect: 'none',
   },
   spinner: {
     width: 14,
@@ -335,33 +395,54 @@ const styles = stylex.create({
   waitingSection: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 2,
+    gap: space[1.5],
     minWidth: 0,
   },
   waitingHeading: {
-    paddingInline: 4,
-    paddingBottom: 2,
+    paddingInline: 2,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     fontWeight: 600,
     color: colors.secondaryLabel,
   },
+  waitingList: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    overflow: 'hidden',
+  },
   waitingRow: {
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
+    width: '100%',
     minWidth: 0,
-    height: 34,
-    paddingInline: space[2],
+    minHeight: 36,
+    paddingBlock: 6,
+    paddingInline: space[3],
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderStyle: 'none',
     backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    boxShadow: { default: 'none', ':focus-visible': INSET_FOCUS_RING },
+    outlineStyle: 'none',
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     textAlign: 'start',
     cursor: 'pointer',
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  waitingRowSeparated: {
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
   },
   waitingIcon: {
     flexShrink: 0,
@@ -605,6 +686,7 @@ export function BotNeedsYouIslandBanner({
   const [draftByKey, setDraftByKey] = useState<Record<string, string>>({});
   const [isSubmittingReply, setIsSubmittingReply] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const {
     isOpen,
@@ -642,6 +724,17 @@ export function BotNeedsYouIslandBanner({
       document.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, [close, isOpen]);
+
+  const currentDraft = activeItem ? (draftByKey[activeItem.key] ?? '') : '';
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
+    }
+  }, [activeItem?.key, currentDraft, isOpen]);
 
   if (!isOpen && totalCount === 0) return null;
 
@@ -722,8 +815,6 @@ export function BotNeedsYouIslandBanner({
       </div>
     );
   }
-
-  const currentDraft = activeItem ? (draftByKey[activeItem.key] ?? '') : '';
 
   const advanceBeforeResolve = () => {
     if (pendingItems.length <= 1) return;
@@ -818,8 +909,8 @@ export function BotNeedsYouIslandBanner({
             <img
               src={coordinator?.botAvatarUrl || coordinatorIdleAvatarUrl}
               alt=""
-              width={28}
-              height={28}
+              width={26}
+              height={26}
               draggable={false}
               {...stylex.props(
                 styles.panelAvatar,
@@ -828,9 +919,12 @@ export function BotNeedsYouIslandBanner({
             />
             <div {...stylex.props(styles.titleText)}>
               <span {...stylex.props(styles.eyebrow)}>
-                {pendingItems.length > 1
-                  ? `${t('bot.needsYouIsland.button', 'Needs your input')} · ${activeIndex + 1} / ${pendingItems.length}`
-                  : t('bot.needsYouIsland.button', 'Needs your input')}
+                <span {...stylex.props(styles.eyebrowDot)} aria-hidden="true" />
+                <span>
+                  {pendingItems.length > 1
+                    ? `${t('bot.needsYouIsland.button', 'Needs your input')} · ${activeIndex + 1} / ${pendingItems.length}`
+                    : t('bot.needsYouIsland.button', 'Needs your input')}
+                </span>
               </span>
               {activeTask.number || activeTask.title ? (
                 <button
@@ -908,22 +1002,73 @@ export function BotNeedsYouIslandBanner({
           </div>
         </div>
 
-        {!activeItem ? null : (
-          <>
-            <div {...stylex.props(styles.bubbleQuoteBox)} data-coordinator-island-quote="">
-              <MarkdownRenderer text={activeItem.bubbleBody} size="sm" isStreaming={false} flush />
+        <div {...stylex.props(styles.panelBody)}>
+          {activeItem ? (
+            <>
+              <div {...stylex.props(styles.bubbleQuoteBox)} data-coordinator-island-quote="">
+                <MarkdownRenderer
+                  text={activeItem.bubbleBody}
+                  size="sm"
+                  isStreaming={false}
+                  flush
+                />
+              </div>
+
+              <BotDecisionOptionsList
+                layout="list"
+                actions={activeItem.card.actions}
+                inFlightId={inFlightActionId}
+                onSelectAction={coordinator?.onExecuteBubbleAction ? handleSelectAction : undefined}
+              />
+            </>
+          ) : null}
+
+          {waitingChildren.length > 0 ? (
+            <div {...stylex.props(styles.waitingSection)} data-coordinator-island-waiting="">
+              <span {...stylex.props(styles.waitingHeading)}>
+                {t('bot.board.statusPermission', 'Waiting for you to approve a request')}
+              </span>
+              <div {...stylex.props(styles.waitingList)}>
+                {waitingChildren.map((child, index) => (
+                  <button
+                    key={child.key}
+                    type="button"
+                    onClick={() => {
+                      close();
+                      coordinator?.openTask(child.sessionId);
+                    }}
+                    {...stylex.props(styles.waitingRow, index > 0 && styles.waitingRowSeparated)}
+                  >
+                    <Hand size={13} aria-hidden="true" {...stylex.props(styles.waitingIcon)} />
+                    {child.taskNumber !== null ? (
+                      <span {...stylex.props(styles.taskNum)}>
+                        {formatTaskNumber(child.taskNumber)}
+                      </span>
+                    ) : null}
+                    <span {...stylex.props(styles.taskTitle)}>{child.title}</span>
+                    <ChevronRight
+                      size={14}
+                      aria-hidden="true"
+                      {...stylex.props(styles.waitingChevron)}
+                    />
+                  </button>
+                ))}
+              </div>
             </div>
+          ) : null}
+        </div>
 
-            <BotDecisionOptionsList
-              layout="list"
-              actions={activeItem.card.actions}
-              inFlightId={inFlightActionId}
-              onSelectAction={coordinator?.onExecuteBubbleAction ? handleSelectAction : undefined}
-              onSkipForNow={coordinator?.onDismissBubbleCard ? handleSkipForNow : undefined}
-            />
-
-            <div {...stylex.props(styles.composerRow)}>
-              <textarea
+        {activeItem ? (
+          <div {...stylex.props(styles.composerSection)}>
+            <div
+              onClick={() => textareaRef.current?.focus()}
+              {...stylex.props(styles.composerShell)}
+            >
+              <Textarea
+                ref={textareaRef}
+                appearance="bare"
+                resize="none"
+                focusRing={false}
                 rows={1}
                 value={currentDraft}
                 disabled={isSubmittingReply || Boolean(inFlightActionId)}
@@ -945,7 +1090,7 @@ export function BotNeedsYouIslandBanner({
                     void handleSubmitCustomReply();
                   }
                 }}
-                {...stylex.props(styles.composerField)}
+                xstyle={styles.composerField}
               />
               <Button
                 icon
@@ -953,49 +1098,43 @@ export function BotNeedsYouIslandBanner({
                 shape="pill"
                 variant="primary"
                 disabled={!currentDraft.trim() || isSubmittingReply || Boolean(inFlightActionId)}
-                onClick={() => void handleSubmitCustomReply()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleSubmitCustomReply();
+                }}
                 title={t('bot.needsYouIsland.sendReply', 'Send reply')}
                 aria-label={t('bot.needsYouIsland.sendReply', 'Send reply')}
               >
                 {isSubmittingReply ? (
                   <Spinner label={null} {...stylex.props(styles.spinner)} />
                 ) : (
-                  <ArrowUp size={15} aria-hidden="true" />
+                  <ArrowUp size={14} aria-hidden="true" />
                 )}
               </Button>
             </div>
-          </>
-        )}
-
-        {waitingChildren.length > 0 ? (
-          <div {...stylex.props(styles.waitingSection)} data-coordinator-island-waiting="">
-            <span {...stylex.props(styles.waitingHeading)}>
-              {t('bot.board.statusPermission', 'Waiting for you to approve a request')}
-            </span>
-            {waitingChildren.map((child) => (
-              <button
-                key={child.key}
-                type="button"
-                onClick={() => {
-                  close();
-                  coordinator?.openTask(child.sessionId);
-                }}
-                {...stylex.props(styles.waitingRow)}
-              >
-                <Hand size={13} aria-hidden="true" {...stylex.props(styles.waitingIcon)} />
-                {child.taskNumber !== null ? (
-                  <span {...stylex.props(styles.taskNum)}>
-                    {formatTaskNumber(child.taskNumber)}
-                  </span>
-                ) : null}
-                <span {...stylex.props(styles.taskTitle)}>{child.title}</span>
-                <ChevronRight
-                  size={14}
-                  aria-hidden="true"
-                  {...stylex.props(styles.waitingChevron)}
-                />
-              </button>
-            ))}
+            <div {...stylex.props(styles.footerBar)}>
+              {coordinator?.onDismissBubbleCard ? (
+                <Button
+                  size="small"
+                  variant="ghost"
+                  disabled={Boolean(inFlightActionId) || isSubmittingReply}
+                  data-coordinator-card-dismiss=""
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleSkipForNow();
+                  }}
+                  xstyle={styles.dismissButton}
+                >
+                  <Clock size={13} aria-hidden="true" />
+                  {t('bot.card.skipForNow', 'Not now')}
+                </Button>
+              ) : (
+                <span />
+              )}
+              <span {...stylex.props(styles.footerHint)}>
+                {t('bot.needsYouIsland.enterToSend', 'Enter to send')}
+              </span>
+            </div>
           </div>
         ) : null}
       </div>
