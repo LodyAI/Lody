@@ -3,6 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
 import { z } from 'zod';
+import { CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema } from '@lody/shared';
 import { IosSimulatorResponseSchema } from '@lody/shared/ios-simulator';
 import { AndroidEmulatorResponseSchema } from '@lody/shared/android-emulator';
 import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
@@ -68,7 +69,18 @@ const canonical = (input: unknown) =>
   E2eeFeatureInputSchema.parse(JSON.parse(JSON.stringify(input)));
 export { E2EE_FEATURE_MAX_RESULT_BYTES } from './e2ee-feature-parts';
 
+const rustOpenTextReply = z.strictObject({
+  ok: z.literal(true),
+  result: z.strictObject({
+    ok: z.literal(true),
+    result: z.union([CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema]),
+  }),
+});
 const parseFeatureOutcome = (input: E2eeFeatureInput, value: unknown): LocalMachineRpcResponse => {
+  if (input.request.method === 'code-collab/open-text') {
+    const nested = rustOpenTextReply.safeParse(value);
+    if (nested.success) return LocalMachineRpcResponseSchema.parse(nested.data.result);
+  }
   const outcome = LocalMachineRpcResponseSchema.parse(value);
   const request = input.request;
   if (

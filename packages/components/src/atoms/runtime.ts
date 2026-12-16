@@ -289,6 +289,7 @@ export type WorkspaceRuntime = {
    * (its route needs the network and the browser is offline).
    */
   isMachineRpcUnreachable?: (machineId: MachineId) => boolean;
+  isLocalControlMachine?: (machineId: MachineId) => boolean;
   readonly repo: LoroRepo;
   /**
    * This machine's native engine owns the Machine Flock documents of this local-only
