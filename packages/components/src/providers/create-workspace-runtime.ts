@@ -2520,9 +2520,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
-    ...(protectedContent
-      ? { isLocalControlMachine: (machineId: MachineId) => machineId === sendLocalMachineId }
-      : {}),
+    ...(protectedContent ? { isLocalControlMachine } : {}),
     getMachineProtocolCapabilities,
     workspaceId,
     targetRouter,
@@ -5088,6 +5086,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   let sendLocalMachineId: MachineId | null = null;
+  function isLocalControlMachine(machineId: MachineId) {
+    return machineId === sendLocalMachineId;
+  }
   const setLocalMachineId = (machineId: MachineId | null) => {
     const changed = sendLocalMachineId !== machineId;
     sendLocalMachineId = machineId;
@@ -5638,12 +5639,47 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const createSessionStore = async (sessionId: SessionId): Promise<SessionDocStore> => {
     const roomId = getSessionRoomId(sessionId);
-    if (nativeMeta && isNativeSessionDocId(roomId))
+    if (nativeMeta && isNativeSessionDocId(roomId)) {
+      // A first send with attachments navigates before its in-memory draft
+      // has a Session row. Main cannot authorize a document until the writer
+      // publishes the owning machine. Do not wait for delivery: the writer
+      // itself needs this store as soon as it commits that metadata.
+      if (pendingSends.hasPendingCreation(sessionId)) {
+        await new Promise<void>((resolve, reject) => {
+          const signal = sessionReaderAbort.signal;
+          const finish = (error?: Error) => {
+            observation.unsubscribe();
+            stopPending();
+            signal.removeEventListener('abort', abort);
+            if (error) reject(error);
+            else resolve();
+          };
+          const abort = () => finish(new Error('Runtime disposed'));
+          const stopPending = pendingSends.subscribe(() => {
+            if (!pendingSends.hasPendingCreation(sessionId))
+              finish(new Error('Session creation cancelled'));
+          });
+          const observation = repo.observeDocs(
+            (event) => {
+              if (event.kind === 'doc-metadata' && event.patch.machineId) finish();
+              if (event.kind === 'doc-existence-changed' && event.to === 'deleted')
+                finish(new Error('Session was deleted'));
+            },
+            { query: { prefix: roomId }, filter: { docIds: [roomId] } }
+          );
+          signal.addEventListener('abort', abort, { once: true });
+          const row = observation.snapshot.find((entry) => entry.docId === roomId);
+          if (signal.aborted) abort();
+          else if (row?.deleted) finish(new Error('Session was deleted'));
+          else if (row?.meta.machineId) finish();
+        });
+      }
       return createNativeRemoteSessionStore({
         sessionId,
         roomId,
         workspaceId: deps.workspaceId,
       });
+    }
     // Backend selection is part of the persisted session identity, so resolve it
     // before composing the reader even when this runtime has no injected factory.
     // That lets createConversationSession fail closed for a Roost session instead
@@ -7139,6 +7175,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       attachmentToken: protectedContent ? deps.e2ee?.attachmentToken : undefined,
       ...(prepareEncryptedDispatch ? { prepareEncryptedDispatch } : {}),
       isMachineRpcUnreachable,
+      isLocalControlMachine,
     },
     token: () => authToken,
     localMachineId: () => sendLocalMachineId,
@@ -7264,6 +7301,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     accountId: deps.accountId ?? null,
     pendingSends,
     isMachineRpcUnreachable,
+    isLocalControlMachine,
     codeCollabFileIndexCache,
     sendResources,
     writer: workspaceWriter,
