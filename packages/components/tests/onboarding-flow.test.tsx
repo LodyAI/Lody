@@ -617,12 +617,12 @@ describe('desktop onboarding flow', () => {
     });
 
     const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
-    expect(searchInput).not.toBeNull();
+    if (!searchInput) throw new Error('Expected project filter searchbox');
     expect(document.activeElement).toBe(searchInput);
     expect(container.textContent).toContain('3 projects');
 
     await act(async () => {
-      setInputValue(searchInput!, '  ZETA  ');
+      setInputValue(searchInput, '  ZETA  ');
     });
     expect(container.textContent).toContain('1 of 3 projects');
     expect(container.textContent).toContain('lody/zeta-web');
@@ -630,21 +630,26 @@ describe('desktop onboarding flow', () => {
     expect(container.textContent).not.toContain('Local notes');
 
     await act(async () => {
-      setInputValue(searchInput!, 'private');
+      setInputValue(searchInput, 'private');
     });
     expect(container.textContent).toContain('1 of 3 projects');
     expect(container.textContent).toContain('acme/alpha-api');
     expect(container.textContent).not.toContain('lody/zeta-web');
 
     await act(async () => {
-      setInputValue(searchInput!, '/SYNTHETIC/DEV/NOTES');
+      setInputValue(searchInput, '/SYNTHETIC/DEV/NOTES');
     });
     expect(container.textContent).toContain('1 of 3 projects');
     expect(container.textContent).toContain('Local notes');
     expect(container.textContent).not.toContain('acme/alpha-api');
 
     await act(async () => {
-      setInputValue(searchInput!, 'no-such-repo');
+      setInputValue(searchInput, 'machine-1');
+    });
+    expect(container.textContent).toContain('0 of 3 projects');
+
+    await act(async () => {
+      setInputValue(searchInput, 'no-such-repo');
     });
     expect(container.textContent).toContain('0 of 3 projects');
     expect(container.textContent).toContain('No projects match "no-such-repo".');
@@ -662,14 +667,14 @@ describe('desktop onboarding flow', () => {
     await act(async () => {
       findButton(container, 'Clear search').click();
     });
-    expect(searchInput!.value).toBe('');
+    expect(searchInput.value).toBe('');
     expect(document.activeElement).toBe(searchInput);
     expect(container.textContent).toContain('3 projects');
     expect(container.textContent).toContain('acme/alpha-api');
     expect(container.textContent).toContain('lody/zeta-web');
   });
 
-  it('supports keyboard navigation, Enter selection, and Escape clearing in the project filter', async () => {
+  it('supports keyboard navigation, Enter selection, IME guards, and Escape clearing in the project filter', async () => {
     mocks.workspaceRepos = [
       { fullName: 'org/alpha', private: false },
       { fullName: 'org/beta', private: true },
@@ -687,7 +692,8 @@ describe('desktop onboarding flow', () => {
       );
     });
 
-    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
+    if (!searchInput) throw new Error('Expected project filter searchbox');
 
     await act(async () => {
       searchInput.dispatchEvent(
@@ -722,6 +728,35 @@ describe('desktop onboarding flow', () => {
     });
     await act(async () => {
       searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(searchInput.value).toBe('gamma');
+    expect(document.activeElement).toBe(searchInput);
+
+    await act(async () => {
+      searchInput.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
       );
     });
@@ -732,6 +767,12 @@ describe('desktop onboarding flow', () => {
     });
     expect(searchInput.value).toBe('');
     expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
 
     await act(async () => {
       findButton(container, 'Next').click();

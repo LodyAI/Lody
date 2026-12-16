@@ -654,7 +654,7 @@ function ExistingProjectList({
     return items.filter(
       (item) =>
         item.name.toLowerCase().includes(normalizedQuery) ||
-        item.key.toLowerCase().includes(normalizedQuery) ||
+        (item.kind === 'github' && item.key.toLowerCase().includes(normalizedQuery)) ||
         item.detail.toLowerCase().includes(normalizedQuery)
     );
   }, [items, normalizedQuery]);
@@ -714,6 +714,7 @@ function ExistingProjectList({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === 'Escape' && query.length > 0) {
               event.preventDefault();
               event.stopPropagation();
@@ -730,7 +731,7 @@ function ExistingProjectList({
               rowRefs.current[filteredItems.length - 1]?.focus();
               return;
             }
-            if (event.key === 'Enter' && filteredItems.length > 0) {
+            if (event.key === 'Enter' && isFiltering && filteredItems.length > 0) {
               const first = filteredItems[0];
               if (first) {
                 event.preventDefault();
