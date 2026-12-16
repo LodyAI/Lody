@@ -48,6 +48,7 @@ export interface BotCollabRequestServiceDeps {
   readonly logger: Logger;
   readonly now?: () => number;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
+  readonly resolveUserDisplayName?: (userId: string) => Promise<string | undefined>;
 }
 
 const boundText = (raw: string, maxChars: number): string => {
@@ -337,6 +338,16 @@ export class BotCollabRequestService {
         };
       }
 
+      const resolvedFromUserName =
+        existing.fromUserName?.trim() ||
+        (this.deps.resolveUserDisplayName
+          ? await this.deps.resolveUserDisplayName(existing.fromUserId).catch(() => undefined)
+          : undefined);
+      const effectiveRequest: BotCollabRequestDoc =
+        resolvedFromUserName && resolvedFromUserName !== existing.fromUserName
+          ? { ...existing, fromUserName: resolvedFromUserName }
+          : existing;
+
       const now = this.now();
       const executionSessionId = randomUUID() as SessionId;
       const contextKey = `${COLLAB_REQUEST_CONTEXT_KEY_PREFIX}${existing.id}`;
@@ -347,7 +358,7 @@ export class BotCollabRequestService {
         userId: this.deps.userId,
         status: SessionStatusFactory.idle(),
         isArchived: false,
-        title: `Request from ${existing.fromUserName?.trim() || existing.fromUserId}`,
+        title: `Request from ${effectiveRequest.fromUserName?.trim() || effectiveRequest.fromUserId}`,
         titleSource: 'user',
         cliType,
         agentType,
@@ -393,7 +404,7 @@ export class BotCollabRequestService {
         this.deps.workspaceId,
         targetBot.id
       );
-      const prompt = formatCollabRequestPrompt({ request: existing, workItems });
+      const prompt = formatCollabRequestPrompt({ request: effectiveRequest, workItems });
       const userTurnId = randomUUID();
       const acpSessionConfig = {
         ...normalizeSessionTurnInputConfig(defaults),
@@ -415,7 +426,7 @@ export class BotCollabRequestService {
         : undefined;
 
       const runningRow: BotCollabRequestDoc = {
-        ...existing,
+        ...effectiveRequest,
         status: 'running',
         ...(reviewBeforeSend ? { reviewBeforeSend: true } : {}),
         executionSessionId,

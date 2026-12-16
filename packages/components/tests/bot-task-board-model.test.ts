@@ -1469,5 +1469,40 @@ describe('project board', () => {
       currentSessionId: 'some-other-session',
     });
     expect(toastItemsForBob).toHaveLength(0);
+
+    // When a stored request only carries a raw userId (no fromUserName), the toast resolves the
+    // human display name from workspace members instead of showing the raw userId.
+    const rawIdReq: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-toast-raw-id',
+      toBotId: alicePrimary.id,
+      toOwnerUserId: 'alice',
+      toBotName: alicePrimary.name,
+      fromUserId: 'js7eh193x69csvrcdrsd1qrh5984xqpv',
+      fromSessionId: 'sess-leon-home' as SessionId,
+      prompt: '你好',
+      status: 'pending',
+      createdAt: 6000,
+      updatedAt: 6000,
+    };
+    const toastWithResolvedMember = collectGlobalNeedsYouItems({
+      sessions: [aliceHomeSession],
+      bots: allBots,
+      botRequestsByBotId: { [alicePrimary.id]: { [rawIdReq.id]: rawIdReq } },
+      members: [
+        {
+          userId: 'js7eh193x69csvrcdrsd1qrh5984xqpv',
+          displayName: 'Leon',
+          email: 'leon@example.com',
+        },
+      ],
+      childSessionsByParent: new Map(),
+      currentUserId: 'alice',
+      liveSessionStatuses: new Map(),
+      sendStates: {},
+      currentSessionId: 'some-other-session',
+    });
+    expect(toastWithResolvedMember).toHaveLength(1);
+    expect(toastWithResolvedMember[0]?.title).toBe('Leon: 你好');
   });
 });

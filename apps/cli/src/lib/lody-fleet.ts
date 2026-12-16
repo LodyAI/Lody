@@ -1,6 +1,7 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
 import { BotTriggerService } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
+import { formatCloudWorkspaceUserDisplayName } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
 import { makePluginApproval } from '../plugins/plugin-control-approval';
 import {
@@ -1786,6 +1787,15 @@ export class LodyFleet {
             userId: this.userId,
             manager: startedLody.documentManager,
             logger: workspaceLogger,
+            resolveUserDisplayName: async (targetUserId) => {
+              const profile = await this.cloudPort.access
+                .resolveWorkspaceUser({
+                  workspaceId: workspace.id as WorkspaceId,
+                  userId: targetUserId,
+                })
+                .catch(() => null);
+              return formatCloudWorkspaceUserDisplayName(profile);
+            },
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
         } catch (collabInitErr) {

@@ -1,5 +1,6 @@
 import {
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
+  buildHumanMessageAuthor,
   canReadWorkspaceBot,
   verifyWorkspaceBotOwnership,
   type BotCollabRequestDoc,
@@ -13,6 +14,32 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
+
+export type WorkspaceMemberDisplayLike = {
+  readonly userId?: string | null;
+  readonly displayName?: string | null;
+  readonly name?: string | null;
+  readonly email?: string | null;
+};
+
+/**
+ * Resolves a human-readable display name for a workspace member from the member
+ * directory (`displayName` -> `name` -> email local-part) so collaboration UI
+ * never falls back to a raw `userId` when a member record exists.
+ */
+export function resolveWorkspaceMemberDisplayName(
+  members: readonly WorkspaceMemberDisplayLike[] | undefined,
+  userId: string | null | undefined
+): string | undefined {
+  const normalized = userId?.trim();
+  if (!normalized || !members || members.length === 0) return undefined;
+  const matched = members.find((member) => member.userId?.trim() === normalized);
+  if (!matched) return undefined;
+  const direct = matched.displayName?.trim() || matched.name?.trim();
+  if (direct) return direct;
+  const emailLocal = matched.email?.split('@')[0]?.trim();
+  return emailLocal || undefined;
+}
 
 export type DirectColleagueBotRequestMatch = {
   readonly targetBot: WorkspaceBot;
@@ -124,7 +151,7 @@ export async function submitDirectColleagueBotRequest(args: {
         id: userTurnId,
         role: 'user',
         userId: fromUserId,
-        ...(fromUserName ? { senderName: fromUserName } : {}),
+        author: buildHumanMessageAuthor(fromUserId, fromUserName),
         status: 'handled',
         timestamp,
         fileDiff: [],

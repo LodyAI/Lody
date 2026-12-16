@@ -3175,13 +3175,17 @@ export class MessageHandler {
         workspaceId: args.workspaceId,
         sessionId: args.sessionId,
         userTurnId: args.userTurnId,
+        requesterUserId: args.requesterUserId,
+        inputBlocks: args.inputBlocks,
+        authoredInputBlocks: args.authoredInputBlocks,
       }),
     ]);
-    const { replyContextHeader, projectFactsDeltaHeader } = botPromptHeaders;
+    const { replyContextHeader, projectFactsDeltaHeader, botMentionsHeader } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
+      ...(botMentionsHeader ? [botMentionsHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
     ];
@@ -5292,6 +5296,7 @@ export class MessageHandler {
       enqueueSessionCheck: (sessionId) => {
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
+      resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
     });
 
     this.setupSessionEventHandlers();
@@ -9011,6 +9016,7 @@ export class MessageHandler {
           manager: this.workspaceDocument,
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
+          resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
           host: localSessionHost,
           wakeOperations: () => {

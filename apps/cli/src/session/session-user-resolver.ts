@@ -19,12 +19,28 @@ export type SessionUserProfile = {
 type WorkspaceUserProfileQuery = (userId: string) => Promise<CloudWorkspaceUserProfile | null>;
 
 const USER_PROFILE_TIMEOUT_MS = 60_000;
+const USER_DISPLAY_NAME_TIMEOUT_MS = 2_500;
 const USER_PROFILE_CACHE_TTL_MS = 5 * 60_000;
 const USER_PROFILE_STALE_RETRY_BACKOFF_MS = 15_000;
 
 const trimNonEmpty = (value?: string | null): string | undefined => {
   const trimmed = value?.trim();
   return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+};
+
+/** Extract a human-readable display name from a workspace-member cloud profile. */
+export const formatCloudWorkspaceUserDisplayName = (
+  profile: CloudWorkspaceUserProfile | null | undefined
+): string | undefined => {
+  if (!profile) return undefined;
+  const direct = trimNonEmpty(profile.name) ?? trimNonEmpty(profile.githubLogin);
+  if (direct) return direct;
+  const email = trimNonEmpty(profile.email);
+  if (email && !isMissingEmail(email)) {
+    const localPart = trimNonEmpty(email.split('@')[0]);
+    if (localPart) return localPart;
+  }
+  return undefined;
 };
 
 /** Map a workspace-member profile to a commit identity, or a missing-email placeholder. */
@@ -62,6 +78,10 @@ type CachedUserEntry = {
 export class SessionUserResolver {
   private readonly queryProfile: WorkspaceUserProfileQuery;
   private readonly cache = new Map<string, CachedUserEntry>();
+  private readonly displayNameCache = new Map<
+    string,
+    { promise: Promise<string | undefined>; settledValue?: string; expiresAt: number }
+  >();
 
   constructor(
     private readonly logger: Logger,
@@ -135,8 +155,62 @@ export class SessionUserResolver {
     return await request;
   }
 
+  /**
+   * Best-effort human display name lookup for any workspace member (including
+   * the machine owner) with a short timeout and in-memory TTL cache.
+   */
+  async resolveDisplayName(userId: string): Promise<string | undefined> {
+    const normalizedUserId = userId.trim();
+    if (!normalizedUserId) return undefined;
+
+    const currentTime = this.now();
+    const existing = this.displayNameCache.get(normalizedUserId);
+    if (existing && currentTime < existing.expiresAt) {
+      return existing.settledValue ?? (await existing.promise);
+    }
+
+    const entry: {
+      promise: Promise<string | undefined>;
+      settledValue?: string;
+      expiresAt: number;
+    } = {
+      promise: Promise.resolve(undefined),
+      expiresAt: currentTime + USER_PROFILE_CACHE_TTL_MS,
+    };
+    const request = Effect.runPromise(
+      Effect.tryPromise(() => this.queryProfile(normalizedUserId)).pipe(
+        Effect.timeout(USER_DISPLAY_NAME_TIMEOUT_MS)
+      )
+    )
+      .then((profile) => {
+        const displayName = formatCloudWorkspaceUserDisplayName(profile);
+        if (this.displayNameCache.get(normalizedUserId) === entry) {
+          if (displayName) {
+            entry.settledValue = displayName;
+            entry.expiresAt = this.now() + USER_PROFILE_CACHE_TTL_MS;
+          } else {
+            entry.expiresAt = this.now() + USER_PROFILE_STALE_RETRY_BACKOFF_MS;
+          }
+        }
+        return displayName;
+      })
+      .catch((error: unknown) => {
+        if (this.displayNameCache.get(normalizedUserId) === entry) {
+          entry.expiresAt = this.now() + USER_PROFILE_STALE_RETRY_BACKOFF_MS;
+        }
+        this.logger.debug(
+          `[session-user-resolver] Display name lookup skipped for ${normalizedUserId} in workspace ${this.workspaceId}: ${formatErrorMessage(error)}`
+        );
+        return existing?.settledValue;
+      });
+    entry.promise = request;
+    this.displayNameCache.set(normalizedUserId, entry);
+    return await request;
+  }
+
   clear(): void {
     this.cache.clear();
+    this.displayNameCache.clear();
   }
 
   private async fetchUser(userId: string): Promise<SessionUserProfile> {

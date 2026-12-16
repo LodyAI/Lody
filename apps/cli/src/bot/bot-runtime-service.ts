@@ -9,6 +9,7 @@ import {
   normalizeSessionTurnInputConfig,
   type MachineId,
   type SessionId,
+  type SessionInputBlock,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
@@ -24,6 +25,7 @@ import {
   extractChildDirectTailSummary,
   resolveBotProjectFactsDelta,
 } from '@/bot/bot-project-delta';
+import { resolveBotMentionsPromptHeader } from '@/bot/bot-mention-context';
 import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
@@ -42,6 +44,7 @@ import {
 export interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
   readonly projectFactsDeltaHeader?: string;
+  readonly botMentionsHeader?: string;
 }
 
 export interface BotRuntimeServiceDeps {
@@ -52,6 +55,7 @@ export interface BotRuntimeServiceDeps {
   readonly logger: Logger;
   readonly hasLocalActiveTurn: (sessionId: SessionId) => boolean;
   readonly enqueueSessionCheck: (sessionId: SessionId) => void;
+  readonly resolveUserDisplayName?: (userId: string) => Promise<string | undefined>;
 }
 
 /**
@@ -255,24 +259,71 @@ export class BotRuntimeService {
   }
 
   /**
-   * Computes Bot-specific prompt headers (thread reply anchor + workspace project
-   * facts delta) for a turn. Ordinary sessions return empty headers cleanly.
+   * Computes turn-level Bot headers (thread reply anchor, workspace project
+   * facts delta, and factual `<bot_mentions>` context for any mentioned Bots).
+   * Ordinary sessions still receive `<bot_mentions>` when the turn mentions a Bot.
    */
   async resolveTurnPromptHeaders(args: {
     workspaceId: WorkspaceId;
     sessionId: SessionId;
     userTurnId: string | undefined;
+    requesterUserId?: string;
+    inputBlocks?: readonly SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
   }): Promise<BotTurnPromptHeaders> {
-    const { workspaceId, sessionId, userTurnId } = args;
-    if (!userTurnId) return {};
-    const [replyContextHeader, projectFactsDeltaHeader] = await Promise.all([
-      this.readReplyContextHeader(workspaceId, sessionId, userTurnId),
-      this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId),
+    const {
+      workspaceId,
+      sessionId,
+      userTurnId,
+      requesterUserId,
+      inputBlocks,
+      authoredInputBlocks,
+    } = args;
+    const [replyContextHeader, projectFactsDeltaHeader, botMentionsHeader] = await Promise.all([
+      userTurnId ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId) : undefined,
+      userTurnId ? this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId) : undefined,
+      inputBlocks && inputBlocks.length > 0
+        ? this.readBotMentionsHeader({
+            workspaceId,
+            sessionId,
+            requesterUserId,
+            inputBlocks,
+            authoredInputBlocks,
+          })
+        : undefined,
     ]);
     return {
       ...(replyContextHeader ? { replyContextHeader } : {}),
       ...(projectFactsDeltaHeader ? { projectFactsDeltaHeader } : {}),
+      ...(botMentionsHeader ? { botMentionsHeader } : {}),
     };
+  }
+
+  private async readBotMentionsHeader(args: {
+    workspaceId: WorkspaceId;
+    sessionId: SessionId;
+    requesterUserId?: string;
+    inputBlocks: readonly SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
+  }): Promise<string | undefined> {
+    try {
+      return await resolveBotMentionsPromptHeader({
+        repo: this.deps.workspaceDocument.repo,
+        workspaceId: args.workspaceId,
+        sessionId: args.sessionId,
+        requesterUserId: args.requesterUserId,
+        inputBlocks: args.inputBlocks,
+        authoredInputBlocks: args.authoredInputBlocks,
+        listSessionMetas: async () =>
+          (await listAliveSessionMetas(this.deps.workspaceDocument)).map((entry) => entry.meta),
+        resolveUserDisplayName: this.deps.resolveUserDisplayName,
+      });
+    } catch (error) {
+      this.deps.logger.warn(
+        `[${args.sessionId}] Omitting bot mentions context: ${formatErrorMessage(error)}`
+      );
+      return undefined;
+    }
   }
 
   private async readReplyContextHeader(

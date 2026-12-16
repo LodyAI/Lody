@@ -2697,6 +2697,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       expect(ordinaryTools).not.toContain('lody_bot_set_status');
       expect(ordinaryTools).not.toContain('lody_bot_react');
       expect(ordinaryTools).not.toContain('lody_bot_work_item');
+      expect(ordinaryTools).toContain('lody_bot_request');
 
       const coordinatorTools = (await coordinatorClient.listTools()).tools;
       const sendTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_send_message');
@@ -2715,6 +2716,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       expect(triggerToolNames).not.toContain('lody_bot_set_status');
       expect(triggerToolNames).not.toContain('lody_bot_react');
       expect(triggerToolNames).not.toContain('lody_bot_trigger');
+      expect(triggerToolNames).not.toContain('lody_bot_request');
 
       // Shared-Bot teammate chat exposes interactive chat tools but omits owner-only trigger management.
       const memberServer = buildLodyMcpServer({ botTools: 'member' });
@@ -2747,6 +2749,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         expect(channelToolNames).toContain('lody_bot_work_item');
         expect(channelToolNames).toContain('lody_session_create');
         expect(channelToolNames).not.toContain('lody_bot_trigger');
+        expect(channelToolNames).not.toContain('lody_bot_request');
       } finally {
         await channelClient.close();
         await channelServer.close();
@@ -4790,7 +4793,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     expect(colleaguePrimaryItem.sessionId).toBeUndefined();
 
-    const sendReqRes = await runWithDaemonWorkspace(daemon, () =>
+    const daemonWithNames: DaemonWorkspace = {
+      ...daemon,
+      resolveUserDisplayName: async (userId) =>
+        userId === ownerUserId ? 'Leon' : userId === 'other-member' ? 'Zixuan Chen' : undefined,
+    };
+
+    const sendReqRes = await runWithDaemonWorkspace(daemonWithNames, () =>
       executeDaemonSessionTool({ ...context(), sessionId: primarySessionId }, 'lody_bot_request', {
         action: 'send',
         targetBotId: colleaguePrimaryId,
@@ -4804,9 +4813,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       status: 'pending',
       targetBotId: colleaguePrimaryId,
       toOwnerUserId: 'other-member',
+      toOwnerName: 'Zixuan Chen',
     });
 
-    const statusReqRes = await runWithDaemonWorkspace(daemon, () =>
+    const statusReqRes = await runWithDaemonWorkspace(daemonWithNames, () =>
       executeDaemonSessionTool({ ...context(), sessionId: primarySessionId }, 'lody_bot_request', {
         action: 'status',
         requestId: sendReqParsed.requestId,
@@ -4817,7 +4827,47 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(statusReqParsed.request).toMatchObject({
       requestId: sendReqParsed.requestId,
       status: 'pending',
+      fromUserName: 'Leon',
+      toOwnerName: 'Zixuan Chen',
       prompt: 'Can you confirm the release date?',
     });
+
+    // Ordinary interactive sessions can also send colleague Bot requests, while trigger contexts remain blocked.
+    const ordinarySessionId = 'sess-ordinary-interactive' as SessionId;
+    await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {
+      id: ordinarySessionId,
+      machineId,
+      userId: ownerUserId,
+      status: { type: 'idle' },
+      isArchived: false,
+      createdAt: '2026-12-06T00:00:00.000Z',
+    });
+    const ordinarySendRes = await runWithDaemonWorkspace(daemonWithNames, () =>
+      executeDaemonSessionTool({ ...context(), sessionId: ordinarySessionId }, 'lody_bot_request', {
+        action: 'send',
+        targetBotId: colleaguePrimaryId,
+        prompt: 'Asked from an ordinary coding session',
+      })
+    );
+    expect(ordinarySendRes.isError, JSON.stringify(ordinarySendRes.content)).not.toBe(true);
+
+    const triggerSessionId = 'sess-trigger-bg' as SessionId;
+    await manager.repo.upsertDocMeta(getSessionRoomId(triggerSessionId), {
+      id: triggerSessionId,
+      machineId,
+      userId: ownerUserId,
+      status: { type: 'idle' },
+      isArchived: false,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:t1' },
+    });
+    const triggerSendRes = await runWithDaemonWorkspace(daemonWithNames, () =>
+      executeDaemonSessionTool({ ...context(), sessionId: triggerSessionId }, 'lody_bot_request', {
+        action: 'send',
+        targetBotId: colleaguePrimaryId,
+        prompt: 'Should be rejected from trigger context',
+      })
+    );
+    expect(triggerSendRes.isError).toBe(true);
   });
 });

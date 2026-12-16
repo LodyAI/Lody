@@ -30,6 +30,7 @@ export interface SessionCommandHost {
   readActiveTurnId(sessionId: SessionId): string | undefined;
   /** The open assistant history entry owned by this daemon's active turn, if any. */
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
+  resolveUserDisplayName?(userId: string): Promise<string | undefined>;
   botTriggers?: import('@/automations/connectors/service').BotTriggerService;
   /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
   markTurnSettleOnCompletion?(sessionId: SessionId): void;
@@ -105,6 +106,7 @@ export interface DaemonWorkspace {
   manager: LoroDocumentManager;
   readInvocation(sessionId: SessionId): SessionActiveInvocationContextResult;
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
+  resolveUserDisplayName?(userId: string): Promise<string | undefined>;
   botTriggers?: import('@/automations/connectors/service').BotTriggerService;
   readAccess?(): DaemonWorkspaceAccess;
   host?: DaemonLocalSessionHost;
@@ -293,6 +295,12 @@ export const getDaemonWorkspace = (): DaemonWorkspace | undefined => {
       ? {
           readActiveAssistantTurnId: (sessionId: SessionId) =>
             environment.host.readActiveAssistantTurnId?.(sessionId),
+        }
+      : {}),
+    ...(environment.host.resolveUserDisplayName
+      ? {
+          resolveUserDisplayName: (userId: string) =>
+            environment.host.resolveUserDisplayName?.(userId) ?? Promise.resolve(undefined),
         }
       : {}),
     ...(environment.host.botTriggers ? { botTriggers: environment.host.botTriggers } : {}),

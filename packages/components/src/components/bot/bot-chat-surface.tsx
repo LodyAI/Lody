@@ -150,6 +150,7 @@ import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
 import {
   extractDirectColleagueBotRequest,
+  resolveWorkspaceMemberDisplayName,
   submitDirectColleagueBotRequest,
 } from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
@@ -1198,19 +1199,20 @@ export const BotChatSurface = memo(
         });
         if (directCollabMatch && runtime && pendingSenderUserId) {
           try {
-            const ownerMember = workspaceMembers.find(
-              (m) => m.userId === directCollabMatch.targetBot.ownerUserId
+            const toOwnerName = resolveWorkspaceMemberDisplayName(
+              workspaceMembers,
+              directCollabMatch.targetBot.ownerUserId
             );
-            const toOwnerName =
-              ownerMember?.displayName?.trim() || ownerMember?.name?.trim() || undefined;
+            const fromUserName =
+              pendingSender?.name?.trim() ||
+              resolveWorkspaceMemberDisplayName(workspaceMembers, pendingSenderUserId) ||
+              ownDisplayName(currentUser, pendingSenderUserId) ||
+              undefined;
             await submitDirectColleagueBotRequest({
               runtime,
               match: directCollabMatch,
               fromUserId: pendingSenderUserId,
-              fromUserName:
-                pendingSender?.name?.trim() ||
-                ownDisplayName(currentUser, pendingSenderUserId) ||
-                undefined,
+              fromUserName,
               fromSessionId: session.id,
               fromBotId: bot?.id,
               toOwnerName,

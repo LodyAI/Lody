@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { useWorkspaceBotCollabRequests } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { toast } from '@/lib/toast';
@@ -498,10 +499,8 @@ export function BotCollabApprovalBanner({ bot }: BotCollabApprovalBannerProps) {
   return (
     <div {...stylex.props(styles.stack)} data-testid="bot-collab-approval-banner">
       {activeIncoming.map((req) => {
-        const matchedMember = members.find((m) => m.userId === req.fromUserId);
         const requesterName =
-          matchedMember?.displayName?.trim() ||
-          matchedMember?.name?.trim() ||
+          resolveWorkspaceMemberDisplayName(members, req.fromUserId) ||
           req.fromUserName?.trim() ||
           req.fromUserId;
         return (

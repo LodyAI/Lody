@@ -354,6 +354,7 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import {
   extractDirectColleagueBotRequest,
+  resolveWorkspaceMemberDisplayName,
   submitDirectColleagueBotRequest,
 } from '@/components/bot/bot-collab-request-send';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
@@ -6081,19 +6082,20 @@ export const SessionChatInterface = memo(
         });
         if (directCollabMatch && runtime && pendingSenderUserId) {
           try {
-            const ownerMember = workspaceMembers.find(
-              (m) => m.userId === directCollabMatch.targetBot.ownerUserId
+            const toOwnerName = resolveWorkspaceMemberDisplayName(
+              workspaceMembers,
+              directCollabMatch.targetBot.ownerUserId
             );
-            const toOwnerName =
-              ownerMember?.displayName?.trim() || ownerMember?.name?.trim() || undefined;
+            const fromUserName =
+              pendingSender?.name?.trim() ||
+              resolveWorkspaceMemberDisplayName(workspaceMembers, pendingSenderUserId) ||
+              ownDisplayName(currentUser, pendingSenderUserId) ||
+              undefined;
             await submitDirectColleagueBotRequest({
               runtime,
               match: directCollabMatch,
               fromUserId: pendingSenderUserId,
-              fromUserName:
-                pendingSender?.name?.trim() ||
-                ownDisplayName(currentUser, pendingSenderUserId) ||
-                undefined,
+              fromUserName,
               fromSessionId: session.id,
               toOwnerName,
             });

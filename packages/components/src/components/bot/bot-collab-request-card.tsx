@@ -12,6 +12,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { useWorkspaceBotCollabRequest } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
@@ -170,11 +171,9 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const liveRequest = useWorkspaceBotCollabRequest(meta.toBotId, meta.requestId);
   const [cancelling, setCancelling] = useState(false);
 
-  const ownerMember = members.find((m) => m.userId === meta.toOwnerUserId);
   const targetName =
+    resolveWorkspaceMemberDisplayName(members, meta.toOwnerUserId) ||
     meta.toOwnerName?.trim() ||
-    ownerMember?.displayName?.trim() ||
-    ownerMember?.name?.trim() ||
     meta.toBotName;
 
   // Never expose `draft_ready` to the requester — treat it as still processing until owner confirms send.

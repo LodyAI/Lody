@@ -23,6 +23,7 @@ import { createSessionBackend } from '@/session/session-backend';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
 import { BotCollabRequestService } from './bot-collab-request-service';
+import { resolveBotMentionsPromptHeader } from './bot-mention-context';
 
 class InMemoryFlock implements WorkspaceFlockWritableFlock {
   private readonly rows = new Map<string, { key: WorkspaceFlockKey; value: unknown }>();
@@ -438,5 +439,164 @@ describe('BotCollabRequestService', () => {
     expect(finalRow.replyText).toBe('Alice is focused on the Android v2.1 release.');
     const archivedMeta = fixture.docMetas.get(getSessionRoomId(execSessionId))?.meta as SessionMeta;
     expect(archivedMeta.isArchived).toBe(true);
+  });
+
+  it('resolves missing fromUserName via daemon profile lookup on approval so execution title and prompt never show raw userId', async () => {
+    const fixture = createTestHarness(workspaceId);
+    seedAlicePrimary(fixture);
+    writeWorkspaceBotRequestToFlock(fixture.flock, alicePrimaryBotId, {
+      v: 1,
+      id: 'req-missing-name',
+      toBotId: alicePrimaryBotId,
+      toOwnerUserId: 'alice',
+      toBotName: 'Alice Assistant',
+      fromUserId: 'js7bob123456',
+      fromSessionId: 'sess-bob-home' as SessionId,
+      prompt: 'Are we ready for release?',
+      status: 'pending',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    const service = new BotCollabRequestService({
+      workspaceId,
+      machineId: aliceMachine,
+      userId: 'alice',
+      manager: fixture.manager,
+      logger: silentLogger,
+      now: () => 5000,
+      resolveUserDisplayName: async (uid) => (uid === 'js7bob123456' ? 'Bob Chen' : undefined),
+    });
+
+    const approveRes = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-missing-name',
+      reviewBeforeSend: false,
+    });
+    expect(approveRes.ok).toBe(true);
+
+    const runningRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+      'req-missing-name'
+    ]!;
+    expect(runningRow.fromUserName).toBe('Bob Chen');
+    const execMeta = fixture.docMetas.get(getSessionRoomId(runningRow.executionSessionId!))
+      ?.meta as SessionMeta;
+    expect(execMeta.title).toBe('Request from Bob Chen');
+    const execDoc = await fixture.manager.getOrCreateSessionDoc(runningRow.executionSessionId!);
+    const queuedTurn = ((await execDoc.getDocState()).mq ?? [])[0]!;
+    expect(queuedTurn.task).toContain('<colleague_request from="Bob Chen" userId="js7bob123456">');
+  });
+
+  it('builds a factual <bot_mentions> prompt header for colleague Primary Bots, own Specialist Bots, and shared Team Bots while blocking unauthorized or background contexts', async () => {
+    const fixture = createTestHarness(workspaceId);
+    seedAlicePrimary(fixture);
+
+    const bobSpecialistBot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:specialist:bob:release' as WorkspaceBot['id'],
+      ownerUserId: 'bob',
+      kind: 'specialist',
+      visibility: 'private',
+      name: 'Release Bot',
+      description: 'Release automation',
+      activeSessionId: 'sess-bob-release' as SessionId,
+      machineId: aliceMachine,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const alicePrivateSpecialist: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:specialist:alice:secret' as WorkspaceBot['id'],
+      ownerUserId: 'alice',
+      kind: 'specialist',
+      visibility: 'private',
+      name: 'Secret Bot',
+      activeSessionId: 'sess-alice-secret' as SessionId,
+      machineId: aliceMachine,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const aliceSharedSpecialist: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:specialist:alice:triage' as WorkspaceBot['id'],
+      ownerUserId: 'alice',
+      kind: 'specialist',
+      visibility: 'workspace',
+      name: 'Triage Bot',
+      description: 'Bug triage',
+      activeSessionId: 'sess-alice-triage' as SessionId,
+      machineId: aliceMachine,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    writeWorkspaceBotToFlock(fixture.flock, bobSpecialistBot);
+    writeWorkspaceBotToFlock(fixture.flock, alicePrivateSpecialist);
+    writeWorkspaceBotToFlock(fixture.flock, aliceSharedSpecialist);
+
+    const bobChatSessionId = 'sess-bob-ordinary' as SessionId;
+    fixture.docMetas.set(getSessionRoomId(bobChatSessionId), {
+      meta: {
+        id: bobChatSessionId,
+        machineId: aliceMachine,
+        userId: 'bob',
+        isArchived: false,
+      },
+    });
+    const bobMemberTriageSession: SessionMeta = {
+      id: 'sess-bob-triage-chat' as SessionId,
+      machineId: aliceMachine,
+      userId: 'bob',
+      isArchived: false,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      status: { type: 'idle' },
+      bot: { version: 1, botId: aliceSharedSpecialist.id, memberUserId: 'bob' },
+    };
+
+    const expandedText = `先问问 [Bot: Alice (botId: ${alicePrimaryBotId})] 再让 [Bot: Release Bot (botId: ${bobSpecialistBot.id})] 和 [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})] 检查一下，忽略 [Bot: Secret (botId: ${alicePrivateSpecialist.id})]`;
+    const header = await resolveBotMentionsPromptHeader({
+      repo: fixture.manager.repo,
+      workspaceId,
+      sessionId: bobChatSessionId,
+      requesterUserId: 'bob',
+      inputBlocks: [{ type: 'text', text: expandedText }],
+      listSessionMetas: async () => [bobMemberTriageSession],
+      resolveUserDisplayName: async (uid) => (uid === 'alice' ? 'Alice Wang' : undefined),
+    });
+
+    expect(header).toBeDefined();
+    expect(header).toContain('<bot_mentions>');
+    expect(header).toContain(`targetBotId: "${alicePrimaryBotId}"`);
+    expect(header).toContain('owner: "Alice Wang"');
+    expect(header).toContain('lody_bot_request');
+    expect(header).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
+    expect(header).toContain('lody_session_chat');
+    expect(header).toContain(`sessionId: "${bobMemberTriageSession.id}"`);
+    // Private specialist belonging to another member MUST NOT be disclosed.
+    expect(header).not.toContain(alicePrivateSpecialist.id);
+    expect(header).not.toContain('Secret Bot');
+
+    // Background trigger / collab_request / channel sessions must never receive <bot_mentions>.
+    const triggerSessionId = 'sess-trigger-context' as SessionId;
+    fixture.docMetas.set(getSessionRoomId(triggerSessionId), {
+      meta: {
+        id: triggerSessionId,
+        machineId: aliceMachine,
+        userId: 'bob',
+        isArchived: false,
+        bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:1' },
+      },
+    });
+    const blockedHeader = await resolveBotMentionsPromptHeader({
+      repo: fixture.manager.repo,
+      workspaceId,
+      sessionId: triggerSessionId,
+      requesterUserId: 'bob',
+      inputBlocks: [{ type: 'text', text: `[Bot: Alice (botId: ${alicePrimaryBotId})] hi` }],
+    });
+    expect(blockedHeader).toBeUndefined();
   });
 });

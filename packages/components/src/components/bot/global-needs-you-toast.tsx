@@ -14,6 +14,11 @@ import {
 } from '@lody/shared';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import {
+  resolveWorkspaceMemberDisplayName,
+  type WorkspaceMemberDisplayLike,
+} from './bot-collab-request-send';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useLocation, useRouter } from '@tanstack/react-router';
@@ -241,6 +246,7 @@ export function collectGlobalNeedsYouItems(options: {
   bots?: readonly WorkspaceBot[];
   botWorkItemsByBotId?: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
   botRequestsByBotId?: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
+  members?: readonly WorkspaceMemberDisplayLike[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
@@ -252,6 +258,7 @@ export function collectGlobalNeedsYouItems(options: {
     bots = [],
     botWorkItemsByBotId,
     botRequestsByBotId,
+    members,
     childSessionsByParent,
     currentUserId,
     liveSessionStatuses,
@@ -313,7 +320,10 @@ export function collectGlobalNeedsYouItems(options: {
       for (const req of Object.values(reqMap)) {
         if (req.toOwnerUserId !== currentUserId) continue;
         if (req.status !== 'pending' && req.status !== 'draft_ready') continue;
-        const senderLabel = req.fromUserName?.trim() || req.fromUserId;
+        const senderLabel =
+          resolveWorkspaceMemberDisplayName(members, req.fromUserId) ||
+          req.fromUserName?.trim() ||
+          req.fromUserId;
         const snippet = req.prompt.length > 64 ? `${req.prompt.slice(0, 64)}…` : req.prompt;
         out.push({
           key: `collab_request:${req.id}:${req.status}`,
@@ -583,6 +593,7 @@ export function GlobalNeedsYouToastHost() {
   const { allActiveSessions } = useVisibleSessionMetas();
   const { botWorkItemsByBotId, botRequestsByBotId } = useWorkspaceCatalog();
   const { bots } = useWorkspaceBotsCatalog();
+  const { members } = useWorkspaceMembers();
   const { currentUserId } = useMySessionScope();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
   const sendStates = useAtomValue(sessionSendStatesAtom);
@@ -607,6 +618,7 @@ export function GlobalNeedsYouToastHost() {
         bots,
         botWorkItemsByBotId,
         botRequestsByBotId,
+        members,
         childSessionsByParent,
         currentUserId,
         liveSessionStatuses,
@@ -622,6 +634,7 @@ export function GlobalNeedsYouToastHost() {
       currentSessionId,
       currentUserId,
       liveSessionStatuses,
+      members,
       sendStates,
     ]
   );
