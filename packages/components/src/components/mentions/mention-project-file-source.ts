@@ -47,7 +47,8 @@ export type MentionProjectSource =
       provider?: FileWorkspaceProvider | null;
       providerPending?: boolean;
       providerMessage?: string;
-      /** Project identity retained when a live provider serves a local Session workspace. */
+      /** Project identity retained when a live provider serves a local Session workspace,
+          or when a remote local-project session has no provider yet. */
       localProject?: {
         workspaceId?: WorkspaceId;
         machineId: MachineId;
