@@ -1393,6 +1393,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let data_dir = temp.path().join("data");
+        let dist = temp.path().join("dist");
+        seed_bundled_adapters(&dist);
         let custom_kimi = temp.path().join("custom-kimi");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&data_dir).unwrap();
@@ -1426,6 +1428,7 @@ mod tests {
             &noop_progress,
         );
         req_a.data_dir = Some(&data_dir);
+        req_a.bundled_dist_dir = Some(&dist);
         req_a.dsh_node_resolver = Some(&dsh_node);
         let res_a = resolve(&req_a).expect("resolve dsh A");
 
@@ -1446,6 +1449,7 @@ mod tests {
             &noop_progress,
         );
         req_b.data_dir = Some(&data_dir);
+        req_b.bundled_dist_dir = Some(&dist);
         req_b.dsh_node_resolver = Some(&dsh_node);
         let res_b = resolve(&req_b).expect("resolve dsh B");
         assert_ne!(

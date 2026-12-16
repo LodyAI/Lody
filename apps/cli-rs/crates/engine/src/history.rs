@@ -510,6 +510,8 @@ mod tests {
             "catalog activeWorkspaceId hit should not open unrelated workspace DB"
         );
 
+        drop(store2);
+        drop(hub2);
         std::fs::remove_file(dir.path().join("workspace-catalog.json")).expect("remove catalog");
         let hub3 = LoroEngineHub::open_dir(dir.path(), mid).expect("reopen without catalog");
         let store3 = RoostHistoryStore::new(Arc::clone(&hub3));

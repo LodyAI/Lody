@@ -210,6 +210,10 @@ pub enum AppCommand {
         #[serde(default)]
         mcp_server_ids: Vec<String>,
         prompt: String,
+        #[serde(default)]
+        mode_id: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
     },
     SteerTurn {
         workspace_id: WorkspaceId,

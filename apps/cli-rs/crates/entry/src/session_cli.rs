@@ -1392,18 +1392,29 @@ pub(crate) fn execute_live_stop(
             .unwrap_or("session stop failed");
         return Err(PortError::new(PortErrorKind::Conflict, msg));
     }
+    // `applied` reflects whether a live turn was actually cancelled. A daemon that predates
+    // this field omits it; keep the historical "always stopped" behavior in that case.
+    let applied = resp_val
+        .get("applied")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     if args.json {
         serde_json::to_string_pretty(&SessionStopOutput {
             ok: true,
             session_id: &args.session_id,
             workspace_id: &workspace_id,
-            stopped: true,
+            stopped: applied,
             turn_id: args.turn_id.as_deref(),
         })
         .map_err(ipc_json_err)
-    } else {
+    } else if applied {
         Ok(format!("Stopped session {}", args.session_id))
+    } else {
+        Ok(format!(
+            "No active turn matched; session {} unchanged",
+            args.session_id
+        ))
     }
 }
 

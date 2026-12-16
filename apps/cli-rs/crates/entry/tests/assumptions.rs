@@ -3655,8 +3655,75 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
     assert_eq!(chat_json["sessionId"], session_id);
     assert!(chat_json["userTurnId"].as_str().is_some());
 
+    // Keep the same turn active across both CLI requests.
+    let acp_bin = build_workspace_binary("lody-scripted-acp", "lody-scripted-acp");
+    let event_log = sandbox.path().join("stop-events.jsonl");
+    let barrier_dir = sandbox.path().join("stop-barrier");
+    fs::create_dir_all(&barrier_dir).unwrap();
+    let stop_sid = "cli-stop-session";
+    let (create_code, create_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": "local",
+            "sessionId": stop_sid,
+            "userTurnId": "turn-hold-1",
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": format!("[SCRIPTED:HOLD:{}]", barrier_dir.display()),
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(create_code, 200, "{create_body}");
+
+    let entered_path = barrier_dir.join("entered");
+    let hold_deadline = Instant::now() + Duration::from_secs(10);
+    while !entered_path.exists() {
+        assert!(
+            Instant::now() < hold_deadline,
+            "scripted ACP did not enter HOLD barrier"
+        );
+        std::thread::yield_now();
+    }
+
+    // A definitely-non-matching turn id must report `stopped: false`, proving `stopped` is a
+    // real signal rather than always true.
+    let miss_stop_out = Command::new(&lody_bin)
+        .args([
+            "session",
+            "stop",
+            "--turn-id",
+            "turn-definitely-does-not-exist",
+            stop_sid,
+            "--json",
+        ])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run session stop with non-matching turn id");
+    assert!(
+        miss_stop_out.status.success(),
+        "session stop --turn-id failed: {}",
+        String::from_utf8_lossy(&miss_stop_out.stderr)
+    );
+    let miss_stop_json: Value =
+        serde_json::from_slice(&miss_stop_out.stdout).expect("session stop json");
+    assert_eq!(miss_stop_json["ok"], true);
+    assert_eq!(miss_stop_json["sessionId"], stop_sid);
+    assert_eq!(miss_stop_json["stopped"], false, "{miss_stop_json}");
+
+    // Untargeted stop cancels the still-running turn and reports `stopped: true`.
     let stop_out = Command::new(&lody_bin)
-        .args(["session", "stop", &session_id, "--json"])
+        .args(["session", "stop", stop_sid, "--json"])
         .env("LODY_DATA_DIR", &data_dir)
         .env("HOME", &home_dir)
         .env("LODY_PLATFORM", "local")
@@ -3669,8 +3736,8 @@ fn cli_help_version_status_json_project_control_http400_and_session_subcommands(
     );
     let stop_json: Value = serde_json::from_slice(&stop_out.stdout).expect("session stop json");
     assert_eq!(stop_json["ok"], true);
-    assert_eq!(stop_json["sessionId"], session_id);
-    assert_eq!(stop_json["stopped"], true);
+    assert_eq!(stop_json["sessionId"], stop_sid);
+    assert_eq!(stop_json["stopped"], true, "{stop_json}");
 
     // Stop daemon and verify offline `session list` and `session status`.
     let _ = send_unix_http(

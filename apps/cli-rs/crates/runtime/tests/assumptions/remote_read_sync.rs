@@ -1084,3 +1084,79 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
         "local workspace roost reads must not issue remote catchup calls"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_cli_send_chat_lands_in_local_roost_history_and_persists_model_override() {
+    // Regression: an MCP-created Roost session owned by *this* machine must accept a human
+    // CLI `session chat` turn through the shared data plane (not the legacy SQLite inbox), so
+    // `session history` observes it and the `--model`/`--mode` overrides are persisted.
+    let uid = "u_tonbo";
+    let sid = "sess-roost-human-chat";
+    let ws = WorkspaceId("ws_roost_human_chat".to_string());
+    let inbox = Arc::new(RemoteOpInbox::default());
+    let (runtime, hub, _clock) =
+        build_remote_sync_runtime("m_tonbo", 1_760_000_000_000, Arc::clone(&inbox), None);
+
+    seed_session_meta_entry(&hub, &ws, sid, "m_tonbo", uid, Some("roost"));
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId(uid.to_string())),
+    };
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                turn_id: TurnId("turn-roost-human-1".to_string()),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "hello from human cli".to_string(),
+                mode_id: Some("fast".to_string()),
+                model_id: Some("gpt-test".to_string()),
+            },
+        )
+        .await
+        .expect("human SendChat accepted");
+
+    let hist = unwrap_read_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionHistory {
+                    workspace_id: ws.clone(),
+                    params: McpSessionHistoryQuery {
+                        session_id: Some(sid.to_string()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("history"),
+    );
+    let items = hist["items"].as_array().expect("history items array");
+    let user_turn = items
+        .iter()
+        .find(|item| item["role"] == "user" && item["id"] == "turn-roost-human-1")
+        .expect("human user turn present in roost history");
+    let text = user_turn
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| user_turn.pointer("/items/0/text").and_then(Value::as_str))
+        .unwrap_or("");
+    assert!(
+        text.contains("hello from human cli"),
+        "human CLI prompt must appear in roost history, got {user_turn}"
+    );
+
+    let raw = hub
+        .roost_read_raw_entries(&ws, sid)
+        .expect("roost raw entries");
+    let entry = raw
+        .iter()
+        .find(|e| e["id"] == "turn-roost-human-1")
+        .expect("raw human user entry");
+    assert_eq!(entry["inputConfig"]["modelId"], "gpt-test");
+    assert_eq!(entry["inputConfig"]["modeId"], "fast");
+}

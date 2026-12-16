@@ -123,6 +123,31 @@ impl DaemonRuntime {
         }
     }
 
+    // An exact top-level read needs no search or parent traversal. Keep the full
+    // selector and access context for aliases, missing records and child sessions.
+    async fn load_session_read_metas(
+        &self,
+        workspace_id: &WorkspaceId,
+        caller_sid: &SessionId,
+        raw: Option<&str>,
+    ) -> PortResult<BTreeMap<String, NormalizedSessionMeta>> {
+        if let (Some(dp), Some(raw)) = (&self.data_plane, raw)
+            && let Ok(sid) =
+                normalize_mcp_session_reference(Some(raw), &workspace_id.0, &caller_sid.0)
+            && !sid.is_empty()
+            && !sid.starts_with('@')
+            && let Ok(Some(fields)) = dp.read_session_meta_fields_map(workspace_id, &sid)
+        {
+            let mut meta =
+                normalize_meta_from_fields(&sid, &fields, self.deps.clock.now_epoch_ms().as_i64());
+            if meta.parent_session_id.is_none() && resolve_logical_parent_id(&meta).is_none() {
+                meta.archived |= self.is_session_archived(workspace_id, &SessionId(sid.clone()));
+                return Ok(BTreeMap::from([(sid, meta)]));
+            }
+        }
+        self.load_workspace_session_metas(workspace_id).await
+    }
+
     pub(super) async fn load_workspace_session_metas(
         &self,
         workspace_id: &WorkspaceId,
@@ -522,6 +547,8 @@ impl DaemonRuntime {
         .await
         .unwrap_or(0);
 
+        // pending_apply is a steer awaiting a verdict, including uncertain delivery.
+        // Only a confirmed fallback to pending becomes an executable queued turn.
         let pending_history_count = entries
             .iter()
             .filter(|e| {
@@ -529,7 +556,7 @@ impl DaemonRuntime {
                     return false;
                 }
                 let status = e.get("status").and_then(Value::as_str).unwrap_or("");
-                if !matches!(status, "pending" | "pending_apply" | "seen") {
+                if !matches!(status, "pending" | "seen") {
                     return false;
                 }
                 if e.pointer("/inputConfig/_lodyDeliveryKind")
@@ -1613,7 +1640,16 @@ impl DaemonRuntime {
             }
         }
 
-        let all = self.load_workspace_session_metas(&workspace_id).await?;
+        let all = self
+            .load_session_read_metas(
+                &workspace_id,
+                &caller_sid,
+                session_ids
+                    .first()
+                    .filter(|_| session_ids.len() == 1)
+                    .map(String::as_str),
+            )
+            .await?;
         let (unread_items, delegated_ops) = if !caller_sid.0.is_empty() {
             let deps_d = Arc::clone(&self.deps);
             let ws_d = workspace_id.clone();
@@ -1996,7 +2032,9 @@ impl DaemonRuntime {
             None => None,
         };
 
-        let all = self.load_workspace_session_metas(&workspace_id).await?;
+        let all = self
+            .load_session_read_metas(&workspace_id, &caller_sid, query.session_id.as_deref())
+            .await?;
         let target_sid = match self.resolve_session_selector(
             query.session_id.as_deref(),
             &workspace_id,
@@ -2576,7 +2614,7 @@ impl DaemonRuntime {
                 continue;
             }
             let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
-            if !matches!(status, "pending" | "pending_apply" | "seen") {
+            if !matches!(status, "pending" | "seen") {
                 continue;
             }
             if entry

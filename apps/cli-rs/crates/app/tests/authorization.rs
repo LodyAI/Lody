@@ -26,6 +26,8 @@ fn expired_entitlement_blocks_remote_dispatch_but_keeps_local_operations_usable(
         turn_id: TurnId("t_1".to_string()),
         custom_acp: None,
         prompt: "hello".to_string(),
+        mode_id: None,
+        model_id: None,
     };
 
     let remote_err =

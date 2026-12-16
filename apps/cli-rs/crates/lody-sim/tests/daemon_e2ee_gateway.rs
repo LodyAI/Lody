@@ -1241,6 +1241,10 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
     }
     rt1.stop().await.expect("stop rt1");
     drop(rt1);
+    hub1.engine()
+        .suspend(Default::default())
+        .await
+        .expect("release engine storage before cold reopen");
     drop(hub1);
 
     // Cold reopen across engine + runtime restart.
@@ -1914,6 +1918,10 @@ async fn lody_client_ts_write_then_rust_repeat_create_and_first_send_preserve_mq
         .await;
 
         rt1.stop().await.expect("stop rt1");
+        hub1.engine()
+            .suspend(Default::default())
+            .await
+            .expect("release engine storage before cold reopen");
     }
 
     // Cold reopen verifies persistence and both readers' consistent order/ID view.
@@ -2287,6 +2295,10 @@ async fn lody_client_send_message_idempotency_preserves_order_latest_and_rejects
         );
 
         rt.stop().await.expect("stop rt1");
+        hub1.engine()
+            .suspend(Default::default())
+            .await
+            .expect("release engine storage before cold reopen");
         cids_before_retry
     };
 

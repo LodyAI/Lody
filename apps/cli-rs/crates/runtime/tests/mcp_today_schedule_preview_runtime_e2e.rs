@@ -532,13 +532,18 @@ async fn submit_agent_feedback_rejects_secrets_offline_and_submits_to_cloud() {
 
     let server_task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).await.unwrap();
-        let raw = String::from_utf8_lossy(&buf[..n]);
-        if let Some((_, body)) = raw.split_once("\r\n\r\n")
-            && let Ok(parsed) = serde_json::from_str::<Value>(body)
-        {
-            *captured_srv.lock().unwrap() = Some(parsed);
+        let mut buf = [0u8; 8192];
+        let mut used = 0;
+        loop {
+            let n = stream.read(&mut buf[used..]).await.unwrap();
+            assert_ne!(n, 0, "incomplete feedback request");
+            used += n;
+            if let Some((_, body)) = String::from_utf8_lossy(&buf[..used]).split_once("\r\n\r\n")
+                && let Ok(parsed) = serde_json::from_str::<Value>(body)
+            {
+                *captured_srv.lock().unwrap() = Some(parsed);
+                break;
+            }
         }
         let resp_body = r#"{"status":"success","value":{"ok":true,"feedbackId":"fb_cloud_42"}}"#;
         let http_resp = format!(
