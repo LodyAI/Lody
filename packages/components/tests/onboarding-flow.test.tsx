@@ -18,6 +18,7 @@ import type { MachineId, ProviderSetupTask, WorkspaceId } from '@lody/shared';
 
 const mocks = vi.hoisted(() => ({
   personalAuthorization: 'authorized',
+  workspaceRepos: [] as Array<{ fullName: string; private: boolean }>,
   createGitHubInstallState: vi.fn(),
   getCliState: vi.fn(),
   onCliState: vi.fn(),
@@ -36,7 +37,7 @@ vi.mock('../src/hooks/use-recoverable-convex-query', () => ({
   useRecoverableConvexQuery: (ref: unknown) =>
     getFunctionName(ref as never) === 'github:getPersonalOperationSettings'
       ? { enabled: false, authorization: { state: mocks.personalAuthorization } }
-      : [],
+      : mocks.workspaceRepos,
 }));
 
 vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => {
@@ -119,6 +120,12 @@ function uninstallElectronWindowIpc() {
   delete window.ipc;
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
   const button = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((item) =>
     item.textContent?.includes(label)
@@ -137,6 +144,7 @@ describe('desktop onboarding flow', () => {
     await initI18n('en');
     localStorage.clear();
     mocks.personalAuthorization = 'authorized';
+    mocks.workspaceRepos = [];
     mocks.createGitHubInstallState.mockResolvedValue({ state: 'github-state-1' });
     mocks.openExternalUrl.mockResolvedValue(true);
     mocks.useVisibleLocalProjects.mockReturnValue({ projects: new Map() });
@@ -575,6 +583,164 @@ describe('desktop onboarding flow', () => {
     expect(container.textContent).toContain('Complete sign-in in the browser to continue.');
     expect(findButton(container, 'Open browser again').disabled).toBe(false);
     expect(findButton(container, 'Back').disabled).toBe(false);
+  });
+
+  it('filters connected projects locally by name, path, and visibility while preserving selection', async () => {
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    mocks.useVisibleLocalProjects.mockReturnValue({
+      projects: new Map([
+        [
+          'machine-1:local-1',
+          {
+            key: 'machine-1:local-1',
+            machineId,
+            project: { id: 'local-1', name: 'Local notes', rootPath: '/synthetic/dev/notes' },
+            machine: { name: 'Local' },
+          },
+        ],
+      ]),
+    });
+    mocks.workspaceRepos = [
+      { fullName: 'acme/alpha-api', private: true },
+      { fullName: 'lody/zeta-web', private: false },
+    ];
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={onComplete} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
+    expect(searchInput).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      setInputValue(searchInput!, '  ZETA  ');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('lody/zeta-web');
+    expect(container.textContent).not.toContain('acme/alpha-api');
+    expect(container.textContent).not.toContain('Local notes');
+
+    await act(async () => {
+      setInputValue(searchInput!, 'private');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('acme/alpha-api');
+    expect(container.textContent).not.toContain('lody/zeta-web');
+
+    await act(async () => {
+      setInputValue(searchInput!, '/SYNTHETIC/DEV/NOTES');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('Local notes');
+    expect(container.textContent).not.toContain('acme/alpha-api');
+
+    await act(async () => {
+      setInputValue(searchInput!, 'no-such-repo');
+    });
+    expect(container.textContent).toContain('0 of 3 projects');
+    expect(container.textContent).toContain('No projects match "no-such-repo".');
+
+    await act(async () => {
+      findButton(container, 'Next').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith({
+      kind: 'local',
+      machineId,
+      localProjectId: 'local-1',
+      name: 'Local notes',
+    });
+
+    await act(async () => {
+      findButton(container, 'Clear search').click();
+    });
+    expect(searchInput!.value).toBe('');
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain('3 projects');
+    expect(container.textContent).toContain('acme/alpha-api');
+    expect(container.textContent).toContain('lody/zeta-web');
+  });
+
+  it('supports keyboard navigation, Enter selection, and Escape clearing in the project filter', async () => {
+    mocks.workspaceRepos = [
+      { fullName: 'org/alpha', private: false },
+      { fullName: 'org/beta', private: true },
+      { fullName: 'org/gamma', private: false },
+    ];
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={onComplete} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/alpha');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/beta');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/alpha');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(searchInput);
+
+    await act(async () => {
+      setInputValue(searchInput, 'gamma');
+    });
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(searchInput.value).toBe('');
+    expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      findButton(container, 'Next').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith({
+      kind: 'github',
+      repoFullName: 'org/gamma',
+      name: 'org/gamma',
+    });
   });
 });
 

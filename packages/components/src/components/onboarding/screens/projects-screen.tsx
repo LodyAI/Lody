@@ -5,13 +5,13 @@ import {
 } from '@/hooks/use-github-workspace';
 import { getPersonalGitHubAuthorizationUrl } from '@/components/settings/github-personal-authorization';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { Check, ExternalLink, FolderPlus, Github } from 'lucide-react';
+import { Check, ExternalLink, FolderPlus, Github, Search, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, focus, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -62,6 +62,25 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   listCount: { fontSize: text.captionSize, fontWeight: 400, color: colors.tertiaryLabel },
+  searchBox: { paddingInline: space[4], paddingBottom: space[2] },
+  emptyState: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[2],
+    paddingInline: space[4],
+    paddingBlock: space[6],
+    textAlign: 'center',
+    boxShadow: LINE,
+  },
+  emptyText: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
   /**
    * A project is a row of the card a person picks. The row carries its own
    * rule, because its fill would cover a line drawn by the item under it, and
@@ -617,6 +636,9 @@ function ExistingProjectList({
   onSelect,
 }: ExistingProjectListProps) {
   const { t } = useTranslation();
+  const [query, setQuery] = useState('');
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const items = useMemo(
     () => [
       ...local.map((entry) => ({ ...entry, kind: 'local' as const })),
@@ -625,49 +647,170 @@ function ExistingProjectList({
     [local, github]
   );
 
+  const normalizedQuery = query.trim().toLowerCase();
+  const isFiltering = normalizedQuery.length > 0;
+  const filteredItems = useMemo(() => {
+    if (!normalizedQuery) return items;
+    return items.filter(
+      (item) =>
+        item.name.toLowerCase().includes(normalizedQuery) ||
+        item.key.toLowerCase().includes(normalizedQuery) ||
+        item.detail.toLowerCase().includes(normalizedQuery)
+    );
+  }, [items, normalizedQuery]);
+
+  useEffect(() => {
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const selectItem = useCallback(
+    (item: (typeof items)[number]) => {
+      onSelect(
+        item.kind === 'local'
+          ? {
+              kind: 'local',
+              machineId: item.machineId,
+              localProjectId: item.localProjectId,
+              name: item.name,
+            }
+          : { kind: 'github', repoFullName: item.key, name: item.name }
+      );
+    },
+    [onSelect]
+  );
+
+  const clearSearch = useCallback(() => {
+    setQuery('');
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  rowRefs.current.length = filteredItems.length;
+
   return (
     <div {...stylex.props(surface.card)}>
       <div {...stylex.props(styles.listHeader)}>
         <span>{t('onboarding.projects.connectedHeading', 'Connected')}</span>
         <span {...stylex.props(styles.listCount)}>
-          {t('onboarding.projects.connectedCount', '{{count}} project', {
-            count: items.length,
-            defaultValue_one: '{{count}} project',
-            defaultValue_other: '{{count}} projects',
-          })}
+          {isFiltering
+            ? t('onboarding.projects.filteredCount', '{{matched}} of {{count}} project', {
+                matched: filteredItems.length,
+                count: items.length,
+                defaultValue_one: '{{matched}} of {{count}} project',
+                defaultValue_other: '{{matched}} of {{count}} projects',
+              })
+            : t('onboarding.projects.connectedCount', '{{count}} project', {
+                count: items.length,
+                defaultValue_one: '{{count}} project',
+                defaultValue_other: '{{count}} projects',
+              })}
         </span>
       </div>
-      {/*
-        Cap height ~6 rows and let the rest scroll. `overscroll-contain` keeps
-        the wheel from chaining to the page-level overlay scroll once the user
-        hits an end inside the list.
-      */}
-      <ul {...withClassName(stylex.props(surface.list), 'scrollbar-pro')}>
-        <AnimatePresence initial={false}>
-          {items.map((item, index) => {
+      <div {...stylex.props(styles.searchBox)}>
+        <Input
+          ref={searchInputRef}
+          type="text"
+          role="searchbox"
+          size="small"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && query.length > 0) {
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery('');
+              return;
+            }
+            if (event.key === 'ArrowDown' && filteredItems.length > 0) {
+              event.preventDefault();
+              rowRefs.current[0]?.focus();
+              return;
+            }
+            if (event.key === 'ArrowUp' && filteredItems.length > 0) {
+              event.preventDefault();
+              rowRefs.current[filteredItems.length - 1]?.focus();
+              return;
+            }
+            if (event.key === 'Enter' && filteredItems.length > 0) {
+              const first = filteredItems[0];
+              if (first) {
+                event.preventDefault();
+                selectItem(first);
+              }
+            }
+          }}
+          placeholder={t('onboarding.projects.searchPlaceholder', 'Filter projects…')}
+          aria-label={t('onboarding.projects.searchLabel', 'Filter projects')}
+          leading={<Search {...stylex.props(surface.icon14)} aria-hidden="true" />}
+          trailing={
+            query.length > 0 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={t('onboarding.projects.clearSearch', 'Clear search')}
+                onClick={clearSearch}
+              >
+                <X {...stylex.props(surface.icon12)} aria-hidden="true" />
+              </Button>
+            ) : null
+          }
+        />
+      </div>
+      {filteredItems.length === 0 ? (
+        <div {...stylex.props(styles.emptyState)}>
+          <p {...stylex.props(styles.emptyText)}>
+            {t('onboarding.projects.noMatches', 'No projects match "{{query}}".', {
+              query: query.trim(),
+            })}
+          </p>
+          <Button type="button" variant="ghost" size="small" onClick={clearSearch}>
+            {t('onboarding.projects.clearSearch', 'Clear search')}
+          </Button>
+        </div>
+      ) : (
+        <ul {...withClassName(stylex.props(surface.list), 'scrollbar-pro')}>
+          {filteredItems.map((item, index) => {
             const selected = selectedProjectKey === `${item.kind}:${item.key}`;
             return (
-              <motion.li
-                key={`${item.kind}:${item.key}`}
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.2 }}
-              >
+              <li key={`${item.kind}:${item.key}`}>
                 <button
+                  ref={(node) => {
+                    rowRefs.current[index] = node;
+                  }}
                   type="button"
-                  onClick={() =>
-                    onSelect(
-                      item.kind === 'local'
-                        ? {
-                            kind: 'local',
-                            machineId: item.machineId,
-                            localProjectId: item.localProjectId,
-                            name: item.name,
-                          }
-                        : { kind: 'github', repoFullName: item.key, name: item.name }
-                    )
-                  }
+                  onClick={() => selectItem(item)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'ArrowDown') {
+                      event.preventDefault();
+                      rowRefs.current[Math.min(index + 1, filteredItems.length - 1)]?.focus();
+                      return;
+                    }
+                    if (event.key === 'ArrowUp') {
+                      event.preventDefault();
+                      if (index === 0) {
+                        searchInputRef.current?.focus({ preventScroll: true });
+                      } else {
+                        rowRefs.current[index - 1]?.focus();
+                      }
+                      return;
+                    }
+                    if (event.key === 'Home') {
+                      event.preventDefault();
+                      rowRefs.current[0]?.focus();
+                      return;
+                    }
+                    if (event.key === 'End') {
+                      event.preventDefault();
+                      rowRefs.current[filteredItems.length - 1]?.focus();
+                      return;
+                    }
+                    if (event.key === 'Escape' && query.length > 0) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      clearSearch();
+                    }
+                  }}
                   {...stylex.props(
                     styles.projectRow,
                     index > 0 && styles.projectRowRuled,
@@ -689,11 +832,11 @@ function ExistingProjectList({
                     <Check {...stylex.props(surface.icon16, surface.iconAccent)} />
                   ) : null}
                 </button>
-              </motion.li>
+              </li>
             );
           })}
-        </AnimatePresence>
-      </ul>
+        </ul>
+      )}
     </div>
   );
 }
