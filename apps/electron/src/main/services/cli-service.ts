@@ -1240,6 +1240,7 @@ function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.Pr
   assignEnvIfPresent(env, 'LODY_AUTH_SITE_URL', import.meta.env.VITE_CONVEX_SITE_URL)
   assignEnvIfPresent(env, 'LODY_SERVER_URL', import.meta.env.VITE_SERVER_URL)
   assignEnvIfPresent(env, 'SITE_URL', import.meta.env.VITE_SITE_URL)
+  assignEnvIfPresent(env, 'LODY_LORO_STREAMS_BASE_URL', import.meta.env.VITE_LORO_STREAMS_BASE_URL)
   assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
   assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'

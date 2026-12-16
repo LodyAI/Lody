@@ -1,4 +1,5 @@
 import type { Plugin } from 'vite'
+import type { Selfhost } from './src/main/e2e-selfhost'
 
 type CloudRendererEnvironment = Record<string, string | undefined>
 
@@ -120,6 +121,19 @@ function injectCloudRendererCsp(
   const nextPolicy = appendDirectiveSources(policy, additions)
   const nextMeta = meta.replace(CSP_CONTENT_PATTERN, `content="${nextPolicy}"`)
   return html.replace(meta, nextMeta)
+}
+
+export function injectSelfhostCsp(html: string, endpoints: Selfhost): string {
+  return injectCloudRendererCsp(html, {
+    'connect-src': [
+      endpoints.VITE_CONVEX_DEPLOY_URL,
+      toWebSocketOrigin(endpoints.VITE_CONVEX_DEPLOY_URL),
+      endpoints.VITE_CONVEX_SITE_URL,
+      endpoints.VITE_SERVER_URL,
+      toWebSocketOrigin(endpoints.VITE_LORO_STREAMS_BASE_URL)
+    ],
+    'img-src': [endpoints.VITE_SERVER_URL]
+  })
 }
 
 export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironment }): Plugin {

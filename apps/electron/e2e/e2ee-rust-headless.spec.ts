@@ -154,7 +154,7 @@ async function withDesktop(
     try {
       const account = JSON.parse(process.env.LODY_E2EE_TEST_ACCOUNT ?? 'null') as TestAccount | null
       const binaryPath = process.env.LODY_RUST_CLI_BIN
-      const cloudUrl = process.env.VITE_CONVEX_DEPLOY_URL
+      const cloudUrl = process.env.LODY_E2E_SELFHOST_URL ?? process.env.VITE_CONVEX_DEPLOY_URL
       if (!account || !binaryPath || !cloudUrl) {
         throw new Error('Run this suite with pnpm e2e:e2ee-rust-headless')
       }
@@ -169,6 +169,10 @@ async function withDesktop(
         executablePath: electron,
         env: sandbox.env({
           ...(await allocateE2eeHostEndpoint()),
+          LODY_E2E_SELFHOST_URL: cloudUrl,
+          LODY_E2E_SELFHOST_SITE_URL: process.env.LODY_E2E_SELFHOST_SITE_URL,
+          LODY_E2E_SELFHOST_WORKER_URL: process.env.LODY_E2E_SELFHOST_WORKER_URL,
+          LODY_E2E_CA_CERT: process.env.LODY_E2E_CA_CERT,
           LODY_CLI_RUNTIME: 'rust',
           LODY_RUST_CLI_BIN: binaryPath,
           LODY_E2EE_DEV_CUSTODY: '1',
@@ -183,7 +187,9 @@ async function withDesktop(
           `--user-data-dir=${profile}`,
           '--lang=en-US',
           '--disable-background-networking',
-          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost',
+          '--no-proxy-server',
+          ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
+          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
           ...(process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : [])
         ],
         timeout: 30_000
@@ -356,6 +362,19 @@ test('Shell-1 real preload IPC reports a Rust daemon owned by Electron, and quit
       expect(run.pid).toBe(state.runtime?.pid)
       observedPids.add(run.pid)
       expect(await readDaemonHealth(run)).toBe(200)
+      const endpoints = await page.evaluate(() => Reflect.get(window, '__LODY_CLOUD_ENDPOINTS__'))
+      expect(endpoints).toMatchObject({
+        VITE_CONVEX_DEPLOY_URL: cloudUrl,
+        VITE_CONVEX_SITE_URL: process.env.LODY_E2E_SELFHOST_SITE_URL ?? cloudUrl,
+        VITE_SERVER_URL: process.env.LODY_E2E_SELFHOST_WORKER_URL ?? cloudUrl,
+        VITE_LORO_STREAMS_BASE_URL: process.env.LODY_E2E_SELFHOST_WORKER_URL ?? cloudUrl
+      })
+      expect(
+        await app.evaluate(async ({ net }) => {
+          const { VITE_CONVEX_DEPLOY_URL } = Reflect.get(globalThis, '__LODY_CLOUD_ENDPOINTS__')
+          return (await net.fetch(VITE_CONVEX_DEPLOY_URL + '/healthz')).json()
+        })
+      ).toEqual({ ok: true })
       expect(
         await app
           .browserWindow(page)
