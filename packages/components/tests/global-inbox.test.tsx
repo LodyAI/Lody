@@ -189,6 +189,15 @@ describe('Global decoupled Inbox core and Dynamic Island', () => {
           'button',
           {
             type: 'button',
+            'data-test-toggle-inbox': '',
+            onClick: () => inbox.toggle(),
+          },
+          'toggle-inbox'
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
             'data-test-add-notice': '',
             onClick: () => {
               setCustomPluginItems([
@@ -292,23 +301,27 @@ describe('Global decoupled Inbox core and Dynamic Island', () => {
       );
     });
 
-    // Starts with 0 urgent actions + 1 Today notice -> quiet resting pill with count 1, NO Peek.
-    const quietPill = container!.querySelector<HTMLButtonElement>(
-      '[data-global-inbox-capsule="quiet"]'
-    );
-    expect(quietPill).not.toBeNull();
-    expect(quietPill!.textContent).toContain('Inbox');
-    expect(quietPill!.textContent).toContain('1');
+    // Starts with 0 urgent actions + 1 Today notice -> nothing floats on screen.
+    expect(container!.querySelector('[data-global-inbox-anchor]')).toBeNull();
     expect(container!.querySelector('[data-global-inbox-peek]')).toBeNull();
 
-    // Adding a new notice-tier item from a 3rd-party plugin NEVER fires a Peek pop-in.
+    // Still openable via shortcut / toggle when 0 urgent items await.
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-test-toggle-inbox]')!.click();
+    });
+    expect(container!.querySelector('[data-global-inbox-panel="list"]')).not.toBeNull();
+    expect(container!.textContent).toContain('发布前检查 iOS 音频回归');
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-test-toggle-inbox]')!.click();
+    });
+    expect(container!.querySelector('[data-global-inbox-anchor]')).toBeNull();
+
+    // Adding a new notice-tier item from a 3rd-party plugin NEVER floats or peeks.
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('[data-test-add-notice]')!.click();
     });
+    expect(container!.querySelector('[data-global-inbox-anchor]')).toBeNull();
     expect(container!.querySelector('[data-global-inbox-peek]')).toBeNull();
-    expect(container!.querySelector('[data-global-inbox-capsule="quiet"]')?.textContent).toContain(
-      '2'
-    );
 
     // Newly arriving urgent collab approval triggers Peek pop-in.
     await act(async () => {

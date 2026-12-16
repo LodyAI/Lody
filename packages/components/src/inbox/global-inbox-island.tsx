@@ -80,51 +80,6 @@ const styles = stylex.create({
     pointerEvents: 'none',
   },
 
-  quietPill: {
-    pointerEvents: 'auto',
-    boxSizing: 'border-box',
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-    height: 26,
-    paddingInline: 10,
-    borderWidth: 0,
-    borderRadius: radius.full,
-    cornerShape: corner.round,
-    backgroundColor: {
-      default: `color-mix(in oklab, ${colors.elevatedBackground} 88%, transparent)`,
-      ':hover': colors.elevatedBackground,
-    },
-    boxShadow: shadow.card,
-    backdropFilter: 'blur(12px)',
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
-    fontFamily: 'inherit',
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    fontWeight: 500,
-    opacity: { default: 0.78, ':hover': 1, ':focus-visible': 1 },
-    cursor: 'pointer',
-    transformOrigin: 'top center',
-    transitionProperty: 'opacity, background-color, color, box-shadow',
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-  },
-  quietCount: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minWidth: 16,
-    height: 16,
-    paddingInline: 4,
-    borderRadius: radius.full,
-    backgroundColor: colors.secondaryBackground,
-    color: colors.secondaryLabel,
-    fontSize: 10,
-    lineHeight: '14px',
-    fontWeight: 600,
-    fontVariantNumeric: 'tabular-nums',
-  },
-
   capsule: {
     pointerEvents: 'auto',
     boxSizing: 'border-box',
@@ -1074,30 +1029,7 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
       );
     }
 
-    const quietTooltip = shortcutHint
-      ? `${t('inbox.title', 'Inbox')} (${shortcutHint})`
-      : t('inbox.title', 'Inbox');
-    return (
-      <div ref={rootRef} {...stylex.props(styles.anchorOverlay)} data-global-inbox-anchor="">
-        <button
-          type="button"
-          onClick={() => open()}
-          aria-expanded={false}
-          aria-label={
-            noticeCount > 0
-              ? `${t('inbox.title', 'Inbox')} (${noticeCount})`
-              : t('inbox.title', 'Inbox')
-          }
-          title={quietTooltip}
-          data-global-inbox-capsule="quiet"
-          className={cn(stylex.props(styles.quietPill).className, WINDOW_DRAG_EXEMPT_CLASS)}
-        >
-          <Inbox size={13} aria-hidden="true" />
-          <span>{t('inbox.title', 'Inbox')}</span>
-          {noticeCount > 0 ? <span {...stylex.props(styles.quietCount)}>{noticeCount}</span> : null}
-        </button>
-      </div>
-    );
+    return null;
   }
 
   // Expanded Detail Mode
