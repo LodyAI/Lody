@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -257,5 +257,41 @@ test('publish-mobile-uniffi.yml pins all external Actions to 40-char SHAs and ob
       /^[^@]+@[0-9a-f]{40}$/,
       `Action must be pinned to a full 40-char commit SHA: ${ref}`
     );
+  }
+});
+
+test('find_android_llvm_strip resolves symlinked llvm-strip and scripts canonicalize relative --out-dir', () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), 'mobile-uniffi-ndk-symlink-test-'));
+  try {
+    const binDir = path.join(workDir, 'ndk', 'toolchains', 'llvm', 'prebuilt', 'linux-x86_64', 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const objcopyPath = path.join(binDir, 'llvm-objcopy');
+    const stripSymlinkPath = path.join(binDir, 'llvm-strip');
+    writeFileSync(objcopyPath, '#!/usr/bin/env bash\nexit 0\n');
+    chmodSync(objcopyPath, 0o755);
+    symlinkSync('llvm-objcopy', stripSymlinkPath);
+
+    const scriptPath = path.join(MOBILE_SCRIPTS_DIR, 'package-mobile-uniffi.sh');
+    const scriptText = readFileSync(scriptPath, 'utf8');
+    const fnMatch = scriptText.match(/find_android_llvm_strip\(\) \{[\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'expected find_android_llvm_strip function in package-mobile-uniffi.sh');
+
+    const resolved = execFileSync(
+      'bash',
+      ['--noprofile', '--norc', '-euo', 'pipefail', '-c', `${fnMatch[0]}\nfind_android_llvm_strip`],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: '/usr/bin:/bin',
+          ANDROID_NDK_HOME: path.join(workDir, 'ndk'),
+        },
+      }
+    ).trim();
+    assert.equal(resolved, stripSymlinkPath);
+
+    const outDirMatches = scriptText.match(/out_dir="\$\(cd "\$out_dir" && pwd\)"/g) ?? [];
+    assert.equal(outDirMatches.length, 2, 'both cmd_ios and cmd_android must canonicalize --out-dir before cd');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });
