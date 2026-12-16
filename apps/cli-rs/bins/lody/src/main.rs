@@ -341,6 +341,52 @@ fn authenticate_startup_flag(
     Ok(())
 }
 
+/// Mints `credentials.json` from `LODY_ELECTRON_SESSION_TOKEN` on a fresh desktop login so the
+/// daemon composes `CloudCoordinator` instead of starting local-only (TS `completeBootstrapLogin`).
+#[cfg(feature = "connected")]
+fn bootstrap_electron_session(
+    host_env: &HostEnv,
+    session_token: &str,
+    clock: &Arc<dyn ClockPort>,
+) -> PortResult<()> {
+    let cloud_env = cloud_env_from_host(host_env);
+    if !cloud_env.is_cloud_platform {
+        return Ok(());
+    }
+    let net = lody_ports::BackendNetworkPolicy {
+        custom_ca_bundle_path: env_ca_bundle_path(host_env),
+        https_proxy: cloud_env.https_proxy.clone(),
+        no_proxy: cloud_env.no_proxy.clone(),
+        connect_timeout_ms: Some(10_000),
+    };
+    let endpoints = lody_backend::resolve_cloud_auth_endpoints(
+        &host_env.data_dir,
+        &cloud_env,
+        None,
+        net.clone(),
+        net,
+    )?;
+    if lody_backend::read_cloud_credentials(&endpoints.effective_data_dir).is_some() {
+        return Ok(());
+    }
+    let machine_id = build_identity_store(
+        host_env,
+        &endpoints.effective_data_dir,
+        endpoints.has_isolated_backend_profile,
+        Arc::clone(clock),
+    )
+    .get_or_create_machine_id()?;
+    let machine_name = lody_entry::resolve_local_machine_name(&machine_id.0);
+    lody_backend::bootstrap_credentials_from_electron_session_blocking(
+        &endpoints,
+        session_token,
+        &machine_id.0,
+        &machine_name,
+        clock.as_ref(),
+    )?;
+    Ok(())
+}
+
 #[cfg(feature = "connected")]
 fn run_daemon_start_preflight(host_env: &HostEnv) -> Result<(), String> {
     let cloud_env = cloud_env_from_host(host_env);
@@ -712,6 +758,26 @@ fn main() -> ExitCode {
         eprintln!("{}", err.message);
         return ExitCode::FAILURE;
     }
+    #[cfg(feature = "connected")]
+    if matches!(
+        &plan,
+        Some(
+            DispatchPlan::StartDaemonBackground {
+                auth: None,
+                paired_workspace: None,
+                ..
+            } | DispatchPlan::RunDaemonForeground {
+                auth: None,
+                paired_workspace: None,
+                ..
+            }
+        )
+    ) && let Some(session_token) = lody_env::electron_session_token()
+        && let Err(err) = bootstrap_electron_session(&host_env, &session_token, &clock)
+    {
+        eprintln!("Electron bootstrap login failed: {}", err.message);
+        return ExitCode::FAILURE;
+    }
     #[cfg(not(feature = "connected"))]
     if matches!(
         &plan,
@@ -780,6 +846,21 @@ fn main() -> ExitCode {
             }
         }
     };
+    if let Some(
+        DispatchPlan::StartDaemonBackground {
+            paired_workspace: Some(reference),
+            ..
+        }
+        | DispatchPlan::RunDaemonForeground {
+            paired_workspace: Some(reference),
+            ..
+        },
+    ) = &plan
+        && let Err(err) = lody_entry::resolve_paired_workspace(&effective_data_dir, reference)
+    {
+        eprintln!("{}", err.message);
+        return ExitCode::FAILURE;
+    }
     let is_foreground_daemon = matches!(
         plan,
         Some(DispatchPlan::RunDaemonForeground { .. } | DispatchPlan::RunDaemonRunner)

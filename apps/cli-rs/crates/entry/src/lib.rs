@@ -67,7 +67,7 @@ pub use mcp_http::{
     ip_to_proc_net_hexes, parse_mcp_context_headers, start_mcp_http_server,
     start_mcp_http_server_with_registry, timing_safe_token_equal,
 };
-pub use pair_cli::PairArgs;
+pub use pair_cli::{PairArgs, PairedWorkspace, list_paired_workspaces, resolve_paired_workspace};
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
@@ -117,6 +117,9 @@ enum CliCommand {
         auth_stdin: bool,
         #[arg(long = "machine-name")]
         machine_name: Option<String>,
+        /// Serve an encrypted workspace paired with `lody pair --offer` (`account/workspace`).
+        #[arg(long = "paired-workspace", value_name = "ACCOUNT/WORKSPACE", conflicts_with_all = ["auth", "auth_stdin"])]
+        paired_workspace: Option<String>,
     },
     McpStdio,
     Login {
@@ -167,6 +170,9 @@ enum DaemonSubcommand {
         auth_stdin: bool,
         #[arg(long = "machine-name")]
         machine_name: Option<String>,
+        /// Serve an encrypted workspace paired with `lody pair --offer` (`account/workspace`).
+        #[arg(long = "paired-workspace", value_name = "ACCOUNT/WORKSPACE", conflicts_with_all = ["auth", "auth_stdin"])]
+        paired_workspace: Option<String>,
     },
     Run {
         #[arg(long = "exit-on-stdin-eof")]
@@ -320,11 +326,13 @@ pub enum DispatchPlan {
         skip_auth_check: bool,
         auth: Option<AuthCredentialSource>,
         machine_name: Option<String>,
+        paired_workspace: Option<String>,
     },
     RunDaemonForeground {
         exit_on_stdin_eof: bool,
         auth: Option<AuthCredentialSource>,
         machine_name: Option<String>,
+        paired_workspace: Option<String>,
     },
     RunDaemonRunner,
     StopDaemon,
@@ -457,11 +465,13 @@ fn parse_cli_args_with_offer_env(
             auth,
             auth_stdin,
             machine_name,
+            paired_workspace,
             ..
         }) => Ok(DispatchPlan::RunDaemonForeground {
             exit_on_stdin_eof,
             auth: parse_auth_credential_source(auth, auth_stdin),
             machine_name,
+            paired_workspace,
         }),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
         Some(CliCommand::McpStdio) => Ok(DispatchPlan::OneShot(OneShotAction::McpStdio)),
@@ -484,10 +494,12 @@ fn parse_cli_args_with_offer_env(
                 auth,
                 auth_stdin,
                 machine_name,
+                paired_workspace,
             }) => Ok(DispatchPlan::StartDaemonBackground {
                 skip_auth_check,
                 auth: parse_auth_credential_source(auth, auth_stdin),
                 machine_name,
+                paired_workspace,
             }),
             Some(
                 DaemonSubcommand::Run { exit_on_stdin_eof }
@@ -496,6 +508,7 @@ fn parse_cli_args_with_offer_env(
                 exit_on_stdin_eof,
                 auth: None,
                 machine_name: None,
+                paired_workspace: None,
             }),
             Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),

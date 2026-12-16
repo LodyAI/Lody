@@ -520,11 +520,23 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
         st.query_bearers.lock().expect("bearers lock").push(bearer);
-        if st
-            .fail_first_query_401
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-        {
+        let mut remaining = st.fail_first_query_401.load(Ordering::SeqCst);
+        let mut fail_this_query = false;
+        while remaining > 0 {
+            match st.fail_first_query_401.compare_exchange(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    fail_this_query = true;
+                    break;
+                }
+                Err(actual) => remaining = actual,
+            }
+        }
+        if fail_this_query {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
                 Json(
