@@ -1,3 +1,4 @@
+import type { PluginThemeTokens } from '@lody/plugin-sdk/client';
 import {
   getActivePluginPalette,
   subscribePluginPalette,
@@ -42,6 +43,27 @@ import {
 } from '@lody/ui/scroll-area/scroll-area.tokens.stylex';
 
 export type Theme = 'dark' | 'light' | 'system';
+
+/**
+ * Theme paints travel as documented root custom properties. Components read
+ * them through their token groups; no theme stylesheet reaches host DOM.
+ * Typography is a theme fallback beneath the user's interface-font choice.
+ */
+const tokenCssVariable = (prefix: string, name: string) =>
+  `--lody-${prefix}-${name.replace(/[A-Z]/g, (char) => `-${char.toLowerCase()}`)}`;
+
+function themeTokenCssVariables(tokens: PluginThemeTokens | undefined) {
+  const variables: Array<[string, string]> = [];
+  if (tokens?.fontSans) variables.push(['--lody-theme-font-sans', tokens.fontSans]);
+  if (tokens?.fontMono) variables.push(['--lody-theme-font-mono', tokens.fontMono]);
+  for (const [name, value] of Object.entries(tokens?.geometry ?? {})) {
+    if (value) variables.push([tokenCssVariable('geometry', name), value]);
+  }
+  for (const [name, value] of Object.entries(tokens?.paint ?? {})) {
+    if (value) variables.push([tokenCssVariable('paint', name), value]);
+  }
+  return variables;
+}
 
 /**
  * `@lody/ui`'s palette on the root, in the app's resolved mode: its colours
@@ -255,15 +277,8 @@ function LodyThemeProvider({
     }
     const application = applyVSCodeThemeCssVariables(root, activeTheme);
 
-    const tokens = palette?.tokens;
     const previous = new Map<string, string>();
-    for (const [name, value] of Object.entries({
-      '--font-sans': tokens?.fontSans,
-      '--font-mono': tokens?.fontMono,
-      '--radius': tokens?.radius,
-      '--density': tokens?.density,
-    })) {
-      if (!value) continue;
+    for (const [name, value] of themeTokenCssVariables(palette?.tokens)) {
       previous.set(name, root.style.getPropertyValue(name));
       root.style.setProperty(name, value);
     }

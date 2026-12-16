@@ -60,15 +60,16 @@ export const field = stylex.defineVars({
   // the `accent` fill with `background` on top of it, and the raised ink edge
   // as the top highlight. In the dark palette `accent` is the warm tone, so
   // stored state follows the palette rather than staying blue.
-  checkedFill: colors.accent,
+  checkedFill: `var(--lody-paint-field-checked-fill, ${colors.accent})`,
   checkedMark: colors.background,
-  checkedEdge: shadow.inkEdge,
-  checkedSheen: sheen.ink,
+  checkedEdge: `var(--lody-paint-field-checked-edge, ${shadow.inkEdge})`,
+  checkedSheen: `var(--lody-paint-field-checked-sheen, ${sheen.ink})`,
+  fillImage: 'var(--lody-paint-field-fill-image, none)',
   // The switch thumb is raised on both tracks: it reads against the well when
   // the switch is off and against the accent fill when it is on.
-  thumb: colors.raisedBackground,
-  thumbShadow: shadow.raised,
-  thumbSheen: sheen.raised,
+  thumb: `var(--lody-paint-field-thumb, ${colors.raisedBackground})`,
+  thumbShadow: `var(--lody-paint-field-thumb-shadow, ${shadow.raised})`,
+  thumbSheen: `var(--lody-paint-field-thumb-sheen, ${sheen.raised})`,
 });
 
 /**
@@ -87,11 +88,11 @@ export const fieldPaletteTheme = stylex.createTheme(field, {
   error: colors.destructive,
   ring: `color-mix(in oklab, ${colors.label} 34%, transparent)`,
   invalidRing: colors.destructive,
-  checkedFill: colors.accent,
+  checkedFill: `var(--lody-paint-field-checked-fill, ${colors.accent})`,
   checkedMark: colors.background,
-  checkedEdge: shadow.inkEdge,
-  checkedSheen: sheen.ink,
-  thumb: colors.raisedBackground,
-  thumbShadow: shadow.raised,
-  thumbSheen: sheen.raised,
+  checkedEdge: `var(--lody-paint-field-checked-edge, ${shadow.inkEdge})`,
+  checkedSheen: `var(--lody-paint-field-checked-sheen, ${sheen.ink})`,
+  thumb: `var(--lody-paint-field-thumb, ${colors.raisedBackground})`,
+  thumbShadow: `var(--lody-paint-field-thumb-shadow, ${shadow.raised})`,
+  thumbSheen: `var(--lody-paint-field-thumb-sheen, ${sheen.raised})`,
 });

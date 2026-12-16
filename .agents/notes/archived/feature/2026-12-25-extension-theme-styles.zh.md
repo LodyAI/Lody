@@ -2,6 +2,7 @@
 
 Status: implemented
 Translation: current
+Archived: 2026-12-15
 
 [English](2026-12-25-extension-theme-styles.md)
 
