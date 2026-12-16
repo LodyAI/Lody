@@ -763,12 +763,10 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
                 disabled={pending || locked}
                 onClick={() => {
                   setPending(true);
-                  sorbet
-                    .disconnect(provider.id)
-                    .finally(() => {
-                      setPending(false);
-                      setConfirmDisconnect(false);
-                    });
+                  sorbet.disconnect(provider.id).finally(() => {
+                    setPending(false);
+                    setConfirmDisconnect(false);
+                  });
                 }}
               >
                 {pending ? <Spinner size={12} /> : null}{' '}
@@ -992,8 +990,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
                 });
               }}
             >
-              {deleting ? <Spinner size={12} /> : null}{' '}
-              {t('harness.endpoint.remove', 'Remove')}
+              {deleting ? <Spinner size={12} /> : null} {t('harness.endpoint.remove', 'Remove')}
             </Button>
           </>
         ) : (
@@ -1207,7 +1204,9 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
 function isValidHttpEndpointUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+    );
   } catch {
     return false;
   }
@@ -1368,8 +1367,7 @@ function EndpointForm({
             disabled={busy || fieldsLocked}
             onClick={() => setShowManualModels(true)}
           >
-            <Plus size={11} />{' '}
-            {t('harness.endpoint.addManualModels', 'Specify model IDs manually')}
+            <Plus size={11} /> {t('harness.endpoint.addManualModels', 'Specify model IDs manually')}
           </button>
         </div>
       ) : null}
@@ -1888,11 +1886,7 @@ function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[
         key,
         label:
           model.group ??
-          (provider
-            ? vendor
-              ? `${provider.name} · ${vendor}`
-              : provider.name
-            : fallbackLabel),
+          (provider ? (vendor ? `${provider.name} · ${vendor}` : provider.name) : fallbackLabel),
         vendor,
         provider: model.group || vendor ? undefined : provider,
         models: [],
@@ -2160,6 +2154,7 @@ function AutonomyGlyph({ level, active }: { level: Autonomy; active: boolean }) 
 export function PermissionsPanel({ scope }: { scope: Scope }) {
   const { t } = useTranslation();
   const { status } = useHarness();
+  const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults(scope);
   const host = useHostSettings();
@@ -2168,10 +2163,14 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
   const [addingDomain, setAddingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
   const hostWriteInFlight = useRef(false);
+  const machineName =
+    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+  const sandboxUnavailable =
+    defaults.autonomyOffered !== null &&
+    defaults.autonomyOffered.has('auto') &&
+    !defaults.autonomyOffered.has('smart');
 
-  const runHostUpdate = (
-    patch: Parameters<typeof host.update>[0]
-  ) => {
+  const runHostUpdate = (patch: Parameters<typeof host.update>[0]) => {
     // One patch at a time: a second click before the machine answers would race
     // the first. Dropping it is what the disabled controls used to do, without
     // flashing the whole panel disabled for the length of the write.
@@ -2259,6 +2258,24 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
           {hostError}
         </NoticeBanner>
       ) : null}
+      {sandboxUnavailable ? (
+        <NoticeBanner
+          tone="warning"
+          title={t(
+            'harness.permissions.sandboxUnavailableTitle',
+            'Sandbox unavailable on {{name}}',
+            {
+              name: machineName,
+            }
+          )}
+        >
+          {t(
+            'harness.permissions.sandboxUnavailableBody',
+            'OS sandboxing is unavailable on {{name}}, so sessions run without sandboxing and Automatic review is disabled. Install the missing system prerequisites on that machine to re-enable it.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      ) : null}
       <div {...stylex.props(ps.sub)}>
         <span>{autonomyLabel}</span>
         <DefaultsOverride defaults={defaults} keys={['autonomy']} />
@@ -2285,7 +2302,12 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
               <small {...stylex.props(ps.autoExample)}>
                 {offered
                   ? copy.example
-                  : t('harness.permissions.notOffered', 'Not offered by this device’s agent.')}
+                  : level.id === 'smart' && sandboxUnavailable
+                    ? t(
+                        'harness.permissions.requiresSandbox',
+                        'Requires OS sandboxing on this device.'
+                      )
+                    : t('harness.permissions.notOffered', 'Not offered by this device’s agent.')}
               </small>
             </button>
           );
@@ -2303,7 +2325,7 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
               }
               hint={t(
                 'harness.permissions.reviewerHint',
-                'Approves or escalates tool actions during Automatic review. Saved on this machine.'
+                'Approves or escalates tool actions during Automatic review. Uses the current session model unless you pick a separate reviewer. Saved on this machine.'
               )}
               badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
             >

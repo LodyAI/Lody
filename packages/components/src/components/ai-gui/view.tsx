@@ -6089,6 +6089,14 @@ function agentWarningCopy(
           'The agent could not delegate further from this turn. Send a new message to start a fresh chain.'
         ),
       };
+    case 'sandboxUnavailable':
+      return {
+        label: t('sessions.systemNotices.agentWarning.sandboxUnavailable', 'Sandbox unavailable'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.sandboxUnavailableGuidance',
+          'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
+        ),
+      };
     default:
       return source && Object.hasOwn(LOCAL_WORKTREE_BASE_COPY, source)
         ? LOCAL_WORKTREE_BASE_COPY[source as LocalWorktreeBaseWarningSource](t)

@@ -69,7 +69,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
       await renderPanel('remote', 'sorbet');
       expect(container.textContent).toContain('choose device sign-in');
       expect(container.textContent).toContain('localhost callback points to the remote machine');
-      expect(container.textContent).toContain('Radius supports device sign-in');
+      expect(container.textContent).not.toContain('Radius');
       await renderPanel('local', 'sorbet');
       expect(container.textContent).not.toContain('choose device sign-in');
       await renderPanel('remote', 'codex');
