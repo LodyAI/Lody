@@ -12,9 +12,10 @@ import {
 import type { AcpSelectorOptions } from '../src/components/shared/acp-selector-options';
 import {
   applyAgentRoleRunConfigDefaults,
-  carryAgentRoleOptionsToModel,
   buildAgentRoleFormValue,
   buildAgentRoleFromForm,
+  buildAgentRoleRunConfigSummary,
+  carryAgentRoleOptionsToModel,
   createAgentRoleTargetFormValue,
   EMPTY_AGENT_ROLE_FORM_VALUE,
   findAgentRoleRunConfigIssues,
@@ -762,5 +763,147 @@ describe('editing a role opened on another machine', () => {
       createId,
     });
     expect(saved).toBe(existing);
+  });
+});
+
+describe('run config summary', () => {
+  it('orders model, reasoning, permissions and extras consistently across runtimes', () => {
+    const claudeRunConfig = {
+      modelId: 'claude-sonnet-4-6',
+      modeId: 'bypassPermissions',
+      configOptionValues: { effort: 'default', fast: true },
+    };
+    const claudeSelectors = {
+      modelOptions: [{ value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' }],
+      modeOptions: [{ value: 'bypassPermissions', label: 'Bypass permissions' }],
+      configOptionSelectors: [
+        {
+          type: 'select' as const,
+          configId: 'effort',
+          category: 'thought_level',
+          label: 'Effort',
+          currentValue: 'default',
+          options: [
+            { value: 'default', label: 'Default' },
+            { value: 'high', label: 'High' },
+          ],
+        },
+        {
+          type: 'boolean' as const,
+          configId: 'fast',
+          category: 'model_config',
+          label: 'Fast mode',
+          currentValue: false,
+          options: [],
+        },
+      ],
+    };
+    expect(buildAgentRoleRunConfigSummary(claudeRunConfig, claudeSelectors)).toEqual([
+      'Sonnet 4.6',
+      'Default',
+      'Bypass permissions',
+      'Fast mode',
+    ]);
+    // Without cached selectors, built-in effort IDs still stay ahead of modeId.
+    expect(buildAgentRoleRunConfigSummary(claudeRunConfig)).toEqual([
+      'claude-sonnet-4-6',
+      'default',
+      'bypassPermissions',
+      'fast',
+    ]);
+
+    const codexRunConfig = {
+      modelId: 'gpt-6-astra',
+      modeId: 'agent-full-access',
+      configOptionValues: { reasoning_effort: 'high' },
+    };
+    expect(
+      buildAgentRoleRunConfigSummary(codexRunConfig, {
+        modelOptions: [{ value: 'gpt-6-astra', label: '6 Astra' }],
+        modeOptions: [{ value: 'agent-full-access', label: 'Full access' }],
+        configOptionSelectors: [
+          {
+            type: 'select',
+            configId: 'reasoning_effort',
+            category: 'thought_level',
+            label: 'Reasoning effort',
+            currentValue: 'medium',
+            options: [{ value: 'high', label: 'High' }],
+          },
+        ],
+      })
+    ).toEqual(['6 Astra', 'High', 'Full access']);
+
+    expect(
+      buildAgentRoleRunConfigSummary({
+        modelId: 'pi-model',
+        modeId: 'auto',
+        configOptionValues: { thinking: 'high' },
+      })
+    ).toEqual(['pi-model', 'high', 'auto']);
+  });
+
+  it('orders config-option-based selectors by semantic category and respects explicit categories', () => {
+    const selectors = {
+      modelOptions: [],
+      modeOptions: [],
+      configOptionSelectors: [
+        {
+          type: 'boolean' as const,
+          configId: 'plan_mode',
+          category: 'model_config',
+          label: 'Plan mode',
+          currentValue: false,
+          options: [],
+        },
+        {
+          type: 'select' as const,
+          configId: 'approval',
+          category: '_permission',
+          label: 'Permission',
+          currentValue: 'ask',
+          options: [{ value: 'always-approve', label: 'Always Approve' }],
+        },
+        {
+          type: 'select' as const,
+          configId: 'thinking_budget',
+          category: 'thought_level',
+          label: 'Thinking',
+          currentValue: 'medium',
+          options: [{ value: 'high', label: 'High' }],
+        },
+        {
+          type: 'select' as const,
+          configId: 'model',
+          category: 'model',
+          label: 'Model',
+          currentValue: 'custom-1',
+          options: [{ value: 'custom-1', label: 'Custom 1' }],
+        },
+        {
+          type: 'select' as const,
+          configId: 'effort',
+          category: 'custom',
+          label: 'Custom effort',
+          currentValue: 'lite',
+          options: [{ value: 'lite', label: 'Lite' }],
+        },
+      ],
+    };
+
+    expect(
+      buildAgentRoleRunConfigSummary(
+        {
+          configOptionValues: {
+            plan_mode: true,
+            effort: 'lite',
+            approval: 'always-approve',
+            thinking_budget: 'high',
+            model: 'custom-1',
+          },
+        },
+        selectors
+      )
+    ).toEqual(['Custom 1', 'High', 'Always Approve', 'Plan mode', 'Lite']);
   });
 });
