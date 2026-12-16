@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
 import { observePublicBrowserInteraction } from './public-browser-interaction.ts'
-import { mergePublicBrowserState, shouldAllowPublicBrowserPopup } from './public-browser-state.ts'
+import {
+  mergePublicBrowserState,
+  normalizePublicBrowserBounds,
+  shouldAllowPublicBrowserPopup
+} from './public-browser-state.ts'
 
 void test('keeps a requested URL authoritative until Chromium commits the navigation', () => {
   const previous = {
@@ -122,5 +126,44 @@ void test('popup policy allows public OAuth popups while blocking loopback/non-H
       disposition: 'new-window'
     }),
     false
+  )
+})
+
+void test('normalizePublicBrowserBounds scales CSS pixels by zoomFactor, clamps edge overshoot, and rejects off-screen rects', () => {
+  assert.deepEqual(
+    normalizePublicBrowserBounds([1200, 800], { x: 600, y: 40, width: 600, height: 760 }, 1),
+    { x: 600, y: 40, width: 600, height: 760 }
+  )
+
+  // Sub-pixel rounding overshoot (`x + width === contentWidth + 1`) clamps cleanly instead of failing.
+  assert.deepEqual(
+    normalizePublicBrowserBounds(
+      [1200, 800],
+      { x: 600.6, y: 40.6, width: 599.8, height: 759.9 },
+      1
+    ),
+    { x: 601, y: 41, width: 599, height: 759 }
+  )
+
+  // Zoomed-out renderer (90%) reports CSS pixels larger than DIP content size; scaling maps back to DIPs.
+  assert.deepEqual(
+    normalizePublicBrowserBounds([1200, 800], { x: 667, y: 44, width: 667, height: 845 }, 0.9),
+    { x: 600, y: 40, width: 600, height: 760 }
+  )
+
+  // Zoomed-in renderer (125%) scales up to DIPs.
+  assert.deepEqual(
+    normalizePublicBrowserBounds([1200, 800], { x: 480, y: 32, width: 480, height: 608 }, 1.25),
+    { x: 600, y: 40, width: 600, height: 760 }
+  )
+
+  // Completely off-screen bounds or empty window content areas still fail explicitly.
+  assert.throws(
+    () => normalizePublicBrowserBounds([1200, 800], { x: 1200, y: 40, width: 400, height: 400 }, 1),
+    /outside the host window content area/
+  )
+  assert.throws(
+    () => normalizePublicBrowserBounds([0, 800], { x: 0, y: 0, width: 400, height: 400 }, 1),
+    /content area is empty/
   )
 })

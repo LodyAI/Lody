@@ -16,6 +16,7 @@ import {
   type ElectronPublicBrowserBounds,
   type ElectronPublicBrowserClearSiteDataResult,
   type ElectronPublicBrowserResult,
+  type ElectronPublicBrowserSnapshotResult,
   type ElectronPublicBrowserState
 } from '@lody/shared/electron-ipc'
 import { resolveContextMenuLabels } from '../context-menu'
@@ -35,6 +36,7 @@ import {
   isNavigationAbortError,
   isPopupNavigationAllowed,
   mergePublicBrowserState,
+  normalizePublicBrowserBounds,
   parsePublicWebUrl,
   sanitizePublicBrowserUserAgent,
   shouldAllowPublicBrowserPopup
@@ -102,29 +104,9 @@ const toState = (
  * attached to the agent-driven path rather than to human navigation.
  */
 const normalizeBounds = (window: BrowserWindow, bounds: ElectronPublicBrowserBounds): Rectangle => {
-  const [contentWidth, contentHeight] = window.getContentSize()
-  const normalized = {
-    x: Math.round(bounds.x),
-    y: Math.round(bounds.y),
-    width: Math.round(bounds.width),
-    height: Math.round(bounds.height)
-  }
-  if (
-    normalized.x < 0 ||
-    normalized.y < 0 ||
-    normalized.width < 1 ||
-    normalized.height < 1 ||
-    normalized.x + normalized.width > contentWidth ||
-    normalized.y + normalized.height > contentHeight
-  ) {
-    throw new Error('Public browser bounds are outside the host window content area.')
-  }
-  return {
-    x: normalized.x,
-    y: normalized.y,
-    width: Math.min(normalized.width, contentWidth - normalized.x),
-    height: Math.min(normalized.height, contentHeight - normalized.y)
-  }
+  const [contentWidth = 0, contentHeight = 0] = window.getContentSize()
+  const zoomFactor = window.webContents.isDestroyed() ? 1 : window.webContents.getZoomFactor()
+  return normalizePublicBrowserBounds([contentWidth, contentHeight], bounds, zoomFactor)
 }
 
 export class PublicBrowserService {
@@ -318,6 +300,28 @@ export class PublicBrowserService {
     if (trackInteraction !== undefined) record.trackInteraction = trackInteraction
     record.lastUsedAt = performance.now()
     return { ok: true, state: record.state }
+  }
+
+  async captureSnapshot(
+    ownerWindow: BrowserWindow,
+    browserId: string
+  ): Promise<ElectronPublicBrowserSnapshotResult> {
+    const record = this.getRecord(ownerWindow, browserId)
+    if (!record || record.view.webContents.isDestroyed()) {
+      return { ok: false, error: 'Public browser surface has not been created.' }
+    }
+    if (!record.visible || record.hostWindow.isDestroyed()) {
+      return { ok: true, dataUrl: null }
+    }
+    try {
+      const image = await record.view.webContents.capturePage()
+      if (image.isEmpty()) return { ok: true, dataUrl: null }
+      const jpeg = image.toJPEG(90)
+      if (jpeg.length === 0) return { ok: true, dataUrl: null }
+      return { ok: true, dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}` }
+    } catch (error) {
+      return { ok: false, error: formatUnknownError(error) }
+    }
   }
 
   destroy(ownerWindow: BrowserWindow, browserId: string): ElectronPublicBrowserResult {
