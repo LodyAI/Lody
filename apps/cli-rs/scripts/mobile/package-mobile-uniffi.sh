@@ -244,8 +244,14 @@ EOF
       -o "$work_dir/dsym/ios-arm64-simulator/liblody_mobile_uniffi.dylib.dSYM"
     dsym_slices=("ios-arm64-simulator")
 
-    echo "==> Stripping debug symbols for simulator staticlib (--sim-only)..."
-    strip -S -o "$work_dir/sim/liblody_mobile_uniffi.a" "$sim_arm_a"
+    if [[ "$profile" == "release" ]]; then
+      echo "==> Stripping debug symbols for simulator staticlib (--sim-only release)..."
+      strip -S -o "$work_dir/sim/liblody_mobile_uniffi.a" "$sim_arm_a"
+    else
+      # Xcode 27.2+ rejects s2n assembly objects inside dev-sim staticlibs after `strip -S`.
+      echo "==> Preserving simulator staticlib symbols for --profile $profile (--sim-only)..."
+      cp "$sim_arm_a" "$work_dir/sim/liblody_mobile_uniffi.a"
+    fi
     lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch arm64
 
     echo "==> Creating simulator-only staticlib lody_mobile_uniffiFFI.xcframework..."

@@ -243,17 +243,14 @@ REQUIRED_SYMBOLS=(
   "MobileSessionEvent"
   "MobileClientEvent"
   "MobileClientEventKind"
-  "MobileOpenedDoc"
-  "MobileExternalDocUpdate"
   "MobileAuthBridge"
   "MobileKekCustodyBridge"
   "MobilePasskeyBridge"
   "MobileEventListener"
   "createMobileLodyClient"
   "executeJson"
-  "openExternalDoc"
-  "applyExternalDocUpdate"
-  "closeExternalDoc"
+  "sealEncryptedAttachment"
+  "openEncryptedAttachment"
   "suspend"
   "resume"
   "trimMemory"
@@ -315,7 +312,6 @@ final class SmokeKek: MobileKekCustodyBridge, @unchecked Sendable {
 final class SmokeListener: MobileEventListener, @unchecked Sendable {
     var seqs: [UInt64] = []
     func onClientEvent(event: MobileClientEvent) { seqs.append(event.seq) }
-    func onExternalDocUpdate(update: MobileExternalDocUpdate) {}
 }
 
 func expectUpstreamUnavailable(_ op: () throws -> Void, label: String) {
@@ -362,20 +358,11 @@ struct SmokeRunner {
             label: "executeJson"
         )
         expectUpstreamUnavailable(
-            {
-                _ = try bareClient.openExternalDoc(
-                    workspaceId: "ws-smoke",
-                    docId: "today-u1-2026-12-11"
-                )
-            },
-            label: "openExternalDoc"
-        )
-        expectUpstreamUnavailable(
             { try bareClient.suspend(drainTimeoutMs: 100) },
             label: "suspend"
         )
         expectUpstreamUnavailable(
-            { try bareClient.trimMemory() },
+            { _ = try bareClient.trimMemory(maxRooms: 8, maxBytes: 1_048_576) },
             label: "trimMemory"
         )
         try bareClient.stop()
@@ -407,22 +394,13 @@ struct SmokeRunner {
             eventListener: listener
         )
         try client.verifyPlaintextWorkspace(workspaceId: "ws-smoke")
-        let doc = try client.openExternalDoc(
-            workspaceId: "ws-smoke",
-            docId: "today-u1-2026-12-11"
-        )
-        try client.applyExternalDocUpdate(
-            handleId: doc.handleId,
-            updateBytes: doc.snapshotBytes
-        )
-        try client.closeExternalDoc(handleId: doc.handleId)
         let reply = try client.executeJson(
             commandJson: "{\"schemaVersion\":1,\"command\":{\"domain\":\"auth\",\"action\":\"current_token_status\",\"payload\":{}}}"
         )
         precondition(reply.contains("\"authenticated\":true"), "unexpected reply: \(reply)")
         try client.suspend(drainTimeoutMs: 100)
         try client.resume()
-        try client.trimMemory()
+        _ = try client.trimMemory(maxRooms: 8, maxBytes: 1_048_576)
         try client.stop()
         precondition(
             listener.seqs.count == 4
