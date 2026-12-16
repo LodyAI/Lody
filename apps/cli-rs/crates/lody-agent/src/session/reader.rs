@@ -575,7 +575,7 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
         if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
             st.last_adapter_turn_id = Some(turn_id);
         }
-        let routed = {
+        let mut routed = {
             let super::ConnState {
                 ref mut quirks,
                 ref mut router_obs,
@@ -583,6 +583,21 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             } = *st;
             route_session_update(quirks, router_obs, &sid_owned, update, is_v2)
         };
+
+        // Load/resume can replay prior turns before the first prompt. Keep session
+        // metadata, but never publish replayed content as output of that prompt.
+        if matches!(st.phase, ConnPhase::Opening { .. }) {
+            routed.events.retain(|event| {
+                !matches!(
+                    event,
+                    AcpInboundEvent::MessageChunk { .. }
+                        | AcpInboundEvent::ThoughtChunk { .. }
+                        | AcpInboundEvent::ToolStatus { .. }
+                        | AcpInboundEvent::ToolCallDetail { .. }
+                        | AcpInboundEvent::PlanUpdated { .. }
+                )
+            });
+        }
 
         let mut finish_effects = Vec::new();
         if let Some(outcome) = routed.v2_idle_finish {
