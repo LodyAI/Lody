@@ -36,6 +36,11 @@ import type {
   E2eeAccountPairingRequests,
   E2eeAccountPairingSummary,
   E2eeAppendRecordRequest,
+  E2eeJoinRequests,
+  E2eeJoinSession,
+  E2eeMemberOffer,
+  E2eeMemberRequest,
+  E2eeMemberRequests,
   E2eeWorkspaceHistoryRequest,
   RecoveryVaultCiphertextDto,
   RecoveryVaultDeleteRequest,
@@ -46,7 +51,10 @@ import type {
 } from '../../../packages/cloud-api/src/index.ts';
 import {
   Bytes,
+  accountIdFromUserId,
   accountUserId,
+  decodeMemberEvidence,
+  decodeRecord,
   signGenesisRecord,
 } from '../../../packages/e2ee-core/src/protocol/index.ts';
 import { makeNodeE2eeCustody } from '../../../packages/e2ee-core/src/adapters/node-custody/index.ts';
@@ -85,6 +93,24 @@ const streamsFlock = await import(
 
 const sha256Hex = (data: Uint8Array | string): string =>
   createHash('sha256').update(data).digest('hex');
+
+const CROCKFORD_BASE32 = '0123456789abcdefghjkmnpqrstvwxyz';
+function randomCrockfordId(length = 32): string {
+  const bytes = randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += CROCKFORD_BASE32[bytes[i]! & 31]!;
+  }
+  return out;
+}
+
+function maskEmail(email: string): string {
+  const at = email.indexOf('@');
+  if (at <= 0) return '***';
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  return `${local[0]}***@${domain}`;
+}
 
 const base64Url = (input: Buffer | string): string =>
   (Buffer.isBuffer(input) ? input : Buffer.from(input, 'utf8')).toString('base64url');
@@ -439,6 +465,50 @@ type StoredVault = {
   index: { revision: number; digest: string; dto: RecoveryVaultCiphertextDto } | null;
 };
 
+type StoredOrgInvitation = {
+  id: string;
+  organizationId: string;
+  email: string;
+  role: 'owner' | 'admin' | 'member' | 'guest';
+  status: 'pending' | 'accepted' | 'rejected' | 'canceled';
+  inviterId: string;
+  inviterEmail: string;
+  expiresAt: number;
+  createdAt: string;
+};
+
+type StoredDeviceCode = {
+  deviceCode: string;
+  userCode: string;
+  clientId: string;
+  expiresAt: number;
+  status: 'pending' | 'approved' | 'denied';
+  userId: string | null;
+  cliToken: string | null;
+};
+
+type StoredJoinMailbox = E2eeJoinSession & {
+  publisher: string | null;
+  invitationHex: string | null;
+};
+
+type StoredMemberInvitation = {
+  workspaceId: string;
+  offer: E2eeMemberOffer;
+  email?: string;
+  inviterUserId: string;
+  revoked: boolean;
+  createdAt: number;
+};
+
+type StoredMemberRequest = {
+  dto: E2eeMemberRequest;
+  token: string;
+  credentialHash: string;
+  applicantName: string;
+  applicantEmail: string;
+};
+
 export interface MobileSelfhostServerOptions {
   port?: number;
   publicUrl?: string;
@@ -451,6 +521,7 @@ export interface MobileSelfhostServerOptions {
   scriptedAcpBin?: string;
   buildIfMissing?: boolean;
   startDaemon?: boolean;
+  enableDaemonStreamsWs?: boolean;
   seedE2ee?: boolean;
   email?: string;
   password?: string;
@@ -696,6 +767,26 @@ export async function startMobileSelfhostServer(
     const authUsersByEmail = new Map<string, StoredUser>();
     const authSessions = new Map<string, StoredSession>();
     const organizations = new Map<string, StoredOrg>();
+    const cliTokens = new Map<string, { userId: string }>([[cliToken, { userId }]]);
+    const orgInvitations = new Map<string, StoredOrgInvitation>();
+    const deviceCodes = new Map<string, StoredDeviceCode>();
+    const securityEventsByAccount = new Map<
+      string,
+      Array<{ id: string; kind: string; occurredAt: number }>
+    >();
+    const e2eeJoinMailboxes = new Map<string, StoredJoinMailbox>();
+    const e2eeMemberInvitations = new Map<string, StoredMemberInvitation>();
+    const e2eeMemberRequests = new Map<string, StoredMemberRequest>();
+    let securityEventSeq = 0;
+    const recordSecurityEvent = (accountId: string, kind: string, occurredAt = Date.now()) => {
+      let list = securityEventsByAccount.get(accountId);
+      if (!list) {
+        list = [];
+        securityEventsByAccount.set(accountId, list);
+      }
+      securityEventSeq += 1;
+      list.push({ id: `sec-evt-${securityEventSeq}`, kind, occurredAt });
+    };
     const visibleMachines = new Map<
       string,
       Map<
@@ -914,7 +1005,8 @@ export async function startMobileSelfhostServer(
       const auth = req.headers.authorization;
       if (typeof auth === 'string' && /^Bearer\s+/i.test(auth)) {
         const bearer = auth.replace(/^Bearer\s+/i, '').trim();
-        if (bearer === cliToken) return authUsers.get(userId) ?? null;
+        const cliHit = cliTokens.get(bearer);
+        if (cliHit) return authUsers.get(cliHit.userId) ?? null;
         const jwtUser = verifyJwt(bearer);
         if (jwtUser) return jwtUser;
       }
@@ -934,7 +1026,25 @@ export async function startMobileSelfhostServer(
       return internalHttpOrigin || publicOrigin;
     };
 
-    const serializeOrgForBetterAuth = (org: StoredOrg) => ({
+    const serializeInvitationForBetterAuth = (inv: StoredOrgInvitation, org?: StoredOrg) => ({
+      id: inv.id,
+      organizationId: inv.organizationId,
+      email: inv.email,
+      role: inv.role,
+      status: inv.status,
+      inviterId: inv.inviterId,
+      expiresAt: new Date(inv.expiresAt).toISOString(),
+      createdAt: inv.createdAt,
+      ...(org
+        ? {
+            organizationName: org.name,
+            organizationSlug: org.slug,
+            inviterEmail: inv.inviterEmail,
+          }
+        : {}),
+    });
+
+    const serializeOrgForBetterAuth = (org: StoredOrg, forUserId?: string) => ({
       id: org.id,
       name: org.name,
       slug: org.slug,
@@ -946,9 +1056,12 @@ export async function startMobileSelfhostServer(
       ...(org.genesisHash
         ? { genesisHash: org.genesisHash, cryptoOrgId: org.cryptoOrgId ?? org.genesisHash }
         : {}),
-      role: 'owner',
+      role:
+        (forUserId ? org.members.find((m) => m.userId === forUserId)?.role : undefined) ?? 'owner',
       members: org.members,
-      invitations: [],
+      invitations: [...orgInvitations.values()]
+        .filter((inv) => inv.organizationId === org.id)
+        .map((inv) => serializeInvitationForBetterAuth(inv)),
     });
 
     const getUserOrganizations = (targetUserId: string): StoredOrg[] =>
@@ -980,6 +1093,14 @@ export async function startMobileSelfhostServer(
       return json.value;
     };
 
+    const e2eeMembershipIds = new Map<string, Map<string, string>>();
+    const decodeLedgerAccountId = (bytes: Uint8Array): string | null => {
+      const uidRes = Bytes.userId(bytes);
+      if (Result.isFailure(uidRes)) return null;
+      const acctRes = accountIdFromUserId(uidRes.success);
+      return Result.isSuccess(acctRes) ? acctRes.success : null;
+    };
+
     fakeE2eeCloud = await startFakeE2eeCloud({
       directory: sandbox.root,
       workspaceId: e2eeWorkspaceId,
@@ -989,11 +1110,13 @@ export async function startMobileSelfhostServer(
       enableStreamsWebSocket: true,
       proxyPresenceToRiverrun: true,
       resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
-      onWorkspaceCreated: ({ name, slug, genesisHash }) => {
-        e2eeCreated = true;
-        const u = authUsers.get(userId)!;
-        organizations.set(e2eeWorkspaceId, {
-          id: e2eeWorkspaceId,
+      isAuthorizedAccount: (accountId) => authUsers.has(accountId),
+      isValidCliToken: (tok) => cliTokens.get(tok) ?? null,
+      onWorkspaceCreated: ({ workspaceId: wsId, accountId, name, slug, genesisHash }) => {
+        if (wsId === e2eeWorkspaceId) e2eeCreated = true;
+        const u = authUsers.get(accountId) ?? authUsers.get(userId)!;
+        organizations.set(wsId, {
+          id: wsId,
           name,
           slug,
           createdAt: new Date().toISOString(),
@@ -1003,15 +1126,134 @@ export async function startMobileSelfhostServer(
           cryptoOrgId: genesisHash,
           members: [
             {
-              id: `mem-${e2eeWorkspaceId}-${userId}`,
-              organizationId: e2eeWorkspaceId,
-              userId,
+              id: `mem-${wsId}-${u.id}`,
+              organizationId: wsId,
+              userId: u.id,
               role: 'owner',
               createdAt: new Date().toISOString(),
-              user: { id: userId, name: u.name, email: u.email, image: null },
+              user: { id: u.id, name: u.name, email: u.email, image: u.image },
             },
           ],
         });
+      },
+      onWorkspaceDeleted: (wsId) => {
+        if (wsId === e2eeWorkspaceId) e2eeCreated = false;
+        organizations.delete(wsId);
+        e2eeMembershipIds.delete(wsId);
+        for (const [id, inv] of [...orgInvitations.entries()]) {
+          if (inv.organizationId === wsId) orgInvitations.delete(id);
+        }
+        for (const [k, s] of [...e2eeJoinMailboxes.entries()]) {
+          if (s.workspaceId === wsId) e2eeJoinMailboxes.delete(k);
+        }
+        for (const [tok, inv] of [...e2eeMemberInvitations.entries()]) {
+          if (inv.workspaceId === wsId) e2eeMemberInvitations.delete(tok);
+        }
+        for (const [k, reqEntry] of [...e2eeMemberRequests.entries()]) {
+          if (reqEntry.dto.workspaceId === wsId) e2eeMemberRequests.delete(k);
+        }
+      },
+      onRecordAppended: ({ workspaceId: wsId, recordHex, previousState, nextState }) => {
+        const org = organizations.get(wsId);
+        let memMap = e2eeMembershipIds.get(wsId);
+        if (!memMap) {
+          memMap = new Map();
+          e2eeMembershipIds.set(wsId, memMap);
+        }
+        for (const [midHex, mem] of nextState.members) {
+          const acctId = decodeLedgerAccountId(mem.userId.toBytes());
+          if (acctId) memMap.set(acctId, midHex);
+        }
+        const decoded = decodeRecord(Buffer.from(recordHex, 'hex'));
+        if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') return;
+        const op = decoded.success.body.operation;
+        if (op.type === 'admitMember') {
+          const midHex = Buffer.from(op.membershipId.toBytes()).toString('hex');
+          const mreq = e2eeMemberRequests.get(`${wsId}:${midHex}`);
+          if (mreq) {
+            mreq.dto.state = 'committed';
+          }
+          const mem = nextState.members.get(midHex);
+          const acctId =
+            (mem && decodeLedgerAccountId(mem.userId.toBytes())) ?? mreq?.dto.accountId;
+          if (org && acctId && !org.members.some((m) => m.userId === acctId)) {
+            const u = authUsers.get(acctId);
+            if (u) {
+              org.members.push({
+                id: `mem-${wsId}-${u.id}`,
+                organizationId: wsId,
+                userId: u.id,
+                role: (mem?.role as StoredOrg['members'][number]['role']) ?? 'member',
+                createdAt: new Date().toISOString(),
+                user: { id: u.id, name: u.name, email: u.email, image: u.image },
+              });
+            }
+          }
+        } else if (op.type === 'admitDevice') {
+          for (const [devHex, dev] of nextState.devices) {
+            if (previousState.devices.has(devHex)) continue;
+            const spk = Buffer.from(dev.keyBundle.transportPublicKey).toString('hex');
+            for (const session of e2eeJoinMailboxes.values()) {
+              if (
+                session.workspaceId === wsId &&
+                session.status === 'pending' &&
+                session.signingPublicKey === spk
+              ) {
+                session.status = 'admitted';
+              }
+            }
+            if (dev.kind === 'personal') {
+              const mem = nextState.members.get(
+                Buffer.from(dev.membershipId.toBytes()).toString('hex')
+              );
+              const acctId = mem ? decodeLedgerAccountId(mem.userId.toBytes()) : null;
+              if (acctId) recordSecurityEvent(acctId, 'personal_device_recovered');
+            }
+          }
+        } else if (op.type === 'removeMember' || op.type === 'removeMemberAndPublishEpoch') {
+          const targetMid = Buffer.from(op.membershipId.toBytes()).toString('hex');
+          const prevMem = previousState.members.get(targetMid);
+          const acctId = prevMem ? decodeLedgerAccountId(prevMem.userId.toBytes()) : null;
+          if (org && acctId) {
+            org.members = org.members.filter((m) => m.userId !== acctId);
+            memMap.delete(acctId);
+            recordSecurityEvent(acctId, 'member_removed');
+          }
+        } else if (op.type === 'setRole') {
+          const targetMid = Buffer.from(op.membershipId.toBytes()).toString('hex');
+          const mem = nextState.members.get(targetMid);
+          const acctId = mem ? decodeLedgerAccountId(mem.userId.toBytes()) : null;
+          if (org && acctId) {
+            const entry = org.members.find((m) => m.userId === acctId);
+            if (entry && mem) entry.role = mem.role as StoredOrg['members'][number]['role'];
+          }
+        } else if (op.type === 'transferOwner') {
+          const targetMid = Buffer.from(op.successorMembershipId.toBytes()).toString('hex');
+          const newOwnerMem = nextState.members.get(targetMid);
+          const newOwnerAcct = newOwnerMem
+            ? decodeLedgerAccountId(newOwnerMem.userId.toBytes())
+            : null;
+          if (org && newOwnerAcct) {
+            for (const m of org.members) {
+              if (m.role === 'owner' && m.userId !== newOwnerAcct) m.role = 'admin';
+              else if (m.userId === newOwnerAcct) m.role = 'owner';
+            }
+          }
+        } else if (
+          op.type === 'revokeDevice' ||
+          op.type === 'revokeDeviceAndPublishEpoch' ||
+          op.type === 'revokeCloudMachineAndPublishEpoch'
+        ) {
+          const devHex = Buffer.from(op.target.toBytes()).toString('hex');
+          const dev = previousState.devices.get(
+            devHex as Parameters<typeof previousState.devices.get>[0]
+          );
+          const mem = dev
+            ? previousState.members.get(Buffer.from(dev.membershipId.toBytes()).toString('hex'))
+            : undefined;
+          const acctId = mem ? decodeLedgerAccountId(mem.userId.toBytes()) : null;
+          if (acctId) recordSecurityEvent(acctId, 'device_revoked');
+        }
       },
       extraConvex: async (path, wire, req) => {
         const input = (wire && typeof wire === 'object' ? wire : {}) as Record<string, unknown>;
@@ -1032,23 +1274,36 @@ export async function startMobileSelfhostServer(
           return { success: true };
         }
 
+        if (path === 'deviceAuth:validateCliToken') {
+          const tok = String(input.token ?? '').trim();
+          const hit = tok ? cliTokens.get(tok) : undefined;
+          const u = hit ? authUsers.get(hit.userId) : undefined;
+          if (!u) return { valid: false, reason: 'invalid_token' };
+          return {
+            valid: true,
+            userId: u.id,
+            user: { id: u.id, email: u.email, name: u.name },
+          };
+        }
+
         if (path === 'deviceAuth:listMyWorkspacesForCliToken') {
-          if (input.token !== cliToken) return { valid: false, userId: null, workspaces: [] };
-          const list = [...organizations.values()]
+          const hit = cliTokens.get(String(input.token ?? ''));
+          if (!hit) return { valid: false, userId: null, workspaces: [] };
+          const list = getUserOrganizations(hit.userId)
             .filter((org) => org.contentMode === 'plaintext' || Boolean(input.includeEncrypted))
             .map((org) => ({
               id: org.id,
               name: org.name,
               slug: org.slug,
-              role: 'owner',
+              role: org.members.find((m) => m.userId === hit.userId)?.role ?? 'member',
               contentMode: org.contentMode,
               ...(org.genesisHash ? { genesisHash: org.genesisHash } : {}),
             }));
-          return { valid: true, userId, workspaces: list };
+          return { valid: true, userId: hit.userId, workspaces: list };
         }
 
         if (path === 'deviceAuth:getWorkspaceBillingEntitlementForCliToken') {
-          if (input.token !== cliToken) return { valid: false };
+          if (!cliTokens.has(String(input.token ?? ''))) return { valid: false };
           return { valid: true, effectivePlanTier: 'plus', checkoutPending: false };
         }
 
@@ -1068,7 +1323,77 @@ export async function startMobileSelfhostServer(
           const slug = String(input.slug ?? '').trim();
           const org = [...organizations.values()].find((o) => o.slug === slug);
           if (!org) return { status: 'not_found' };
-          return { status: 'member', organizationId: org.id };
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) return { status: 'unauthenticated' };
+          return org.members.some((m) => m.userId === caller.id)
+            ? { status: 'member', organizationId: org.id }
+            : { status: 'not_member', organizationId: org.id };
+        }
+
+        if (path === 'auth:isWorkspaceSlugAvailable') {
+          const slug = String(input.slug ?? '')
+            .trim()
+            .toLowerCase();
+          return {
+            available:
+              Boolean(slug) &&
+              ![...organizations.values()].some((o) => o.slug.toLowerCase() === slug),
+          };
+        }
+
+        if (path === 'auth:getInvitationPreview') {
+          const invitationId = String(input.invitationId ?? '');
+          const inv = orgInvitations.get(invitationId);
+          const org = inv ? organizations.get(inv.organizationId) : undefined;
+          if (!inv || !org || inv.status !== 'pending' || Date.now() >= inv.expiresAt) {
+            return { status: 'unavailable' };
+          }
+          const inviter = authUsers.get(inv.inviterId);
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          return {
+            status: 'available',
+            organizationName: org.name,
+            inviterName: inviter?.name ?? null,
+            recipientEmailMasked: maskEmail(inv.email),
+            recipientMatchesSession: caller
+              ? caller.email.toLowerCase() === inv.email.toLowerCase()
+              : null,
+            role: inv.role,
+          };
+        }
+
+        if (path === 'auth:getMyWorkspaceMembershipFingerprint') {
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) return null;
+          const userOrgs = getUserOrganizations(caller.id);
+          if (userOrgs.length === 0) return '';
+          const parts = userOrgs
+            .map((org) => {
+              const role = org.members.find((m) => m.userId === caller.id)?.role ?? 'member';
+              return `${org.id}:${role}:${org.name}:${org.slug}`;
+            })
+            .sort();
+          return sha256Hex(parts.join('|'));
+        }
+
+        if (path === 'auth:transferWorkspaceOwnership') {
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) throw new Error('unauthorized');
+          const wsId = String(input.workspaceId ?? '');
+          const targetMemberId = String(input.targetMemberId ?? '');
+          const org = organizations.get(wsId);
+          if (!org) throw new Error('organization_not_found');
+          const callerMember = org.members.find((m) => m.userId === caller.id);
+          if (!callerMember || callerMember.role !== 'owner') throw new Error('forbidden');
+          const targetMember = org.members.find(
+            (m) => m.id === targetMemberId || m.userId === targetMemberId
+          );
+          if (!targetMember || targetMember.userId === caller.id) {
+            throw new Error('member_not_found');
+          }
+          callerMember.role = 'admin';
+          targetMember.role = 'owner';
+          return null;
         }
 
         if (path === 'auth:getUserById') {
@@ -1082,10 +1407,11 @@ export async function startMobileSelfhostServer(
         }
 
         if (path === 'machines:upsertMachineRegistrationFromCliToken') {
-          if (input.cliToken !== cliToken) throw new Error('unauthorized');
+          const hit = cliTokens.get(String(input.cliToken ?? ''));
+          if (!hit) throw new Error('unauthorized');
           const ws = String(input.workspaceId ?? workspaceId);
           const mid = String(input.machineId ?? machineId);
-          const existing = ensureMachineRegistered(ws, mid, userId);
+          const existing = ensureMachineRegistered(ws, mid, hit.userId);
           return { success: true, existing, sharedWithTeam: true };
         }
 
@@ -1198,31 +1524,382 @@ export async function startMobileSelfhostServer(
         }
 
         if (path === 'e2eeMembers:workspaces') {
-          const e2eeOrg = organizations.get(e2eeWorkspaceId);
-          if (!e2eeCreated || !e2eeOrg || !e2eeOrg.genesisHash) return [];
-          return [
-            {
-              id: e2eeOrg.id,
-              name: e2eeOrg.name,
-              slug: e2eeOrg.slug,
-              contentMode: 'e2ee',
-              contentModeVersion: 1,
-              cryptoOrgId: e2eeOrg.genesisHash,
-              genesisHash: e2eeOrg.genesisHash,
-              role: 'owner',
-              members: e2eeOrg.members.map((m) => ({
-                id: m.id,
-                userId: m.userId,
-                role: m.role,
-                user: {
-                  id: m.user.id,
-                  name: m.user.name,
-                  email: m.user.email,
-                  ...(m.user.image ? { image: m.user.image } : {}),
-                },
-              })),
-            },
-          ];
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) throw new Error('e2ee_unauthorized');
+          return getUserOrganizations(caller.id)
+            .filter((org) => org.contentMode === 'e2ee' && Boolean(org.genesisHash))
+            .map((org) => {
+              const role = org.members.find((m) => m.userId === caller.id)?.role ?? 'member';
+              const memId = e2eeMembershipIds.get(org.id)?.get(caller.id);
+              return {
+                id: org.id,
+                name: org.name,
+                slug: org.slug,
+                contentMode: 'e2ee' as const,
+                contentModeVersion: 1,
+                cryptoOrgId: org.genesisHash!,
+                genesisHash: org.genesisHash!,
+                ...(memId ? { membershipId: memId } : {}),
+                role,
+                members: org.members.map((m) => ({
+                  id: m.id,
+                  userId: m.userId,
+                  role: m.role,
+                  user: {
+                    id: m.user.id,
+                    name: m.user.name,
+                    email: m.user.email,
+                    ...(m.user.image ? { image: m.user.image } : {}),
+                  },
+                })),
+              };
+            });
+        }
+
+        if (path.startsWith('e2eeMembers:')) {
+          const sub = path.slice('e2eeMembers:'.length);
+          const nowMs = Date.now();
+
+          if (sub === 'createInvitation') {
+            const payload = input as unknown as E2eeMemberRequests['createInvitation'];
+            fakeE2eeCloud.identifyDevice(payload);
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const offer = payload.offer;
+            if (!offer || offer.workspaceId !== payload.workspaceId) {
+              throw new Error('e2ee_conflict');
+            }
+            const normalizedEmail = payload.email?.trim().toLowerCase();
+            if (normalizedEmail) {
+              const pendingForEmail = [...e2eeMemberRequests.values()].some(
+                (entry) =>
+                  entry.dto.workspaceId === payload.workspaceId &&
+                  entry.dto.state === 'pending' &&
+                  entry.applicantEmail.toLowerCase() === normalizedEmail
+              );
+              if (pendingForEmail) {
+                throw new Error('e2ee_member_invitation_request_pending');
+              }
+            }
+            e2eeMemberInvitations.set(offer.token, {
+              workspaceId: payload.workspaceId,
+              offer,
+              ...(normalizedEmail ? { email: normalizedEmail } : {}),
+              inviterUserId: caller.id,
+              revoked: false,
+              createdAt: nowMs,
+            });
+            return { offer };
+          }
+
+          if (sub === 'preview') {
+            const token = String(input.token ?? '');
+            const inv = e2eeMemberInvitations.get(token);
+            const org = inv ? organizations.get(inv.workspaceId) : undefined;
+            if (!inv || !org || inv.revoked || nowMs >= inv.offer.expiresAt) {
+              return { status: 'unavailable' };
+            }
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            const { signature: _sig, ...offerWithoutSig } = inv.offer;
+            const genesisRecordHex = fakeE2eeCloud.getWorkspaceGenesisRecordHex(inv.workspaceId);
+            return {
+              status: 'available',
+              workspaceName: org.name,
+              workspaceSlug: org.slug ?? null,
+              offer: offerWithoutSig,
+              ...(genesisRecordHex ? { genesisRecordHex } : {}),
+              recipientEmailMasked: inv.email ? maskEmail(inv.email) : null,
+              matchesRecipient: inv.email
+                ? caller
+                  ? caller.email.toLowerCase() === inv.email.toLowerCase()
+                  : null
+                : null,
+            };
+          }
+
+          if (sub === 'submit') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeMemberRequests['submit'];
+            const inv = e2eeMemberInvitations.get(String(payload.token ?? ''));
+            if (!inv || inv.revoked || nowMs >= inv.offer.expiresAt) {
+              throw new Error('e2ee_invitation_unavailable');
+            }
+            if (inv.email && caller.email.toLowerCase() !== inv.email.toLowerCase()) {
+              throw new Error('e2ee_unauthorized');
+            }
+            let parsedPkg: {
+              version?: unknown;
+              evidenceHex?: unknown;
+              credentialHash?: unknown;
+              bindingSignature?: unknown;
+            };
+            try {
+              parsedPkg = JSON.parse(String(payload.keyPackageHex ?? ''));
+            } catch {
+              throw new Error('e2ee_invalid_key_package');
+            }
+            if (
+              parsedPkg.version !== 2 ||
+              typeof parsedPkg.evidenceHex !== 'string' ||
+              typeof parsedPkg.credentialHash !== 'string' ||
+              typeof parsedPkg.bindingSignature !== 'string'
+            ) {
+              throw new Error('e2ee_invalid_key_package');
+            }
+            const decodedEvidence = decodeMemberEvidence(Buffer.from(parsedPkg.evidenceHex, 'hex'));
+            if (Result.isFailure(decodedEvidence)) {
+              throw new Error('e2ee_invalid_key_package');
+            }
+            const reqInfo = decodedEvidence.success.request;
+            const requestId = Buffer.from(reqInfo.requestId.toBytes()).toString('hex');
+            const signingPublicKey = Buffer.from(reqInfo.keyBundle.transportPublicKey).toString(
+              'hex'
+            );
+            const key = `${inv.workspaceId}:${requestId}`;
+            const existing = e2eeMemberRequests.get(key);
+            if (existing) {
+              if (
+                existing.dto.accountId !== caller.id ||
+                existing.dto.keyPackageHex !== payload.keyPackageHex
+              ) {
+                throw new Error('e2ee_conflict');
+              }
+              return existing.dto;
+            }
+            const dto: E2eeMemberRequest = {
+              id: `mreq-${requestId}`,
+              workspaceId: inv.workspaceId,
+              accountId: caller.id,
+              keyPackageHex: payload.keyPackageHex,
+              signingPublicKey,
+              requestId,
+              source: inv.offer.mode,
+              state: 'pending',
+              expiresAt: reqInfo.expiresAt ?? inv.offer.expiresAt,
+              offer: inv.offer,
+              ...(payload.requestMac !== undefined ? { requestMac: payload.requestMac } : {}),
+            };
+            e2eeMemberRequests.set(key, {
+              dto,
+              token: inv.offer.token,
+              credentialHash: parsedPkg.credentialHash,
+              applicantName: caller.name,
+              applicantEmail: caller.email,
+            });
+            return dto;
+          }
+
+          if (sub === 'retire') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeMemberRequests['retire'];
+            const found = [...e2eeMemberRequests.values()].find(
+              (entry) =>
+                entry.dto.accountId === caller.id &&
+                entry.token === payload.token &&
+                entry.dto.keyPackageHex === payload.keyPackageHex
+            );
+            if (!found) return { state: 'cancelled' as const };
+            if (found.dto.state === 'pending') {
+              found.dto.state = 'cancelled';
+            }
+            return { state: found.dto.state };
+          }
+
+          if (sub === 'pending') {
+            const payload = input as unknown as E2eeMemberRequests['pending'];
+            fakeE2eeCloud.identifyDevice(payload);
+            const invitations = [...e2eeMemberInvitations.values()]
+              .filter(
+                (inv) =>
+                  inv.workspaceId === payload.workspaceId &&
+                  !inv.revoked &&
+                  nowMs < inv.offer.expiresAt
+              )
+              .map((inv) => {
+                const { signature: _sig, ...withoutSig } = inv.offer;
+                return withoutSig;
+              });
+            const items = [...e2eeMemberRequests.values()]
+              .filter(
+                (entry) =>
+                  entry.dto.workspaceId === payload.workspaceId && entry.dto.state === 'pending'
+              )
+              .map((entry) => ({
+                ...entry.dto,
+                applicantName: entry.applicantName,
+                applicantEmail: entry.applicantEmail,
+              }));
+            return {
+              invitations,
+              items,
+              hasMore: false,
+              seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+            };
+          }
+
+          if (sub === 'read') {
+            const payload = input as unknown as E2eeMemberRequests['read'];
+            fakeE2eeCloud.identifyDevice(payload);
+            const found = e2eeMemberRequests.get(`${payload.workspaceId}:${payload.requestId}`);
+            if (!found) throw new Error('e2ee_member_request_missing');
+            return found.dto;
+          }
+
+          if (sub === 'reject') {
+            const payload = input as unknown as E2eeMemberRequests['reject'];
+            fakeE2eeCloud.identifyDevice(payload);
+            const found = e2eeMemberRequests.get(`${payload.workspaceId}:${payload.requestId}`);
+            if (!found) throw new Error('e2ee_member_request_missing');
+            if (found.dto.state === 'committed') throw new Error('e2ee_conflict');
+            found.dto.state = 'rejected';
+            return { state: 'rejected' as const };
+          }
+
+          if (sub === 'revoke') {
+            const payload = input as unknown as E2eeMemberRequests['revoke'];
+            fakeE2eeCloud.identifyDevice(payload);
+            const inv = e2eeMemberInvitations.get(payload.token);
+            if (inv && inv.workspaceId === payload.workspaceId) {
+              inv.revoked = true;
+            }
+            return { revoked: true as const };
+          }
+
+          if (sub === 'claim') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeMemberRequests['claim'];
+            const found = e2eeMemberRequests.get(`${payload.workspaceId}:${payload.requestId}`);
+            if (!found) throw new Error('e2ee_member_request_missing');
+            if (found.dto.accountId !== caller.id) throw new Error('e2ee_unauthorized');
+            return found.dto;
+          }
+        }
+
+        if (path.startsWith('e2eeJoinMailbox:')) {
+          const sub = path.slice('e2eeJoinMailbox:'.length);
+          const toPublicJoinSession = (entry: StoredJoinMailbox): E2eeJoinSession => ({
+            workspaceId: entry.workspaceId,
+            accountId: entry.accountId,
+            pairingSessionId: entry.pairingSessionId,
+            genesisHash: entry.genesisHash,
+            signingPublicKey: entry.signingPublicKey,
+            credentialHash: entry.credentialHash,
+            requestHex: entry.requestHex,
+            status: entry.status,
+          });
+
+          if (sub === 'begin') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeJoinRequests['begin'];
+            if (!fakeE2eeCloud.hasWorkspace(payload.workspaceId)) {
+              throw new Error('e2ee_workspace_missing');
+            }
+            const key = `${payload.workspaceId}:${payload.pairingSessionId}`;
+            const existing = e2eeJoinMailboxes.get(key);
+            if (existing) {
+              if (existing.accountId !== caller.id) throw new Error('e2ee_conflict');
+              return toPublicJoinSession(existing);
+            }
+            const created: StoredJoinMailbox = {
+              workspaceId: payload.workspaceId,
+              accountId: caller.id,
+              pairingSessionId: payload.pairingSessionId,
+              genesisHash: payload.genesisHash,
+              signingPublicKey: payload.signingPublicKey,
+              credentialHash: payload.credentialHash,
+              requestHex: payload.requestHex,
+              status: 'pending',
+              publisher: null,
+              invitationHex: null,
+            };
+            e2eeJoinMailboxes.set(key, created);
+            return toPublicJoinSession(created);
+          }
+
+          if (sub === 'status') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeJoinRequests['status'];
+            const entry = e2eeJoinMailboxes.get(
+              `${payload.workspaceId}:${payload.pairingSessionId}`
+            );
+            if (!entry || entry.accountId !== caller.id) {
+              throw new Error('e2ee_pairing_unavailable');
+            }
+            return toPublicJoinSession(entry);
+          }
+
+          if (sub === 'readRequest') {
+            const payload = input as unknown as E2eeJoinRequests['readRequest'];
+            fakeE2eeCloud.identifyDevice(payload);
+            const entry = e2eeJoinMailboxes.get(
+              `${payload.workspaceId}:${payload.pairingSessionId}`
+            );
+            if (!entry) throw new Error('e2ee_pairing_unavailable');
+            return toPublicJoinSession(entry);
+          }
+
+          if (sub === 'cancel') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeJoinRequests['cancel'];
+            const entry = e2eeJoinMailboxes.get(
+              `${payload.workspaceId}:${payload.pairingSessionId}`
+            );
+            if (!entry || entry.accountId !== caller.id) {
+              throw new Error('e2ee_pairing_unavailable');
+            }
+            if (entry.status === 'pending' || entry.status === 'conflict') {
+              entry.status = 'cancelled';
+            }
+            return { status: 'cancelled' as const };
+          }
+
+          if (sub === 'publish') {
+            const payload = input as unknown as E2eeJoinRequests['publish'];
+            const { device } = fakeE2eeCloud.identifyDevice(payload);
+            const entry = e2eeJoinMailboxes.get(
+              `${payload.workspaceId}:${payload.pairingSessionId}`
+            );
+            if (!entry) throw new Error('e2ee_pairing_unavailable');
+            entry.status = 'published';
+            entry.publisher = device;
+            entry.invitationHex = payload.invitationHex;
+            return { status: 'published' as const };
+          }
+
+          if (sub === 'claim') {
+            const caller = req ? resolveAuthorizedUser(req) : null;
+            if (!caller) throw new Error('e2ee_unauthorized');
+            const payload = input as unknown as E2eeJoinRequests['claim'];
+            const entry = e2eeJoinMailboxes.get(
+              `${payload.workspaceId}:${payload.pairingSessionId}`
+            );
+            if (!entry || entry.accountId !== caller.id) {
+              throw new Error('e2ee_pairing_unavailable');
+            }
+            return {
+              ...toPublicJoinSession(entry),
+              publisher: entry.publisher,
+              invitationHex: entry.invitationHex,
+            };
+          }
+        }
+
+        if (path === 'accountSecurityEvents:list') {
+          const caller = req ? resolveAuthorizedUser(req) : null;
+          if (!caller) throw new Error('e2ee_unauthorized');
+          const limit = Math.max(1, Math.min(50, Number(input.limit ?? 20)));
+          const offset = input.cursor ? Math.max(0, Number(input.cursor)) : 0;
+          const all = [...(securityEventsByAccount.get(caller.id) ?? [])].reverse();
+          const events = all.slice(offset, offset + limit);
+          const nextCursor =
+            offset + events.length < all.length ? String(offset + events.length) : null;
+          return { events, nextCursor };
         }
 
         if (path === 'e2eeWorkspaces:memberProfiles') {
@@ -1231,11 +1908,17 @@ export async function startMobileSelfhostServer(
           return {
             workspaceId: ws,
             devices: [],
-            profiles: (org?.members ?? []).map((m) => ({
-              cryptoUserId: sha256Hex(m.userId).slice(0, 32),
-              name: m.user.name,
-              image: m.user.image,
-            })),
+            profiles: (org?.members ?? []).map((m) => {
+              const acctRes = accountUserId(m.userId);
+              const cryptoUserId = Result.isSuccess(acctRes)
+                ? Buffer.from(acctRes.success.toBytes()).toString('hex')
+                : sha256Hex(m.userId).slice(0, 32);
+              return {
+                cryptoUserId,
+                name: m.user.name,
+                image: m.user.image,
+              };
+            }),
           };
         }
 
@@ -1334,7 +2017,7 @@ export async function startMobileSelfhostServer(
             return toSummary(created);
           }
 
-          if (sub === 'pending') {
+          if (sub === 'pending' || sub === 'listPending') {
             const list: E2eeAccountPairingSummary[] = [];
             for (const entry of accountPairings.values()) {
               if (entry.userId !== caller.id) continue;
@@ -1407,6 +2090,7 @@ export async function startMobileSelfhostServer(
               invitations,
               publishedAt: nowMs,
             });
+            recordSecurityEvent(caller.id, 'account_pairing_published', nowMs);
             return { status: 'published', deliveredWorkspaces };
           }
 
@@ -1440,6 +2124,7 @@ export async function startMobileSelfhostServer(
             if (!accountVault.vaults.has(vaultId)) {
               accountVault.vaults.set(vaultId, { entries: new Map(), index: null });
             }
+            recordSecurityEvent(caller.id, 'vault_replacement_reserved');
             return { ok: true };
           }
           if (sub === 'finishReplacement') {
@@ -1450,6 +2135,7 @@ export async function startMobileSelfhostServer(
             }
             accountVault.currentVaultId = newVaultId;
             accountVault.replacingVaultId = null;
+            recordSecurityEvent(caller.id, 'vault_replacement_finished');
             return { ok: true };
           }
           if (sub === 'abandonReplacement') {
@@ -1807,10 +2493,88 @@ export async function startMobileSelfhostServer(
       accountPairings.clear();
       machinePairings.clear();
       vaultsByAccount.clear();
+      orgInvitations.clear();
+      deviceCodes.clear();
+      securityEventsByAccount.clear();
+      e2eeJoinMailboxes.clear();
+      e2eeMemberInvitations.clear();
+      e2eeMemberRequests.clear();
+      e2eeMembershipIds.clear();
+      sessionAccessByWs.clear();
       recentErrors.length = 0;
+
+      cliTokens.clear();
+      cliTokens.set(cliToken, { userId });
+
+      for (const [uid] of [...authUsers.entries()]) {
+        if (uid !== userId) authUsers.delete(uid);
+      }
+      for (const [mail, u] of [...authUsersByEmail.entries()]) {
+        if (u.id !== userId) authUsersByEmail.delete(mail);
+      }
+      if (hard) {
+        authSessions.clear();
+      } else {
+        for (const [tok, sess] of [...authSessions.entries()]) {
+          if (sess.userId !== userId) {
+            authSessions.delete(tok);
+          } else {
+            sess.activeOrganizationId = workspaceId;
+          }
+        }
+      }
+
+      const baseUser = authUsers.get(userId)!;
+      const e2eeOrgBefore = organizations.get(e2eeWorkspaceId);
+      for (const [oid] of [...organizations.entries()]) {
+        if (oid !== workspaceId && oid !== e2eeWorkspaceId) {
+          organizations.delete(oid);
+        }
+      }
+      const baseOrg = organizations.get(workspaceId);
+      if (baseOrg) {
+        baseOrg.members = [
+          {
+            id: `mem-${workspaceId}-${userId}`,
+            organizationId: workspaceId,
+            userId,
+            role: 'owner',
+            createdAt: baseOrg.createdAt,
+            user: {
+              id: userId,
+              name: baseUser.name,
+              email: baseUser.email,
+              image: baseUser.image,
+            },
+          },
+        ];
+      }
+      if (options.seedE2ee !== false && e2eeOrgBefore) {
+        e2eeOrgBefore.members = [
+          {
+            id: `mem-${e2eeWorkspaceId}-${userId}`,
+            organizationId: e2eeWorkspaceId,
+            userId,
+            role: 'owner',
+            createdAt: e2eeOrgBefore.createdAt,
+            user: {
+              id: userId,
+              name: baseUser.name,
+              email: baseUser.email,
+              image: baseUser.image,
+            },
+          },
+        ];
+      } else {
+        organizations.delete(e2eeWorkspaceId);
+        e2eeCreated = false;
+      }
+
       fakeE2eeCloud.clearViolations();
       fakeE2eeCloud.clearTransientAudit();
-      fakeE2eeCloud.resetState();
+      await fakeE2eeCloud.resetE2eeState({
+        preserveWorkspaceId: options.seedE2ee !== false ? e2eeWorkspaceId : undefined,
+      });
 
       const flock = await readMetaFlock();
       if (flock) {
@@ -1829,17 +2593,6 @@ export async function startMobileSelfhostServer(
       }
 
       if (hard) {
-        authSessions.clear();
-        for (const [uid] of [...authUsers.entries()]) {
-          if (uid !== userId) authUsers.delete(uid);
-        }
-        for (const [mail, u] of [...authUsersByEmail.entries()]) {
-          if (u.id !== userId) authUsersByEmail.delete(mail);
-        }
-        for (const [oid] of [...organizations.entries()]) {
-          if (oid !== workspaceId && oid !== e2eeWorkspaceId) organizations.delete(oid);
-        }
-        sessionAccessByWs.clear();
         usageSharingEnabled = false;
         for (const streamId of [...trackedSessionStreams]) {
           await fetch(`${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`, {
@@ -1860,7 +2613,8 @@ export async function startMobileSelfhostServer(
     const proxyHttpToBackend = (
       req: IncomingMessage,
       res: ServerResponse,
-      callerOrigin: string
+      callerOrigin: string,
+      preReadBody?: Buffer
     ) => {
       const target = new URL(fakeE2eeCloud.baseUrl);
       const headers: http.OutgoingHttpHeaders = {
@@ -1900,7 +2654,11 @@ export async function startMobileSelfhostServer(
           res.destroy();
         }
       });
-      req.pipe(forward);
+      if (preReadBody !== undefined) {
+        forward.end(preReadBody);
+      } else {
+        req.pipe(forward);
+      }
     };
 
     const proxyUpgradeToBackend = (
@@ -1964,15 +2722,56 @@ export async function startMobileSelfhostServer(
       const url = new URL(req.url ?? '/', callerOrigin);
       const pathname = url.pathname;
       const split = options.splitOrigins && callerOrigin !== internalHttpOrigin;
+      const readScannedBody = async (routeOverride?: string): Promise<Buffer> => {
+        const raw = await readRequestBody(req);
+        fakeE2eeCloud.scanHttp(req, url, raw, routeOverride);
+        return raw;
+      };
 
       try {
+        if (pathname === '/api/query' && method === 'POST') {
+          const rawBody = await readRequestBody(req);
+          let parsed: { path?: string; args?: unknown; format?: string } = {};
+          try {
+            parsed = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+          } catch {
+            /* empty */
+          }
+          const isValidateToken = parsed.path === 'deviceAuth:validateCliToken';
+          if (split && callerOrigin === siteOrigin && !isValidateToken) {
+            fakeE2eeCloud.scanHttp(req, url, rawBody);
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
+          if (isValidateToken && parsed.format === undefined) {
+            fakeE2eeCloud.scanHttp(req, url, rawBody, 'deviceAuth:validateCliToken');
+            const argObj = (Array.isArray(parsed.args) ? parsed.args[0] : parsed.args) as
+              | { token?: unknown }
+              | undefined;
+            const tok = String(argObj?.token ?? '').trim();
+            const hit = tok ? cliTokens.get(tok) : undefined;
+            const u = hit ? authUsers.get(hit.userId) : undefined;
+            if (!u) {
+              sendJson(res, 200, { valid: false, reason: 'invalid_token' });
+              return;
+            }
+            sendJson(res, 200, {
+              valid: true,
+              userId: u.id,
+              user: { id: u.id, email: u.email, name: u.name },
+            });
+            return;
+          }
+          proxyHttpToBackend(req, res, callerOrigin, rawBody);
+          return;
+        }
         if (split && callerOrigin === siteOrigin) {
           if (pathname === '/api/mutation') {
             res.writeHead(410, { 'content-type': 'text/plain' });
             res.end('Mutation proxy is disabled');
             return;
           }
-          if (pathname === '/api/query' || pathname === '/api/action') {
+          if (pathname === '/api/action') {
             sendJson(res, 403, { error: 'Forbidden' });
             return;
           }
@@ -2026,7 +2825,7 @@ export async function startMobileSelfhostServer(
         }
 
         if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
-          const body = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             email?: string;
             password?: string;
           };
@@ -2069,7 +2868,7 @@ export async function startMobileSelfhostServer(
         }
 
         if (pathname === '/api/auth/sign-up/email' && method === 'POST') {
-          const body = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             email?: string;
             password?: string;
             name?: string;
@@ -2086,7 +2885,7 @@ export async function startMobileSelfhostServer(
           }
           const nowIso = new Date().toISOString();
           const newUser: StoredUser = {
-            id: `usr_${randomUUID().slice(0, 12)}`,
+            id: randomCrockfordId(32),
             email: rawEmail,
             password: String(body.password),
             name: String(body.name ?? rawEmail.split('@')[0] ?? 'User'),
@@ -2136,7 +2935,7 @@ export async function startMobileSelfhostServer(
         }
 
         if (pathname === '/api/auth/sign-out' && method === 'POST') {
-          await readRequestBody(req);
+          await readScannedBody();
           const resolved = resolveSessionFromRequest(req);
           if (resolved) authSessions.delete(resolved.session.token);
           const clearCookie = 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0';
@@ -2147,6 +2946,7 @@ export async function startMobileSelfhostServer(
         }
 
         if (pathname === '/api/auth/get-session' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 200, null);
@@ -2157,7 +2957,38 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/api/auth/update-user' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            name?: string;
+            image?: string | null;
+          };
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          if (typeof body.name === 'string' && body.name.trim()) {
+            resolved.user.name = body.name.trim();
+          }
+          if (body.image !== undefined) {
+            resolved.user.image = typeof body.image === 'string' ? body.image : null;
+          }
+          resolved.user.updatedAt = new Date().toISOString();
+          for (const org of organizations.values()) {
+            for (const member of org.members) {
+              if (member.userId === resolved.user.id) {
+                member.user.name = resolved.user.name;
+                member.user.image = resolved.user.image;
+              }
+            }
+          }
+          const { password: _, ...safeUser } = resolved.user;
+          sendJson(res, 200, { status: true, user: safeUser });
+          return;
+        }
+
         if (pathname === '/api/auth/convex/token' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
@@ -2170,18 +3001,130 @@ export async function startMobileSelfhostServer(
         }
 
         if (pathname === '/api/auth/organization/list' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
             return;
           }
-          const list = getUserOrganizations(resolved.user.id).map(serializeOrgForBetterAuth);
+          const list = getUserOrganizations(resolved.user.id).map((org) =>
+            serializeOrgForBetterAuth(org, resolved.user.id)
+          );
           sendJson(res, 200, list);
           return;
         }
 
+        if (pathname === '/api/auth/device/code' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            client_id?: string;
+          };
+          const deviceCode = randomBytes(24).toString('hex');
+          const userCode = randomBytes(4).toString('hex').toUpperCase();
+          deviceCodes.set(deviceCode, {
+            deviceCode,
+            userCode,
+            clientId: String(body.client_id ?? 'lody-cli'),
+            expiresAt: Date.now() + 10 * 60 * 1000,
+            status: 'pending',
+            userId: null,
+            cliToken: null,
+          });
+          sendJson(res, 200, {
+            device_code: deviceCode,
+            user_code: userCode,
+            verification_uri: `${callerOrigin}/device`,
+            verification_uri_complete: `${callerOrigin}/device?user_code=${userCode}`,
+            expires_in: 600,
+            interval: 1,
+          });
+          return;
+        }
+
+        if (pathname === '/api/auth/device' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const rawCode = (url.searchParams.get('user_code') ?? '')
+            .replace(/-/g, '')
+            .trim()
+            .toUpperCase();
+          const entry = [...deviceCodes.values()].find((item) => item.userCode === rawCode);
+          if (!entry || Date.now() >= entry.expiresAt) {
+            sendJson(res, 404, {
+              error: 'invalid_user_code',
+              message: 'Invalid or expired user code',
+            });
+            return;
+          }
+          sendJson(res, 200, {
+            user_code: entry.userCode,
+            client_id: entry.clientId,
+            status: entry.status,
+          });
+          return;
+        }
+
+        if (
+          (pathname === '/api/cli/device/approve' || pathname === '/api/auth/device/approve') &&
+          method === 'POST'
+        ) {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            userCode?: string;
+            user_code?: string;
+          };
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthenticated' });
+            return;
+          }
+          const rawCode = String(body.userCode ?? body.user_code ?? '')
+            .replace(/-/g, '')
+            .trim()
+            .toUpperCase();
+          const entry = [...deviceCodes.values()].find((item) => item.userCode === rawCode);
+          if (!entry || Date.now() >= entry.expiresAt) {
+            sendJson(res, 404, { error: 'invalid_user_code' });
+            return;
+          }
+          const mintedCliToken = `lody_cli_${randomBytes(24).toString('hex')}`;
+          cliTokens.set(mintedCliToken, { userId: resolved.user.id });
+          entry.status = 'approved';
+          entry.userId = resolved.user.id;
+          entry.cliToken = mintedCliToken;
+          sendJson(res, 200, { ok: true, apiKey: mintedCliToken });
+          return;
+        }
+
+        if (pathname === '/api/auth/device/token' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            device_code?: string;
+          };
+          const entry = deviceCodes.get(String(body.device_code ?? ''));
+          if (!entry || Date.now() >= entry.expiresAt) {
+            sendJson(res, 400, { error: 'expired_token' });
+            return;
+          }
+          if (entry.status === 'pending' || !entry.cliToken) {
+            sendJson(res, 400, { error: 'authorization_pending' });
+            return;
+          }
+          if (entry.status === 'denied') {
+            sendJson(res, 400, { error: 'access_denied' });
+            return;
+          }
+          sendJson(res, 200, {
+            access_token: entry.cliToken,
+            token_type: 'Bearer',
+            expires_in: 3600,
+          });
+          return;
+        }
+
         if (pathname === '/api/cli/machine-pairing/create' && method === 'POST') {
-          const raw = await readRequestBody(req);
+          const raw = await readScannedBody();
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { error: 'Unauthenticated' });
@@ -2228,11 +3171,43 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/api/cli/machine-pairing/exchange' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            token?: string;
+            machineId?: string;
+            machineName?: string;
+          };
+          const tok = String(body.token ?? '').trim();
+          const tokHash = tok ? sha256Hex(tok) : '';
+          const entry = tokHash
+            ? [...machinePairings.values()].find((item) => item.tokenHash === tokHash)
+            : undefined;
+          if (!entry) {
+            sendJson(res, 404, { error: 'Pairing token not found' });
+            return;
+          }
+          if (entry.request.status !== 'pending' || Date.now() >= entry.request.expiresAt) {
+            if (entry.request.status === 'pending') entry.request.status = 'expired';
+            sendJson(res, 410, { error: 'Pairing token expired or already used' });
+            return;
+          }
+          const hasMachine = typeof body.machineId === 'string' && body.machineId.trim().length > 0;
+          entry.request.status = hasMachine ? 'registered' : 'claimed';
+          const apiKey = `lody_cli_${randomBytes(24).toString('hex')}`;
+          cliTokens.set(apiKey, { userId: entry.userId });
+          if (hasMachine) {
+            ensureMachineRegistered(entry.workspaceId, String(body.machineId).trim(), entry.userId);
+          }
+          sendJson(res, 200, { apiKey });
+          return;
+        }
+
         const listMembers = pathname === '/api/auth/organization/list-members';
         if (
           (listMembers || pathname === '/api/auth/organization/get-full-organization') &&
           method === 'GET'
         ) {
+          fakeE2eeCloud.scanHttp(req, url);
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
@@ -2273,20 +3248,20 @@ export async function startMobileSelfhostServer(
             });
             return;
           }
-          sendJson(res, 200, serializeOrgForBetterAuth(targetOrg));
+          sendJson(res, 200, serializeOrgForBetterAuth(targetOrg, resolved.user.id));
           return;
         }
 
         if (pathname === '/api/auth/organization/set-active' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            organizationId?: string | null;
+            organizationSlug?: string;
+          };
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
             return;
           }
-          const body = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as {
-            organizationId?: string | null;
-            organizationSlug?: string;
-          };
           if (body.organizationId === null) {
             resolved.session.activeOrganizationId = null;
             resolved.session.updatedAt = new Date().toISOString();
@@ -2308,20 +3283,20 @@ export async function startMobileSelfhostServer(
           }
           resolved.session.activeOrganizationId = targetOrg.id;
           resolved.session.updatedAt = new Date().toISOString();
-          sendJson(res, 200, serializeOrgForBetterAuth(targetOrg));
+          sendJson(res, 200, serializeOrgForBetterAuth(targetOrg, resolved.user.id));
           return;
         }
 
         if (pathname === '/api/auth/organization/create' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            name?: string;
+            slug?: string;
+          };
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
             return;
           }
-          const body = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as {
-            name?: string;
-            slug?: string;
-          };
           const name = String(body.name ?? '').trim();
           const slug = String(body.slug ?? '').trim();
           if (!name || !slug) {
@@ -2363,7 +3338,263 @@ export async function startMobileSelfhostServer(
           organizations.set(newOrg.id, newOrg);
           resolved.session.activeOrganizationId = newOrg.id;
           resolved.session.updatedAt = nowIso;
-          sendJson(res, 200, serializeOrgForBetterAuth(newOrg));
+          sendJson(res, 200, serializeOrgForBetterAuth(newOrg, resolved.user.id));
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/delete' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            organizationId?: string;
+          };
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const targetId = String(body.organizationId ?? '');
+          const org = organizations.get(targetId);
+          if (!org) {
+            sendJson(res, 404, {
+              code: 'ORGANIZATION_NOT_FOUND',
+              message: 'Organization not found',
+            });
+            return;
+          }
+          const callerMember = org.members.find((m) => m.userId === resolved.user.id);
+          if (!callerMember || callerMember.role !== 'owner') {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION',
+              message: 'Only the organization owner can delete it',
+            });
+            return;
+          }
+          organizations.delete(targetId);
+          for (const [invId, inv] of [...orgInvitations.entries()]) {
+            if (inv.organizationId === targetId) orgInvitations.delete(invId);
+          }
+          for (const sess of authSessions.values()) {
+            if (sess.activeOrganizationId === targetId) {
+              sess.activeOrganizationId = null;
+            }
+          }
+          if (fakeE2eeCloud.hasWorkspace(targetId)) {
+            await callFakeE2eeConvex('action', 'e2eeWorkspaces:deleteWorkspace', {
+              workspaceId: targetId,
+            });
+          }
+          sendJson(res, 200, serializeOrgForBetterAuth(org, resolved.user.id));
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/invite-member' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            email?: string;
+            role?: 'owner' | 'admin' | 'member' | 'guest';
+            organizationId?: string;
+            resend?: boolean;
+          };
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const targetOrgId = String(
+            body.organizationId ?? resolved.session.activeOrganizationId ?? ''
+          );
+          const org = organizations.get(targetOrgId);
+          if (!org) {
+            sendJson(res, 404, {
+              code: 'ORGANIZATION_NOT_FOUND',
+              message: 'Organization not found',
+            });
+            return;
+          }
+          const callerMember = org.members.find((m) => m.userId === resolved.user.id);
+          if (!callerMember || !['owner', 'admin'].includes(callerMember.role)) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_ALLOWED_TO_INVITE_USERS_TO_THIS_ORGANIZATION',
+              message: 'Forbidden',
+            });
+            return;
+          }
+          const targetEmail = String(body.email ?? '')
+            .trim()
+            .toLowerCase();
+          if (!targetEmail) {
+            sendJson(res, 400, { code: 'INVALID_INPUT', message: 'Email is required' });
+            return;
+          }
+          if (org.members.some((m) => m.user.email.toLowerCase() === targetEmail)) {
+            sendJson(res, 400, {
+              code: 'USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'User is already a member',
+            });
+            return;
+          }
+          const existingPending = [...orgInvitations.values()].find(
+            (inv) =>
+              inv.organizationId === org.id &&
+              inv.email === targetEmail &&
+              inv.status === 'pending' &&
+              Date.now() < inv.expiresAt
+          );
+          if (existingPending && !body.resend) {
+            sendJson(res, 400, {
+              code: 'USER_ALREADY_INVITED_TO_THIS_ORGANIZATION',
+              message: 'User already invited',
+            });
+            return;
+          }
+          if (existingPending) {
+            existingPending.expiresAt = Date.now() + 48 * 60 * 60 * 1000;
+            existingPending.role = body.role ?? existingPending.role;
+            sendJson(res, 200, serializeInvitationForBetterAuth(existingPending, org));
+            return;
+          }
+          const inv: StoredOrgInvitation = {
+            id: `inv_${randomUUID().slice(0, 12)}`,
+            organizationId: org.id,
+            email: targetEmail,
+            role: body.role ?? 'member',
+            status: 'pending',
+            inviterId: resolved.user.id,
+            inviterEmail: resolved.user.email,
+            expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+            createdAt: new Date().toISOString(),
+          };
+          orgInvitations.set(inv.id, inv);
+          sendJson(res, 200, serializeInvitationForBetterAuth(inv, org));
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/get-invitation' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const invId = String(url.searchParams.get('id') ?? '');
+          const inv = orgInvitations.get(invId);
+          const org = inv ? organizations.get(inv.organizationId) : undefined;
+          if (!inv || !org) {
+            sendJson(res, 404, { code: 'INVITATION_NOT_FOUND', message: 'Invitation not found' });
+            return;
+          }
+          if (inv.status !== 'pending' || Date.now() >= inv.expiresAt) {
+            sendJson(res, 400, { code: 'INVITATION_EXPIRED', message: 'Invitation expired' });
+            return;
+          }
+          if (inv.email.toLowerCase() !== resolved.user.email.toLowerCase()) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION',
+              message: 'You are not the recipient of the invitation',
+            });
+            return;
+          }
+          sendJson(res, 200, serializeInvitationForBetterAuth(inv, org));
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/list-invitations' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const queryOrgId =
+            url.searchParams.get('organizationId') ?? resolved.session.activeOrganizationId;
+          const org = queryOrgId ? organizations.get(queryOrgId) : undefined;
+          if (!org || !org.members.some((m) => m.userId === resolved.user.id)) {
+            sendJson(res, 404, {
+              code: 'ORGANIZATION_NOT_FOUND',
+              message: 'Organization not found',
+            });
+            return;
+          }
+          const items = [...orgInvitations.values()]
+            .filter((inv) => inv.organizationId === org.id)
+            .map((inv) => serializeInvitationForBetterAuth(inv, org));
+          sendJson(res, 200, items);
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/cancel-invitation' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            invitationId?: string;
+          };
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const inv = orgInvitations.get(String(body.invitationId ?? ''));
+          const org = inv ? organizations.get(inv.organizationId) : undefined;
+          if (!inv || !org) {
+            sendJson(res, 404, { code: 'INVITATION_NOT_FOUND', message: 'Invitation not found' });
+            return;
+          }
+          const callerMember = org.members.find((m) => m.userId === resolved.user.id);
+          if (!callerMember || !['owner', 'admin'].includes(callerMember.role)) {
+            sendJson(res, 403, { code: 'FORBIDDEN', message: 'Forbidden' });
+            return;
+          }
+          inv.status = 'canceled';
+          sendJson(res, 200, serializeInvitationForBetterAuth(inv, org));
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/accept-invitation' && method === 'POST') {
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            invitationId?: string;
+          };
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const inv = orgInvitations.get(String(body.invitationId ?? ''));
+          const org = inv ? organizations.get(inv.organizationId) : undefined;
+          if (!inv || !org || inv.status !== 'pending') {
+            sendJson(res, 404, { code: 'INVITATION_NOT_FOUND', message: 'Invitation not found' });
+            return;
+          }
+          if (Date.now() >= inv.expiresAt) {
+            sendJson(res, 400, { code: 'INVITATION_EXPIRED', message: 'Invitation expired' });
+            return;
+          }
+          if (inv.email.toLowerCase() !== resolved.user.email.toLowerCase()) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION',
+              message: 'You are not the recipient of the invitation',
+            });
+            return;
+          }
+          inv.status = 'accepted';
+          let member = org.members.find((m) => m.userId === resolved.user.id);
+          if (!member) {
+            member = {
+              id: `mem-${org.id}-${resolved.user.id}`,
+              organizationId: org.id,
+              userId: resolved.user.id,
+              role: inv.role,
+              createdAt: new Date().toISOString(),
+              user: {
+                id: resolved.user.id,
+                name: resolved.user.name,
+                email: resolved.user.email,
+                image: resolved.user.image,
+              },
+            };
+            org.members.push(member);
+          }
+          resolved.session.activeOrganizationId = org.id;
+          resolved.session.updatedAt = new Date().toISOString();
+          sendJson(res, 200, {
+            invitation: serializeInvitationForBetterAuth(inv, org),
+            member,
+          });
           return;
         }
 
@@ -2853,7 +4084,7 @@ export async function startMobileSelfhostServer(
           LODY_AUTH_SITE_URL: internalHttpOrigin,
           LODY_SERVER_URL: internalHttpOrigin,
           LODY_LORO_STREAMS_BASE_URL: internalHttpOrigin,
-          LODY_LORO_STREAMS_WS_ENABLED: 'false',
+          LODY_LORO_STREAMS_WS_ENABLED: options.enableDaemonStreamsWs ? 'true' : 'false',
           LODY_E2EE_DEV_CUSTODY: '1',
           ...(tlsBundle ? { LODY_CA_BUNDLE: tlsBundle.caCertPath } : {}),
         },
@@ -2978,6 +4209,7 @@ async function runCli() {
       build: { type: 'boolean', default: false },
       'no-seed-e2ee': { type: 'boolean', default: false },
       'no-daemon': { type: 'boolean', default: false },
+      'ws-daemon': { type: 'boolean', default: false },
       email: { type: 'string' },
       password: { type: 'string' },
     },
@@ -3004,6 +4236,7 @@ async function runCli() {
     scriptedAcpBin: values['scripted-acp-bin'],
     buildIfMissing: values.build,
     startDaemon: !values['no-daemon'],
+    enableDaemonStreamsWs: values['ws-daemon'],
     seedE2ee: !values['no-seed-e2ee'],
     email: values.email,
     password: values.password,
