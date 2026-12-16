@@ -203,7 +203,12 @@ this page is the full text of the rules summarised there.
   stays synchronized, and external links reuse `openExternalUrl` (`@/lib/native-browser`).
 - **On-demand per-domain cookie import (`browser-cookie-import-service.ts`)**:
   - `listProfiles()` inspects only profile metadata (`Local State`, `profiles.ini`, cookie DB file
-    presence) and MUST NEVER touch macOS Keychain.
+    presence) and MUST NEVER touch macOS Keychain or trigger unsolicited OS TCC prompts; when an
+    installed browser directory exists (`stat` succeeds) but read access fails with `EPERM`/`EACCES`
+    (e.g. macOS App Data `com.apple.macl` protection on Google Chrome), report it in
+    `blockedBrowsers` instead of silently hiding it, and let explicit `requestExternalAccess(source)`
+    clicks perform an on-demand directory read before opening macOS Full Disk Access settings if
+    still blocked.
   - `importCookiesForUrl()` runs strictly in Electron main and NEVER returns cookie plaintext over
     IPC (only domain, imported/skipped counts, and browser/profile labels).
   - Imports and per-site clears resolve scope through the complete Public Suffix List (`tldts`,

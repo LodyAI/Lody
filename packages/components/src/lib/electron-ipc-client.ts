@@ -214,6 +214,8 @@ export function getPublicBrowserBridge() {
     destroy: (browserId: string) => pub.destroy({ browserId }),
     clearSiteData: (browserId: string, url: string) => pub.clearSiteData({ browserId, url }),
     listExternalProfiles: () => pub.listExternalProfiles(),
+    requestExternalAccess: (source: ElectronPublicBrowserExternalSourceKind) =>
+      pub.requestExternalAccess({ source }),
     importCookies: (
       browserId: string,
       source: ElectronPublicBrowserExternalSourceKind,
