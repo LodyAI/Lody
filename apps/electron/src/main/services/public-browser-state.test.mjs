@@ -134,8 +134,6 @@ void test('normalizePublicBrowserBounds scales CSS pixels by zoomFactor, clamps 
     normalizePublicBrowserBounds([1200, 800], { x: 600, y: 40, width: 600, height: 760 }, 1),
     { x: 600, y: 40, width: 600, height: 760 }
   )
-
-  // Sub-pixel rounding overshoot (`x + width === contentWidth + 1`) clamps cleanly instead of failing.
   assert.deepEqual(
     normalizePublicBrowserBounds(
       [1200, 800],
@@ -144,20 +142,14 @@ void test('normalizePublicBrowserBounds scales CSS pixels by zoomFactor, clamps 
     ),
     { x: 601, y: 41, width: 599, height: 759 }
   )
-
-  // Zoomed-out renderer (90%) reports CSS pixels larger than DIP content size; scaling maps back to DIPs.
   assert.deepEqual(
     normalizePublicBrowserBounds([1200, 800], { x: 667, y: 44, width: 667, height: 845 }, 0.9),
     { x: 600, y: 40, width: 600, height: 760 }
   )
-
-  // Zoomed-in renderer (125%) scales up to DIPs.
   assert.deepEqual(
     normalizePublicBrowserBounds([1200, 800], { x: 480, y: 32, width: 480, height: 608 }, 1.25),
     { x: 600, y: 40, width: 600, height: 760 }
   )
-
-  // Completely off-screen bounds or empty window content areas still fail explicitly.
   assert.throws(
     () => normalizePublicBrowserBounds([1200, 800], { x: 1200, y: 40, width: 400, height: 400 }, 1),
     /outside the host window content area/
