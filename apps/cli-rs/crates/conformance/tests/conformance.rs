@@ -1595,6 +1595,8 @@ async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_acro
             custom_acp: None,
             mcp_server_ids: Vec::new(),
             prompt: "NEW-SYNTHETIC-CHAT".to_string(),
+            mode_id: None,
+            model_id: None,
         },
     )
     .await
@@ -1639,6 +1641,8 @@ async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_acro
             custom_acp: None,
             mcp_server_ids: Vec::new(),
             prompt: "AFTER-RESTART-CHAT".to_string(),
+            mode_id: None,
+            model_id: None,
         },
     )
     .await
@@ -2179,6 +2183,8 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "CONTINUE-INDEPENDENT-TURN".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

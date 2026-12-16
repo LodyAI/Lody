@@ -1139,7 +1139,7 @@ async fn operation_dedup_conflict_not_found_auth_reverse_chat_and_failure_tracki
     );
     h.acp_state.prompt_signal.wait_for_at_least(1).await;
 
-    // Missing operationId or empty prompt or unknown agentConfigId or unsupported github workContext rejected.
+    // Missing operationId or empty prompt or unknown agentConfigId or unknown GitHub project rejected.
     for (bad_args, expected_code) in [
         (
             json!({ "prompt": "hi", "workContext": { "kind": "chat" } }),
@@ -1151,11 +1151,7 @@ async fn operation_dedup_conflict_not_found_auth_reverse_chat_and_failure_tracki
         ),
         (
             json!({ "operationId": "op_c", "prompt": "hi", "workContext": { "kind": "github", "repo": "a/b" } }),
-            "UNSUPPORTED",
-        ),
-        (
-            json!({ "operationId": "op_d", "prompt": "hi", "workContext": { "kind": "chat" }, "wait": true }),
-            "UNSUPPORTED",
+            "PROJECT_NOT_FOUND",
         ),
     ] {
         let (is_err, payload) = h
@@ -1267,6 +1263,15 @@ async fn operation_dedup_conflict_not_found_auth_reverse_chat_and_failure_tracki
         .await;
     assert!(err_self);
     assert_eq!(res_self["error"]["code"], "SELF_CHAT_FORBIDDEN");
+
+    let (err_wait, waited) = h.call_mcp("sess_root", "lody_session_create",
+        json!({ "operationId": "op_d", "prompt": "hi", "workContext": { "kind": "chat" }, "wait": true })).await;
+    assert!(!err_wait, "{waited}");
+    assert_eq!(waited["state"], "finished");
+    assert_eq!(
+        waited["completion"]["value"]["items"][0]["status"],
+        "succeeded"
+    );
 
     rel_c_tx.send_replace(true);
     rel_tx.send_replace(true);
@@ -1533,6 +1538,7 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
         release: c2_rx,
         reply: "caller2 done".to_string(),
     });
+    let p_count = h.acp_state.prompts().len() as u64;
     h.dispatch_user_turn(
         "sess_caller",
         "turn_caller_2",
@@ -1542,7 +1548,6 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
         "parity-mock",
         "caller2 active",
     );
-    let p_count = h.acp_state.prompts().len() as u64;
     h.acp_state
         .prompt_signal
         .wait_for_at_least(p_count + 1)
@@ -1557,6 +1562,7 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
         "fallback queued done".to_string(),
     ));
     h.acp_state.push_steer_verdict(SteerVerdict::NotApplied);
+    let p_count2 = h.acp_state.prompts().len() as u64;
     h.dispatch_user_turn(
         "sess_worker",
         "turn_w_not_applied",
@@ -1566,7 +1572,6 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
         "parity-mock",
         "w2 base",
     );
-    let p_count2 = h.acp_state.prompts().len() as u64;
     h.acp_state
         .prompt_signal
         .wait_for_at_least(p_count2 + 1)

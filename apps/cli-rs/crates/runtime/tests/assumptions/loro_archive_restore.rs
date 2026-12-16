@@ -593,6 +593,8 @@ async fn loro_archive_restore_uses_fresh_slot_blocks_archived_and_stale_commands
                 turn_id: TurnId("t_chat_while_archived".to_string()),
                 custom_acp: None,
                 prompt: "chat while archived".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -865,6 +867,8 @@ async fn app_command_archive_then_loro_restore_allows_new_send_chat_on_fresh_act
                 turn_id: TurnId("t_actor_blocked".to_string()),
                 custom_acp: None,
                 prompt: "must fail while archived".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -886,6 +890,8 @@ async fn app_command_archive_then_loro_restore_allows_new_send_chat_on_fresh_act
                 turn_id: TurnId("t_actor_2".to_string()),
                 custom_acp: None,
                 prompt: "actor turn 2 after restore".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -5436,4 +5442,144 @@ async fn roost_late_repair_updates_visible_status_and_rejects_concurrent_cancel_
     );
 
     runtime_rust.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_session_applied_flag_reflects_live_turn_and_stale_turn_protection() {
+    // Regression: `session stop` must not report success when the cancel did not actually apply.
+    // `CancelSession` returns `SessionCancelled { applied }`, which the CLI stop path relies on to
+    // distinguish a live Loro turn that was stopped from a stale/mismatched turn it must leave alone.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_stop_applied".to_string());
+    let ws = WorkspaceId("lw_stop_applied".to_string());
+    let sid = SessionId("s_stop_applied".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let (runtime, hub, _repo, push_sink) = build_real_loro_runtime(
+        temp.path(),
+        &mid,
+        Arc::clone(&acp_state),
+        Arc::new(MemoryHistory::default()),
+        Arc::new(MemoryInbox::default()) as Arc<dyn InboxStorePort>,
+    );
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid.0, false);
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([("historyBackend".to_string(), json!("loro"))]),
+    )
+    .expect("route cancellation to the data-plane runner");
+    let probe = ProbeCtx {
+        runtime: &runtime,
+        hub: &hub,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink,
+    };
+
+    // (1) Complete t_live_1 normally: its settled record now coexists as the "old" turn.
+    let sink = run_probe_turn_inner(&probe, &sid, "t_live_1", "first", None).await;
+
+    // (2) Start t_live_2 and hold it running (reusing the warm agent).
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_live_2", "second")
+            )
+            .expect("dispatch t_live_2"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("t_live_2 prompt sent");
+
+    // (3) A stale targeted stop with the old turn id while t_live_2 runs must NOT apply.
+    let applied_stale = match runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: Some(TurnId("t_live_1".to_string())),
+                subagent_task_id: None,
+                cancel_id: None,
+                pause_inbox: false,
+            },
+        )
+        .await
+        .expect("cancel stale turn")
+    {
+        AppResponse::SessionCancelled { applied, .. } => applied,
+        other => panic!("expected SessionCancelled, got {other:?}"),
+    };
+    assert!(
+        !applied_stale,
+        "stale old turn id must not apply while a new turn is running"
+    );
+
+    // (4) t_live_2 completes normally, proving the stale cancel did not kill it.
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_live_2", &push_sink).await;
+
+    // (5) Untargeted stop applies to a live turn and reports applied=true.
+    let prompt_3 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                make_loro_pending_turn("t_live_3", "third")
+            )
+            .expect("dispatch t_live_3"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(2), prompt_3)
+        .await
+        .expect("t_live_3 prompt sent");
+    let cancel_wait = acp_state.cancel_notify.subscribe_next();
+    let applied_live = match runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("cancel live turn")
+    {
+        AppResponse::SessionCancelled { applied, .. } => applied,
+        other => panic!("expected SessionCancelled, got {other:?}"),
+    };
+    assert!(
+        applied_live,
+        "untargeted stop must report applied=true for a live Loro turn"
+    );
+    tokio::time::timeout(Duration::from_secs(2), cancel_wait)
+        .await
+        .expect("ACP cancel_turn called");
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "cancelled".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_live_3", &push_sink).await;
+
+    runtime.shutdown().await;
 }

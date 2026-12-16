@@ -92,6 +92,8 @@ async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pau
                 prompt: "run B2".to_string(),
                 mcp_server_ids: Vec::new(),
                 custom_acp: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -137,6 +139,8 @@ async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pau
                 prompt: "run B3".to_string(),
                 mcp_server_ids: Vec::new(),
                 custom_acp: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

@@ -1725,6 +1725,12 @@ impl DaemonRuntime {
                 "Continuation target unavailable",
             ));
         }
+        // Legacy actors also publish Meta. Deliver their continuation to the
+        // original actor, which owns the custom adapter and session state.
+        if meta.history_backend.is_none() && self.session_handle(workspace_id, session_id).is_some()
+        {
+            return Ok(false);
+        }
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let operation_id = receipt
             .map(|r| r.id.clone())

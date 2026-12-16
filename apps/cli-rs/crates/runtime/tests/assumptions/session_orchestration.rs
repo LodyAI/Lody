@@ -1067,6 +1067,8 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 custom_acp: None,
                 mcp_server_ids: vec![],
                 prompt: "continue".to_owned(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

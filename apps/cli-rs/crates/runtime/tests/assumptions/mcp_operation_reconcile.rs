@@ -2487,7 +2487,11 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         meta.insert("agentType".to_string(), json!("custom"));
         meta.insert("agentConfigId".to_string(), json!("cfg-local"));
         meta.insert("title".to_string(), json!(sid));
-        meta.insert("historyBackend".to_string(), json!("loro"));
+        // The two parent actors are created below via CreateSession. Only the
+        // targets use Loro history, otherwise the second chat bypasses the parent actor.
+        if sid.starts_with("target-") {
+            meta.insert("historyBackend".to_string(), json!("loro"));
+        }
         hub.create_loro_session_meta(&ws, sid, &meta)
             .expect("seed session meta");
     }
@@ -2719,6 +2723,8 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Second turn".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

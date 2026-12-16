@@ -6,6 +6,7 @@ use crate::remote_sync_runner::{
     RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
 };
 use crate::schedule_runner::tick_workspace_schedules;
+use crate::session_chat_data_plane::SessionStorageKind;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
 use lody_app::{
@@ -883,6 +884,31 @@ impl DaemonRuntime {
         cancel_id: Option<&str>,
         pause_inbox: bool,
     ) -> PortResult<crate::loro_cancel::CancelOutcome> {
+        // Data-plane (Roost/Loro) sessions must cancel through the Loro runner first. A stale
+        // legacy actor handle (or one spawned by an unrelated path) cannot stop a live Loro turn
+        // and must not preempt the runner; otherwise the legacy `cancel_targeted` reports
+        // `applied: false` while the running turn keeps executing. A remote/deleted/unknown
+        // session must never be executed locally, so it is a no-op cancel.
+        match self.session_storage_kind(workspace_id, session_id) {
+            SessionStorageKind::LocalDataPlane => {
+                if let Some(runner) = &self.loro_runner {
+                    return runner
+                        .cancel_session_targeted(
+                            workspace_id,
+                            &session_id.0,
+                            turn_id,
+                            subagent_task_id,
+                            cancel_id,
+                            pause_inbox,
+                        )
+                        .await;
+                }
+            }
+            SessionStorageKind::NonLocal => {
+                return Ok(crate::loro_cancel::CancelOutcome::default());
+            }
+            SessionStorageKind::Legacy => {}
+        }
         if let Some(handle) = self.session_handle(workspace_id, session_id) {
             let out = handle
                 .cancel_targeted(turn_id, subagent_task_id, cancel_id, pause_inbox)
@@ -2287,6 +2313,8 @@ mod tests {
                             custom_acp: None,
                             mcp_server_ids: Vec::new(),
                             prompt: "first".to_string(),
+                            mode_id: None,
+                            model_id: None,
                         },
                     )
                     .await
@@ -2330,6 +2358,8 @@ mod tests {
                             custom_acp: None,
                             mcp_server_ids: Vec::new(),
                             prompt: "second".to_string(),
+                            mode_id: None,
+                            model_id: None,
                         },
                     )
                     .await

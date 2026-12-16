@@ -1119,7 +1119,7 @@ fn roost_idle_steer_takes_ownership_over_machine_rpc_and_prevents_replay_across_
     let prompt_ends = raw_events
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|e| e["event"] == "prompt-end")
+        .filter(|e| e["event"] == "prompt-end" && e["mode"] != "title")
         .count();
     assert_eq!(
         prompt_ends, 4,

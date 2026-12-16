@@ -1241,6 +1241,10 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
     }
     rt1.stop().await.expect("stop rt1");
     drop(rt1);
+    hub1.engine()
+        .suspend(Default::default())
+        .await
+        .expect("release engine storage before cold reopen");
     drop(hub1);
 
     // Cold reopen across engine + runtime restart.

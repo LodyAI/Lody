@@ -53,6 +53,9 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/preview-create"
             | "session/preview-status"
             | "session/preview-revoke"
+            | "session/cancel"
+            | "session/steer"
+            | "session/withdraw-input"
             | "machine/status"
             | "machine/acp-binary-status"
             | "machine/acp-binary-install"
@@ -649,6 +652,15 @@ impl CloudCoordinator {
                     });
                     None
                 }
+                // Ordinary Streams RPC cannot authenticate the claimed session author.
+                // Reply explicitly without forwarding any parameters to a write handler.
+                "session/cancel" | "session/steer" | "session/withdraw-input" => {
+                    response["error"] = json!({
+                        "code": "method_unavailable",
+                        "message": "Use the session host for this action. This connection cannot verify the requester."
+                    });
+                    None
+                }
                 "machine/status" => {
                     let mut status =
                         json!({"type":"machine/status_response","machineId":mid,"success":true});
@@ -934,6 +946,16 @@ mod tests {
                                     )
                                         .into_response()
                                 }
+                                4 => {
+                                    assert_eq!(cur_off, "1");
+                                    let requests = ["session/cancel", "session/steer", "session/withdraw-input"].map(|method| json!({
+                                        "id": method, "method": method,
+                                        "jsonrpc":"2.0", "rpcVersion":"1", "machineId":"m_test", "workspaceId":"ws_test",
+                                        "params":{"sessionId":"sess_1", "userId":"u_test", "requesterSessionId":"sess_1"},
+                                        "expiresAt":1_800_000_060_000u64, "replyTo":"ws_test:rpc:res:control"
+                                    }));
+                                    (StatusCode::OK, [("Stream-Next-Offset","2")], Json(requests)).into_response()
+                                }
                                 // 4. Same request resent cleanly at cur_off == "0" as a single raw JSON object (fake-cloud POST style).
                                 _ => {
                                     assert_eq!(cur_off, "0");
@@ -1156,6 +1178,19 @@ mod tests {
         assert_eq!(replies[0]["id"], "rpc-after-cold-start");
         assert_eq!(replies[0]["result"]["error"], "user_confirmation_required");
 
+        assert!(matches!(
+            coord
+                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .await,
+            AgentPollOutcome::Ok
+        ));
+        let responses = gw.replies.lock().clone();
+        assert_eq!(responses.len(), 4);
+        for method in ["session/cancel", "session/steer", "session/withdraw-input"] {
+            let reply = responses.iter().find(|r| r["id"] == method).unwrap();
+            assert_eq!(reply["error"]["code"], "method_unavailable");
+            assert!(reply.get("result").is_none());
+        }
         root_cancel.cancel();
         server.abort();
     }

@@ -1389,8 +1389,8 @@ async fn presence_token_refresh_failure_marks_degraded_without_closing_link() {
     *st.user_id.lock() = "u_reg".to_string();
     st.valid_tokens.lock().insert("tok_pres_ref".to_string());
     *st.workspaces.lock() = vec!["ws_ref".to_string()];
-    // Token expires in 30s (within the 60s proactive refresh window), so presence publish refreshes.
-    *st.streams_token_expires_in_secs.lock() = Some(30);
+    // Keep bootstrap outside the proactive refresh window until the failure is armed.
+    *st.streams_token_expires_in_secs.lock() = Some(3600);
     let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1410,7 +1410,7 @@ async fn presence_token_refresh_failure_marks_degraded_without_closing_link() {
     st.streams_token_error_workspaces
         .lock()
         .insert("ws_ref".to_string());
-    clock.advance_ms(35_000);
+    clock.advance_ms(3_605_000);
     let link = coord.workspace_link_for("ws_ref").unwrap();
     coord.publish_machine_presence_once(&link).await;
 

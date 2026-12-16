@@ -47,6 +47,7 @@ mod roost_history;
 mod runtime_workdir;
 mod schedule_commands;
 pub mod schedule_runner;
+mod session_chat_data_plane;
 mod session_fork;
 mod session_goal;
 mod session_history_sink;
@@ -119,6 +120,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
+use session_chat_data_plane::SessionStorageKind;
 pub use session_history_sink::UnsavedTurnSummary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1315,28 +1317,52 @@ impl DaemonRuntime {
                 custom_acp,
                 mcp_server_ids,
                 prompt,
-            } => {
-                let adapter_id = if custom_acp.is_some() {
-                    "custom".to_string()
-                } else {
-                    "default".to_string()
-                };
-                self.admit_turn_and_wake(
-                    caller,
-                    workspace_id,
-                    session_id,
-                    turn_id,
-                    None,
-                    None,
-                    None,
-                    false,
-                    adapter_id,
-                    custom_acp,
-                    mcp_server_ids,
-                    prompt,
-                )
-                .await
-            }
+                mode_id,
+                model_id,
+            } => match self.session_storage_kind(&workspace_id, &session_id) {
+                SessionStorageKind::LocalDataPlane => {
+                    self.admit_chat_turn_via_data_plane(
+                        caller,
+                        &workspace_id,
+                        &session_id,
+                        &turn_id,
+                        &prompt,
+                        mode_id,
+                        model_id,
+                        mcp_server_ids,
+                    )
+                    .await
+                }
+                SessionStorageKind::NonLocal => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "session '{}' is not owned by this machine and cannot be executed locally",
+                        session_id.0
+                    ),
+                )),
+                SessionStorageKind::Legacy => {
+                    let adapter_id = if custom_acp.is_some() {
+                        "custom".to_string()
+                    } else {
+                        "default".to_string()
+                    };
+                    self.admit_turn_and_wake(
+                        caller,
+                        workspace_id,
+                        session_id,
+                        turn_id,
+                        None,
+                        None,
+                        None,
+                        false,
+                        adapter_id,
+                        custom_acp,
+                        mcp_server_ids,
+                        prompt,
+                    )
+                    .await
+                }
+            },
             AppCommand::SteerTurn {
                 workspace_id,
                 session_id,

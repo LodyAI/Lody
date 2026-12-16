@@ -647,6 +647,18 @@ async fn handle_session_control(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let mode_id = acp_cfg
+                .and_then(|c| c.get("modeId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let model_id = acp_cfg
+                .and_then(|c| c.get("modelId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let custom_acp = parse_custom_acp(acp_cfg);
             let cmd = AppCommand::SendChat {
                 workspace_id,
@@ -655,6 +667,8 @@ async fn handle_session_control(
                 custom_acp,
                 mcp_server_ids: lody_ports::read_turn_mcp_server_ids(acp_cfg),
                 prompt,
+                mode_id,
+                model_id,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
@@ -702,14 +716,19 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => session_control_ok(
-                    &headers,
-                    &[json!({
-                        "type": "session/cancel_response",
-                        "sessionId": session_id_str,
-                        "success": true
-                    })],
-                ),
+                Ok(Ok(resp)) => {
+                    let applied =
+                        matches!(resp, AppResponse::SessionCancelled { applied: true, .. });
+                    session_control_ok(
+                        &headers,
+                        &[json!({
+                            "type": "session/cancel_response",
+                            "sessionId": session_id_str,
+                            "success": true,
+                            "applied": applied
+                        })],
+                    )
+                }
                 Ok(Err(e))
                     if is_subagent
                         && matches!(

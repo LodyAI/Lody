@@ -627,7 +627,14 @@ fn fresh_shell_real_binary_session_cli_works_against_fake_ordinary_cloud_daemon(
         &home_dir,
         &data_dir,
         &origin,
-        &["session", "stop", &created_sid, "--json"],
+        &[
+            "session",
+            "stop",
+            &created_sid,
+            "--turn-id",
+            "stale-turn",
+            "--json",
+        ],
     );
     assert!(
         stop_out.status.success(),
@@ -636,7 +643,8 @@ fn fresh_shell_real_binary_session_cli_works_against_fake_ordinary_cloud_daemon(
     );
     let stop_json = stop_json.expect("stop json");
     assert_eq!(stop_json["ok"], true);
-    assert_eq!(stop_json["stopped"], true);
+    assert_eq!(stop_json["turnId"], "stale-turn");
+    assert_eq!(stop_json["stopped"], false);
 
     // Security preservation check: direct /mcp-control calls with an inactive AgentSession
     // ("cli-session") MUST still fail with Forbidden in connected cloud mode.

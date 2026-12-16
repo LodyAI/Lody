@@ -1205,6 +1205,8 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
                 turn_id: TurnId("t_l04_next".to_string()),
                 custom_acp: None,
                 prompt: "turn 2 after cancel".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1326,6 +1328,8 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 turn_id: TurnId("t_l05_revive_1".to_string()),
                 custom_acp: None,
                 prompt: "revive?".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1441,6 +1445,8 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
                 turn_id: TurnId("t_l07_ok".to_string()),
                 custom_acp: None,
                 prompt: "persist ok".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1474,8 +1480,8 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
         .expect("loro prompt sent");
     assert_eq!(
         dp.entry_status(&ws.0, loro_sid, "u_l07_1").as_deref(),
-        Some("pending"),
-        "injected processing mutation failure must leave entry status un-promoted before completion"
+        Some("seen"),
+        "failed processing write must preserve the earlier read acknowledgement"
     );
     let last_idx = acp_state
         .prompts_sent
@@ -1574,6 +1580,8 @@ async fn c01_session_handle_concurrent_evict_preserves_rebuilt_live_actor() {
                 turn_id: TurnId("t_c01_live".to_string()),
                 custom_acp: None,
                 prompt: "rebuild live".to_string(),
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
