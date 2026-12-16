@@ -269,6 +269,7 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // for this long. Firing here means the connection stalled; we reconnect. See
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
+export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -1505,6 +1506,12 @@ export function createLoroStreamsJsonStreamClient(options: {
       streamClientCache.delete(cacheKey);
       streamClientCache.set(cacheKey, client);
     } else {
+      const connectTimeoutMs =
+        options.timeout?.connectTimeoutMs ?? DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS;
+      const baseTimeout: Partial<TimeoutConfig> = {
+        ...options.timeout,
+        connectTimeoutMs,
+      };
       client = new StreamsClient({
         url,
         auth: options.auth
@@ -1520,11 +1527,10 @@ export function createLoroStreamsJsonStreamClient(options: {
         timeout:
           operation === 'append'
             ? {
-                ...options.timeout,
-                uploadTimeoutMs:
-                  options.timeout?.uploadTimeoutMs ?? options.timeout?.connectTimeoutMs ?? 10_000,
+                ...baseTimeout,
+                uploadTimeoutMs: options.timeout?.uploadTimeoutMs ?? connectTimeoutMs,
               }
-            : options.timeout,
+            : baseTimeout,
       });
       if (streamClientCache.size >= STREAM_CLIENT_CACHE_LIMIT) {
         const oldestKey = streamClientCache.keys().next().value;

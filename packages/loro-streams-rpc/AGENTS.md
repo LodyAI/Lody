@@ -43,7 +43,7 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   methods are on `LoroStreamsMachineRpcClient`.
 - `createLoroStreamsJsonStreamClient` append must select its shard **stably** per stream
   id (`selectStableShardUrl`), never randomly.
-- JSON append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 10000`; keep
+- JSON connect/append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 30000`; keep
   RPC deadlines independent of bulk uploads.
 - `readJsonLive` keeps `liveIdleTimeoutMs` (default 120s; `0` disables) and aborts
   with plain `AbortError`, so `runResponseLoop` / `runLoop` resume saved offsets.

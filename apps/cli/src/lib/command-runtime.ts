@@ -55,6 +55,7 @@ import { createRoostRpcSessionServices } from '@/session/roost-rpc-session';
 import {
   callEncryptedReadFeature,
   createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   isOwnerScopedEncryptedRpcMethod,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
@@ -557,7 +558,12 @@ export async function withMachineRpcClient<T>(
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),
-          timeout: { connectTimeoutMs: configuredTimeout > 0 ? configuredTimeout : 30_000 },
+          timeout: {
+            connectTimeoutMs:
+              configuredTimeout > 0
+                ? configuredTimeout
+                : DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+          },
         });
       })();
     }
