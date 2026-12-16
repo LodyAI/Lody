@@ -1,3 +1,4 @@
+use super::pins::VerifiedPinProof;
 use super::{DEFAULT_KEK_ID, DEFAULT_WRITER_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_KEYS, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED,
@@ -7,6 +8,7 @@ use crate::e2ee_adapter::ClockPortE2eeClock;
 use crate::port::E2eeState;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use lody_core::GenesisHash;
 use lody_ports::{
     ErrorCode, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
@@ -372,13 +374,12 @@ impl LoroE2eeRuntimeEngine {
         let group_id = Box::pin(rt.create_group(user_id, membership_id))
             .await
             .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
-        let genesis_hash = hex::encode(group_id);
-        self.verify_and_pin_mode(
-            workspace_id,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis_hash.clone(),
-            },
-        )?;
+        let genesis = GenesisHash::from_bytes(group_id);
+        let genesis_hash = genesis.to_hex();
+        self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+            workspace_id.clone(),
+            genesis,
+        ))?;
         self.mark_workspace_unlocked(workspace_id, true).await;
         let state = self.refresh_and_emit_status(workspace_id).await?;
         let device_id = rt.device_id().await.map(hex::encode);
@@ -406,13 +407,12 @@ impl LoroE2eeRuntimeEngine {
         }
         match rt.sync_ledger().await {
             Ok(snap) => {
-                let genesis_hash = hex::encode(snap.genesis);
-                self.verify_and_pin_mode(
-                    workspace_id,
-                    &WorkspaceSecurityMode::Encrypted {
-                        genesis_hash: genesis_hash.clone(),
-                    },
-                )?;
+                let genesis = GenesisHash::from_bytes(snap.genesis);
+                let genesis_hash = genesis.to_hex();
+                self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                    workspace_id.clone(),
+                    genesis,
+                ))?;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -615,11 +615,11 @@ impl LoroE2eeRuntimeEngine {
         match rt.unlock().await {
             Ok(()) => {
                 if let Some(scope) = rt.scope().await {
-                    let genesis_hash = hex::encode(scope.group_id);
-                    self.verify_and_pin_mode(
-                        workspace_id,
-                        &WorkspaceSecurityMode::Encrypted { genesis_hash },
-                    )?;
+                    let genesis = GenesisHash::from_bytes(scope.group_id);
+                    self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                        workspace_id.clone(),
+                        genesis,
+                    ))?;
                 }
                 self.mark_workspace_unlocked(workspace_id, true).await;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
@@ -803,12 +803,12 @@ pub(super) async fn resolve_active_device_credential_hex(
     expected_genesis_hex: Option<&str>,
 ) -> PortResult<Zeroizing<String>> {
     let expected_gid = expected_genesis_hex
-        .map(|raw| decode_hex_32(raw, "genesis_hash"))
+        .map(|raw| GenesisHash::parse_lowercase_hex(raw).map(GenesisHash::into_bytes))
         .transpose()?;
 
     let group_id = match engine.pinned_mode(workspace_id) {
         Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
-            let pinned_gid = decode_hex_32(&genesis_hash, "genesis_hash")?;
+            let pinned_gid = GenesisHash::parse_lowercase_hex(&genesis_hash)?.into_bytes();
             if let Some(exp) = expected_gid
                 && exp != pinned_gid
             {

@@ -2,12 +2,14 @@ use super::binding::{
     PendingPairingEntry, decode_hex_16, decode_hex_32, optional_str, parse_key_bundle,
     parse_optional_membership_id, parse_user_id_or_default, require_str,
 };
+use super::pins::VerifiedPinProof;
 use super::{DEFAULT_OFFER_TTL_MS, DEFAULT_PAIRING_TTL_MS, LoroE2eeRuntimeEngine};
-use crate::e2ee::{ClientE2eeEngine, E2EE_REASON_PAIRING};
+use crate::e2ee::E2EE_REASON_PAIRING;
 use crate::port::E2eeState;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_core::GenesisHash;
+use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::RuntimeError;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::RequestId;
 use loro_e2ee::loro_e2ee_core::protocol::pairing::MemberOfferMode;
@@ -145,13 +147,12 @@ impl LoroE2eeRuntimeEngine {
             .await?;
         match Box::pin(rt.complete_pairing(&pending.session, user_id, member_id)).await {
             Ok(snap) => {
-                let genesis_hash = hex::encode(snap.genesis);
-                self.verify_and_pin_mode(
-                    workspace_id,
-                    &WorkspaceSecurityMode::Encrypted {
-                        genesis_hash: genesis_hash.clone(),
-                    },
-                )?;
+                let genesis = GenesisHash::from_bytes(snap.genesis);
+                let genesis_hash = genesis.to_hex();
+                self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                    workspace_id.clone(),
+                    genesis,
+                ))?;
                 self.mark_workspace_unlocked(workspace_id, true).await;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 let device_id = rt.device_id().await.map(hex::encode);

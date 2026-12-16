@@ -6,15 +6,17 @@
 use super::custody_state::{
     PersistedVaultEntry, PersistedVaultState, load_vault_state, save_vault_state,
 };
-use super::pins::is_valid_genesis_hash;
+use super::pins::VerifiedPinProof;
 use super::projection::sample_state_event;
 use super::s5_ops::{
     decode_s5, encode_s5, open_recovery_bundle_json, random_bytes, seal_recovery_bundle_json,
 };
 use super::{LoroE2eeRuntimeEngine, binding::decode_hex_32, binding::map_runtime_err};
 use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use lody_core::GenesisHash;
 use lody_mobile_projection::{
     E2eeRecoveryMethod, E2eeRecoveryOperation, E2eeRecoveryParams, E2eeRecoveryPasskeySummary,
     E2eeRecoveryResult, E2eeRecoveryVaultPlan, E2eeRecoveryVaultWorkspaceStatus,
@@ -251,13 +253,13 @@ async fn restore_workspace_from_v2_bundle(
         .as_str()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "genesisHash missing"))?
         .to_string();
-    if !is_valid_genesis_hash(&genesis_hash) {
-        return Err(PortError::new(
+    let genesis = GenesisHash::parse_lowercase_hex(&genesis_hash).map_err(|_| {
+        PortError::new(
             PortErrorKind::InvalidInput,
             "recovery bundle contains invalid genesisHash",
-        ));
-    }
-    let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        )
+    })?;
+    let gid = genesis.into_bytes();
     let bundle_device_id = opened["deviceId"].as_str().map(str::to_ascii_lowercase);
     let ws = WorkspaceId(ws_id.clone());
 
@@ -303,12 +305,7 @@ async fn restore_workspace_from_v2_bundle(
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     if existing.is_some_and(|st| !st.custody_blob.is_empty()) {
-        engine.verify_and_pin_mode(
-            &ws,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis_hash.clone(),
-            },
-        )?;
+        engine.commit_verified_pin(VerifiedPinProof::from_verified_ledger(ws.clone(), genesis))?;
         let rt = engine.resolve_runtime_for_command(&ws, Some(gid)).await?;
         Box::pin(rt.unlock())
             .await
@@ -356,12 +353,10 @@ async fn cloud_read_entry(
     entry_id: &str,
 ) -> PortResult<Option<VaultCiphertext>> {
     let val = cloud
-        .call_convex(
-            "query",
-            "e2eeRecoveryVault:readEntry",
-            None,
-            json!({ "vaultId": vault_id, "entryId": entry_id }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeRecoveryVaultReadEntry {
+            vault_id: vault_id.to_string(),
+            entry_id: entry_id.to_string(),
+        })
         .await?;
     if val.is_null() {
         return Ok(None);
@@ -386,12 +381,9 @@ async fn cloud_read_index(
     vault_id: &str,
 ) -> PortResult<Option<VaultCiphertext>> {
     let val = cloud
-        .call_convex(
-            "query",
-            "e2eeRecoveryVault:readIndex",
-            None,
-            json!({ "vaultId": vault_id }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeRecoveryVaultReadIndex {
+            vault_id: vault_id.to_string(),
+        })
         .await?;
     if val.is_null() {
         return Ok(None);
@@ -418,12 +410,10 @@ async fn cloud_put_entry(
 ) -> PortResult<()> {
     let dto = RecoveryVaultCiphertextDto::from_core(ct);
     let reply = cloud
-        .call_convex(
-            "mutation",
-            "e2eeRecoveryVault:putImmutable",
-            None,
-            json!({ "vaultId": vault_id, "entry": dto }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeRecoveryVaultPutImmutable {
+            vault_id: vault_id.to_string(),
+            entry: dto,
+        })
         .await?;
     if reply.get("ok").and_then(Value::as_bool) == Some(false) {
         return Err(PortError::new(
@@ -448,17 +438,12 @@ async fn cloud_cas_index(
         });
     let next = RecoveryVaultCiphertextDto::from_core(&update.ciphertext);
     let reply = cloud
-        .call_convex(
-            "mutation",
-            "e2eeRecoveryVault:compareAndSwapIndex",
-            None,
-            json!({
-                "vaultId": vault_id,
-                "expected": expected,
-                "next": next,
-                "referencedEntryIds": update.referenced_entry_ids,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeRecoveryVaultCompareAndSwapIndex {
+            vault_id: vault_id.to_string(),
+            expected,
+            next,
+            referenced_entry_ids: update.referenced_entry_ids.clone(),
+        })
         .await?;
     let outcome = reply
         .get("outcome")
@@ -478,12 +463,7 @@ async fn cloud_has_account_vault(
     cloud: &std::sync::Arc<dyn crate::e2ee::E2eeCloudRpcPort>,
 ) -> PortResult<bool> {
     let reply = cloud
-        .call_convex(
-            "query",
-            "e2eeRecoveryVault:hasAccountVault",
-            None,
-            json!({}),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeRecoveryVaultHasAccountVault)
         .await?;
     reply.get("exists").and_then(Value::as_bool).ok_or_else(|| {
         PortError::new(
@@ -497,12 +477,7 @@ async fn cloud_replacement_state(
     cloud: &std::sync::Arc<dyn crate::e2ee::E2eeCloudRpcPort>,
 ) -> PortResult<(Option<String>, Option<String>)> {
     let reply = cloud
-        .call_convex(
-            "query",
-            "e2eeRecoveryVault:replacementState",
-            None,
-            json!({}),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeRecoveryVaultReplacementState)
         .await?;
     let current = reply
         .get("current")
@@ -603,12 +578,10 @@ async fn handle_vault_plan(engine: &LoroE2eeRuntimeEngine) -> PortResult<Value> 
 
     let encrypted_pins: Vec<(WorkspaceId, String)> = engine
         .pins
-        .read()
-        .iter()
+        .snapshot()
+        .into_iter()
         .filter_map(|(ws, mode)| match mode {
-            WorkspaceSecurityMode::Encrypted { genesis_hash } => {
-                Some((ws.clone(), genesis_hash.clone()))
-            }
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => Some((ws, genesis_hash)),
             _ => None,
         })
         .collect();
@@ -697,14 +670,13 @@ async fn resolve_genesis_record_bytes(
     ws: &WorkspaceId,
     genesis_hash: &str,
 ) -> PortResult<Vec<u8>> {
-    let gid = decode_hex_32(genesis_hash, "genesisHash")?;
+    let gid = GenesisHash::parse_lowercase_hex(genesis_hash)?.into_bytes();
     let page = cloud
-        .call_convex(
-            "action",
-            "e2eeWorkspaces:history",
-            Some(&ws.0),
-            json!({ "workspaceId": ws.0, "fromIndex": 0, "limit": 1 }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesHistory {
+            workspace_id: ws.0.clone(),
+            from_index: 0,
+            limit: Some(1),
+        })
         .await?;
     let rec_hex = page["recordsHex"]
         .as_array()
@@ -1253,7 +1225,8 @@ async fn handle_vault_restore(
         )
     })?;
 
-    let gid = decode_hex_32(&pkg.genesis, "pkg.genesis")?;
+    let genesis = GenesisHash::parse_lowercase_hex(&pkg.genesis)?;
+    let gid = genesis.into_bytes();
     let (_records, ledger_view) =
         fetch_and_verify_ledger_from_cloud(engine, &cloud, &target_ws_id, gid).await?;
     let pkg_head = decode_hex_32(&pkg.trust.head, "pkg.trust.head")?;
@@ -1271,12 +1244,10 @@ async fn handle_vault_restore(
         ));
     }
 
-    engine.verify_and_pin_mode(
-        &target_ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: pkg.genesis.clone(),
-        },
-    )?;
+    engine.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+        target_ws.clone(),
+        genesis,
+    ))?;
 
     let server_id = engine
         .control_backend
@@ -1515,12 +1486,11 @@ pub(super) async fn fetch_and_verify_ledger_from_cloud(
     let mut from_index = 0usize;
     for _page in 0..64 {
         let reply = cloud
-            .call_convex(
-                "action",
-                "e2eeWorkspaces:history",
-                Some(workspace_id),
-                json!({ "workspaceId": workspace_id, "fromIndex": from_index }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesHistory {
+                workspace_id: workspace_id.to_string(),
+                from_index: from_index as u64,
+                limit: None,
+            })
             .await?;
         let batch = reply["recordsHex"].as_array().cloned().unwrap_or_default();
         if batch.is_empty() {
@@ -1577,7 +1547,7 @@ pub(super) async fn try_install_custody_from_mailbox(
     secrets: &loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets,
     credential_bytes: &[u8; 32],
 ) -> PortResult<bool> {
-    let credential_hex = hex::encode(credential_bytes);
+    let credential_hex = Zeroizing::new(hex::encode(credential_bytes));
     let profile = ProtocolProfile::LODY_V1;
     let identity = secrets
         .derive_identity(&profile)
@@ -1591,18 +1561,13 @@ pub(super) async fn try_install_custody_from_mailbox(
         let mut cursor: Option<String> = None;
         for _page in 0..32 {
             let mailbox_reply = cloud
-                .call_convex(
-                    "query",
-                    "e2eeMailbox:fetch",
-                    Some(&ws.0),
-                    json!({
-                        "workspaceId": ws.0,
-                        "credential": credential_hex,
-                        "epoch": ep,
-                        "cursor": cursor,
-                        "limit": 100,
-                    }),
-                )
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxFetch {
+                    workspace_id: ws.0.clone(),
+                    credential: credential_hex.clone(),
+                    epoch: ep,
+                    cursor: cursor.clone(),
+                    limit: 100,
+                })
                 .await?;
             let items = mailbox_reply
                 .as_array()

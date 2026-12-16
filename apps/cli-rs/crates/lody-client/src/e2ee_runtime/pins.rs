@@ -1,3 +1,15 @@
+//! Durable anti-downgrade workspace mode pinning (`workspace_mode_pins.json`).
+//!
+//! Hard Invariant (`R46`): any whole-file corruption, schema/server mismatch, or
+//! per-entry corruption in `workspace_mode_pins.json` must fail closed and
+//! remain isolated; valid persisted pins must never be silently erased and an
+//! unresolved workspace must never fall back to `Plaintext`.
+//!
+//! Compile-time Pin Proof (`R33`): [`WorkspaceModePins::commit_verified_pin`]
+//! accepts only a sealed [`VerifiedPinProof`] constructed after ledger
+//! verification, `e2eeWorkspaces:describe` validation, or verified creation/join.
+
+use lody_core::GenesisHash;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -12,6 +24,216 @@ pub(super) const WORKSPACE_MODE_PINS_FILE: &str = "workspace_mode_pins.json";
 const PINS_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Sealed token proving a workspace's security mode was verified before persisting (`R33`).
+///
+/// The private `_sealed` field prevents arbitrary external construction; callers
+/// must obtain a proof through a verified ledger, `e2eeWorkspaces:describe`,
+/// workspace-creation, or explicit host-pin path.
+#[derive(Debug, Clone)]
+pub struct VerifiedPinProof {
+    workspace_id: WorkspaceId,
+    mode: WorkspaceSecurityMode,
+    _sealed: (),
+}
+
+impl VerifiedPinProof {
+    /// Constructs a proof after local/remote ledger verification established `genesis`.
+    pub fn from_verified_ledger(workspace_id: WorkspaceId, genesis: GenesisHash) -> Self {
+        Self {
+            workspace_id,
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis.to_hex(),
+            },
+            _sealed: (),
+        }
+    }
+
+    /// Constructs a proof after `e2eeWorkspaces:create` + KEK rewrap succeeded for `genesis`.
+    pub fn from_verified_workspace_create(workspace_id: WorkspaceId, genesis: GenesisHash) -> Self {
+        Self::from_verified_ledger(workspace_id, genesis)
+    }
+
+    /// Constructs a proof after `e2eeMembers:submit` + genesis verification succeeded.
+    pub fn from_verified_invite_submit(workspace_id: WorkspaceId, genesis: GenesisHash) -> Self {
+        Self::from_verified_ledger(workspace_id, genesis)
+    }
+
+    /// Constructs a proof only after validating an `e2eeWorkspaces:describe` backend reply
+    /// against `expected_mode` (`R33`).
+    pub fn from_backend_workspace_describe(
+        workspace_id: WorkspaceId,
+        expected_mode: &WorkspaceSecurityMode,
+        describe_reply: &Value,
+    ) -> PortResult<Self> {
+        if let Some(reply_ws) = describe_reply.get("workspaceId").and_then(Value::as_str)
+            && reply_ws != workspace_id.0
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2eeWorkspaces:describe workspaceId mismatch",
+            ));
+        }
+        let content_mode = describe_reply
+            .get("contentMode")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let reply_genesis = describe_reply
+            .get("genesisHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match expected_mode {
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+                let parsed = GenesisHash::parse_lowercase_hex(genesis_hash)?;
+                if content_mode != Some("e2ee") {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2eeWorkspaces:describe contentMode is not e2ee",
+                    ));
+                }
+                let Some(server_genesis) = reply_genesis else {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2eeWorkspaces:describe missing genesisHash",
+                    ));
+                };
+                if server_genesis != parsed.to_hex() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2eeWorkspaces:describe genesisHash mismatch",
+                    ));
+                }
+                Ok(Self::from_verified_ledger(workspace_id, parsed))
+            }
+            WorkspaceSecurityMode::Plaintext => {
+                if content_mode == Some("e2ee") || reply_genesis.is_some() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2eeWorkspaces:describe indicates encrypted workspace; plaintext pin rejected",
+                    ));
+                }
+                Ok(Self {
+                    workspace_id,
+                    mode: WorkspaceSecurityMode::Plaintext,
+                    _sealed: (),
+                })
+            }
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "cannot commit Unknown workspace security mode pin",
+            )),
+        }
+    }
+
+    pub(crate) fn from_host_pin_assertion(
+        workspace_id: WorkspaceId,
+        mode: WorkspaceSecurityMode,
+    ) -> PortResult<Self> {
+        validate_security_mode(&mode)?;
+        Ok(Self {
+            workspace_id,
+            mode,
+            _sealed: (),
+        })
+    }
+
+    /// Returns the verified workspace identifier.
+    pub fn workspace_id(&self) -> &WorkspaceId {
+        &self.workspace_id
+    }
+
+    /// Returns the verified [`WorkspaceSecurityMode`].
+    pub fn mode(&self) -> &WorkspaceSecurityMode {
+        &self.mode
+    }
+}
+
+/// Durable anti-downgrade workspace pin store guarded by [`VerifiedPinProof`] (`R33` / `R46`).
+#[derive(Debug, Default)]
+pub struct WorkspaceModePins {
+    pin_store_path: RwLock<Option<PathBuf>>,
+    pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    isolation: RwLock<PinIsolationState>,
+}
+
+impl WorkspaceModePins {
+    /// Creates an unbound in-memory [`WorkspaceModePins`] instance.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Loads and binds `workspace_mode_pins.json` under `scoped_data_dir`, isolating
+    /// any corrupt file or corrupt per-workspace entries fail-closed (`R46`).
+    pub fn load_and_bind(
+        &self,
+        scoped_data_dir: &Path,
+        expected_server_id: &str,
+    ) -> PortResult<()> {
+        load_and_bind_pins(
+            scoped_data_dir,
+            expected_server_id,
+            &self.pin_store_path,
+            &self.pins,
+            &self.isolation,
+        )
+    }
+
+    /// Atomically persists a verified mode transition after checking isolation and
+    /// anti-downgrade rules (`R33`).
+    pub fn commit_verified_pin(
+        &self,
+        expected_server_id: &str,
+        proof: VerifiedPinProof,
+    ) -> PortResult<()> {
+        verify_and_pin_mode_persisted(
+            &self.pin_store_path,
+            expected_server_id,
+            &self.pins,
+            &self.isolation,
+            &proof.workspace_id,
+            &proof.mode,
+        )
+    }
+
+    /// Returns a cloned snapshot of all currently bound workspace pins.
+    pub fn snapshot(&self) -> BTreeMap<WorkspaceId, WorkspaceSecurityMode> {
+        self.pins.read().clone()
+    }
+
+    /// Returns the currently pinned [`WorkspaceSecurityMode`] for `workspace_id`, if any.
+    pub fn get(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+        self.pins.read().get(workspace_id).cloned()
+    }
+
+    /// Checks whether `workspace_id` or the whole pin store is currently isolated due to corruption.
+    pub fn check_isolation(
+        &self,
+        workspace_id: &WorkspaceId,
+        require_encrypted_store: bool,
+    ) -> PortResult<()> {
+        check_pin_isolation_for_workspace(&self.isolation, workspace_id, require_encrypted_store)
+    }
+
+    /// Returns the bound `scoped_data_dir` containing `workspace_mode_pins.json`.
+    pub fn scoped_dir(&self) -> Option<PathBuf> {
+        self.pin_store_path
+            .read()
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+
+    /// Returns the number of valid pinned workspaces loaded in memory.
+    pub fn len(&self) -> usize {
+        self.pins.read().len()
+    }
+
+    /// Returns `true` when no valid workspace pins are loaded.
+    pub fn is_empty(&self) -> bool {
+        self.pins.read().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct PinIsolationState {
     pub(super) whole_file_error: Option<String>,
@@ -25,17 +247,9 @@ struct PersistedWorkspaceModePinsRaw {
     pins: BTreeMap<String, Value>,
 }
 
-/// Returns `true` iff `genesis_hash` is strictly 64 lowercase hexadecimal characters.
-pub(super) fn is_valid_genesis_hash(genesis_hash: &str) -> bool {
-    genesis_hash.len() == 64
-        && genesis_hash
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 pub(super) fn validate_security_mode(mode: &WorkspaceSecurityMode) -> PortResult<()> {
     if let WorkspaceSecurityMode::Encrypted { genesis_hash } = mode
-        && !is_valid_genesis_hash(genesis_hash)
+        && GenesisHash::parse_lowercase_hex(genesis_hash).is_err()
     {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -365,4 +579,51 @@ fn persist_pins_atomically(
         )
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn verified_pin_proof_validates_describe_and_commits_atomically() {
+        let ws = WorkspaceId("ws-pin-proof".to_string());
+        let genesis = "ab".repeat(32);
+
+        let mismatch = VerifiedPinProof::from_backend_workspace_describe(
+            ws.clone(),
+            &WorkspaceSecurityMode::Plaintext,
+            &json!({
+                "workspaceId": ws.0,
+                "contentMode": "e2ee",
+                "genesisHash": genesis,
+            }),
+        )
+        .expect_err("e2ee describe must reject plaintext pin proof");
+        assert_eq!(mismatch.kind, PortErrorKind::Forbidden);
+
+        let proof = VerifiedPinProof::from_backend_workspace_describe(
+            ws.clone(),
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis.clone(),
+            },
+            &json!({
+                "workspaceId": ws.0,
+                "contentMode": "e2ee",
+                "genesisHash": genesis,
+            }),
+        )
+        .expect("matching describe produces proof");
+
+        let pins = WorkspaceModePins::new();
+        pins.commit_verified_pin("lody-cloud", proof)
+            .expect("commit verified pin");
+        assert_eq!(
+            pins.get(&ws),
+            Some(WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis
+            })
+        );
+    }
 }

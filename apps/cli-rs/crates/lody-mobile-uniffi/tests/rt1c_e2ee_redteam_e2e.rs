@@ -2599,62 +2599,78 @@ fn p2_pins_r46_r47_genesis_validation_and_corrupt_pin_isolation() {
 
 #[test]
 fn p0_static_scan_convex_action_kinds_and_crockford_vectors() {
-    // 1. Static drift guard: scan `apps/cli-rs/crates/lody-client/src/e2ee_runtime/**`
-    //    to confirm Convex `action` endpoints are NEVER invoked with `"query"` or `"mutation"`.
+    use lody_client::{ConvexMethodKind, E2eeConvexEndpoint};
+    use zeroize::Zeroizing;
+
+    // 1. Static drift guard: confirm `e2ee_runtime/**` uses ONLY strongly-typed
+    //    `call_e2ee_endpoint` (zero raw `call_convex(` calls) AND verify `E2eeConvexEndpoint`
+    //    binds every required Convex `action` endpoint to `ConvexMethodKind::Action`.
     let runtime_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../lody-client/src/e2ee_runtime");
-    let required_actions = [
-        "e2eeWorkspaces:history",
-        "e2eeWorkspaces:create",
-        "e2eeWorkspaces:appendRecord",
-        "e2eeWorkspaces:deleteWorkspace",
-        "e2eeMachineSharing:readHead",
-        "e2eeMachineSharing:readVersion",
-        "e2eeMachineSharing:readRequest",
-        "e2eeMachineSharing:commit",
-    ];
-    let mut found_counts = std::collections::BTreeMap::<&str, usize>::new();
+    let mut endpoint_calls = 0usize;
     for entry in std::fs::read_dir(&runtime_dir).expect("read e2ee_runtime dir") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("read rs file");
-        let mut search_from = 0usize;
-        while let Some(rel_idx) = src[search_from..].find("call_convex(") {
-            let abs_idx = search_from + rel_idx;
-            let call_window_end = (abs_idx + 220).min(src.len());
-            let call_snippet = &src[abs_idx..call_window_end];
-            for &action_path in &required_actions {
-                let quoted = format!("\"{action_path}\"");
-                if call_snippet.contains(&quoted) {
-                    assert!(
-                        call_snippet.contains("\"action\""),
-                        "Convex endpoint {action_path} in {} must be called as \"action\", got snippet: {call_snippet:?}",
-                        path.display()
-                    );
-                    assert!(
-                        !call_snippet.contains("\"query\"")
-                            && !call_snippet.contains("\"mutation\""),
-                        "Convex endpoint {action_path} in {} drifted to non-action in snippet: {call_snippet:?}",
-                        path.display()
-                    );
-                    *found_counts.entry(action_path).or_insert(0) += 1;
-                }
-            }
-            search_from = abs_idx + "call_convex(".len();
-        }
-    }
-    for action_path in [
-        "e2eeWorkspaces:history",
-        "e2eeWorkspaces:deleteWorkspace",
-        "e2eeMachineSharing:readHead",
-        "e2eeMachineSharing:readVersion",
-    ] {
         assert!(
-            found_counts.get(action_path).copied().unwrap_or(0) > 0,
-            "expected at least one call site for {action_path} in e2ee_runtime"
+            !src.contains("call_convex("),
+            "raw call_convex() must not appear in {}; use call_e2ee_endpoint(E2eeConvexEndpoint)",
+            path.display()
         );
+        endpoint_calls += src.matches("call_e2ee_endpoint(").count();
+    }
+    assert!(endpoint_calls > 0, "expected call_e2ee_endpoint calls");
+
+    let dummy_cred = Zeroizing::new("0".repeat(64));
+    for (ep, expected_path) in [
+        (
+            E2eeConvexEndpoint::E2eeWorkspacesHistory {
+                workspace_id: "w".into(),
+                from_index: 0,
+                limit: None,
+            },
+            "e2eeWorkspaces:history",
+        ),
+        (
+            E2eeConvexEndpoint::E2eeWorkspacesDeleteWorkspace {
+                workspace_id: "w".into(),
+            },
+            "e2eeWorkspaces:deleteWorkspace",
+        ),
+        (
+            E2eeConvexEndpoint::E2eeContentStreamsToken {
+                workspace_id: "w".into(),
+                credential: dummy_cred.clone(),
+            },
+            "e2eeContent:contentStreamsToken",
+        ),
+        (
+            E2eeConvexEndpoint::E2eeMachineSharingReadHead {
+                workspace_id: "w".into(),
+                credential: dummy_cred.clone(),
+                machine_id: "m".into(),
+                owner_membership_id: "o".into(),
+                generation: "g".into(),
+                include_version: Some(true),
+            },
+            "e2eeMachineSharing:readHead",
+        ),
+        (
+            E2eeConvexEndpoint::E2eeMachineSharingReadVersion {
+                workspace_id: "w".into(),
+                credential: dummy_cred,
+                machine_id: "m".into(),
+                owner_membership_id: "o".into(),
+                generation: "g".into(),
+                revision: 1,
+            },
+            "e2eeMachineSharing:readVersion",
+        ),
+    ] {
+        assert_eq!(ep.kind(), ConvexMethodKind::Action);
+        assert_eq!(ep.path(), expected_path);
     }
 
     // 2. Cross-language Crockford vector guard (`packages/e2ee-core/test/foundation.test.ts`):

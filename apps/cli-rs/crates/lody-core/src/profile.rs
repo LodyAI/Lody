@@ -245,6 +245,139 @@ fn validate_endpoint_url(
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
+macro_rules! define_origin_newtype {
+    (
+        $(#[$meta:meta])*
+        pub struct $Name:ident {
+            parse_fn: $parse_fn:expr,
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(transparent)]
+        pub struct $Name(String);
+
+        impl $Name {
+            /// Parses and normalizes a validated URL/origin value.
+            pub fn parse(raw: &str) -> PortResult<Self> {
+                ($parse_fn)(raw).map(Self)
+            }
+
+            /// Returns the normalized URL/origin string without a trailing slash.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            /// Parses the inner normalized value as a [`Url`].
+            pub fn to_url(&self) -> PortResult<Url> {
+                Url::parse(&self.0).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid {} '{}': {e}", stringify!($Name), self.0),
+                    )
+                })
+            }
+        }
+
+        impl fmt::Display for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl AsRef<str> for $Name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<&str> for $Name {
+            type Error = PortError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::parse(value)
+            }
+        }
+
+        impl std::str::FromStr for $Name {
+            type Err = PortError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $Name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = String::deserialize(deserializer)?;
+                Self::parse(&raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+define_origin_newtype! {
+    /// Validated Convex / control-plane HTTP API origin (`control_api_url`, `R04`).
+    pub struct ControlApiUrl {
+        parse_fn: |raw: &str| validate_endpoint_url(raw, &["http", "https"], "control_api_url"),
+    }
+}
+
+impl ControlApiUrl {
+    /// Builds the Convex `/api/{endpoint}` (`query` / `mutation` / `action`) URL.
+    pub fn convex_rpc_url(&self, endpoint: &str) -> PortResult<String> {
+        let mut parsed = self.to_url()?;
+        let path = parsed.path().trim_end_matches('/');
+        let next_path = if path == "/api" || path.ends_with("/api") {
+            format!("{path}/{endpoint}")
+        } else {
+            format!("{path}/api/{endpoint}")
+        };
+        parsed.set_path(&next_path);
+        Ok(parsed.to_string())
+    }
+}
+
+define_origin_newtype! {
+    /// Validated Better Auth issuer URL (`auth_issuer_url`, `R04`).
+    pub struct AuthIssuerUrl {
+        parse_fn: |raw: &str| validate_endpoint_url(raw, &["http", "https"], "auth_issuer_url"),
+    }
+}
+
+impl AuthIssuerUrl {
+    /// Returns the Better Auth -> Convex JWT exchange URL (`/api/auth/convex/token`).
+    pub fn convex_token_exchange_url(&self) -> String {
+        format!("{}/api/auth/convex/token", self.0)
+    }
+}
+
+define_origin_newtype! {
+    /// Validated Loro Streams sync gateway URL (`streams_sync_url`, `R04`).
+    pub struct StreamsSyncUrl {
+        parse_fn: |raw: &str| validate_endpoint_url(raw, &["http", "https", "ws", "wss"], "streams_sync_url"),
+    }
+}
+
+define_origin_newtype! {
+    /// Validated canonical HTTP(S) site/server origin (`site_origin` / `server_origin`, `R04`).
+    pub struct SiteOrigin {
+        parse_fn: normalize_server_origin,
+    }
+}
+
+impl SiteOrigin {
+    /// Returns `true` when this origin belongs to `https://*.lody.ai` without a custom port.
+    pub fn is_official_cloud_origin(&self) -> bool {
+        Url::parse(&self.0)
+            .ok()
+            .is_some_and(|parsed| is_official_cloud_url(&parsed))
+    }
+}
+
 /// Server-advertised capabilities consumed by client and host layers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -368,14 +501,14 @@ impl WellKnownDiscoveryDoc {
             ));
         }
 
-        validate_endpoint_url(&self.control_api_url, &["http", "https"], "control_api_url")?;
-        validate_endpoint_url(&self.auth_issuer_url, &["http", "https"], "auth_issuer_url")?;
+        ControlApiUrl::parse(&self.control_api_url)?;
+        AuthIssuerUrl::parse(&self.auth_issuer_url)?;
 
         if let Some(site_origin) = &self.site_origin {
-            normalize_server_origin(site_origin)?;
+            SiteOrigin::parse(site_origin)?;
         }
         if let Some(url) = &self.streams_sync_url {
-            validate_endpoint_url(url, &["http", "https", "ws", "wss"], "streams_sync_url")?;
+            StreamsSyncUrl::parse(url)?;
         }
         if let Some(url) = &self.blob_service_url {
             validate_endpoint_url(url, &["http", "https"], "blob_service_url")?;
@@ -398,6 +531,32 @@ impl WellKnownDiscoveryDoc {
             }
         }
         Ok(())
+    }
+
+    /// Returns the validated strongly-typed [`ControlApiUrl`].
+    pub fn control_api_url(&self) -> PortResult<ControlApiUrl> {
+        ControlApiUrl::parse(&self.control_api_url)
+    }
+
+    /// Returns the validated strongly-typed [`AuthIssuerUrl`].
+    pub fn auth_issuer_url(&self) -> PortResult<AuthIssuerUrl> {
+        AuthIssuerUrl::parse(&self.auth_issuer_url)
+    }
+
+    /// Returns the validated strongly-typed [`SiteOrigin`], if configured.
+    pub fn typed_site_origin(&self) -> PortResult<Option<SiteOrigin>> {
+        self.site_origin
+            .as_deref()
+            .map(SiteOrigin::parse)
+            .transpose()
+    }
+
+    /// Returns the validated strongly-typed [`StreamsSyncUrl`], if configured.
+    pub fn typed_streams_sync_url(&self) -> PortResult<Option<StreamsSyncUrl>> {
+        self.streams_sync_url
+            .as_deref()
+            .map(StreamsSyncUrl::parse)
+            .transpose()
     }
 }
 
@@ -576,6 +735,36 @@ impl ServerProfile {
     /// Returns the discovered Iroh relay set if configured (never falls back to official cloud).
     pub fn iroh_relays(&self) -> Option<&IrohRelaySet> {
         self.discovery.iroh_relays.as_ref()
+    }
+
+    /// Returns the validated strongly-typed [`ControlApiUrl`].
+    pub fn control_api_url(&self) -> PortResult<ControlApiUrl> {
+        self.discovery.control_api_url()
+    }
+
+    /// Returns the validated strongly-typed [`AuthIssuerUrl`].
+    pub fn auth_issuer_url(&self) -> PortResult<AuthIssuerUrl> {
+        self.discovery.auth_issuer_url()
+    }
+
+    /// Returns the validated strongly-typed [`SiteOrigin`] from `discovery.site_origin`, if present.
+    pub fn typed_site_origin(&self) -> PortResult<Option<SiteOrigin>> {
+        self.discovery.typed_site_origin()
+    }
+
+    /// Returns the validated strongly-typed [`StreamsSyncUrl`], if configured.
+    pub fn typed_streams_sync_url(&self) -> PortResult<Option<StreamsSyncUrl>> {
+        self.discovery.typed_streams_sync_url()
+    }
+
+    /// Returns the validated strongly-typed [`SiteOrigin`] for `server_origin`.
+    pub fn server_origin_typed(&self) -> PortResult<SiteOrigin> {
+        SiteOrigin::parse(&self.server_origin)
+    }
+
+    /// Returns the validated strongly-typed recovery vault [`SiteOrigin`].
+    pub fn recovery_site_origin(&self) -> PortResult<SiteOrigin> {
+        SiteOrigin::parse(&self.recovery_service_locator())
     }
 }
 
@@ -992,5 +1181,29 @@ mod tests {
             derive_recovery_service_locator("https://[2001:db8::1]:8443", None),
             "https://[2001:db8::1]:8443"
         );
+    }
+
+    #[test]
+    fn typed_origin_newtypes_normalize_and_reject_invalid_schemes() {
+        let api = ControlApiUrl::parse("https://api.example.test/api/").expect("control api");
+        assert_eq!(api.as_str(), "https://api.example.test/api");
+        assert_eq!(
+            api.convex_rpc_url("query").expect("rpc url"),
+            "https://api.example.test/api/query"
+        );
+
+        let issuer = AuthIssuerUrl::parse("https://auth.example.test/").expect("auth issuer");
+        assert_eq!(
+            issuer.convex_token_exchange_url(),
+            "https://auth.example.test/api/auth/convex/token"
+        );
+
+        let streams = StreamsSyncUrl::parse("wss://streams.example.test/").expect("streams ws");
+        assert_eq!(streams.as_str(), "wss://streams.example.test");
+        assert!(ControlApiUrl::parse("wss://api.example.test").is_err());
+
+        let site = SiteOrigin::parse("https://APP.LODY.AI:443/").expect("site origin");
+        assert_eq!(site.as_str(), "https://app.lody.ai");
+        assert!(site.is_official_cloud_origin());
     }
 }

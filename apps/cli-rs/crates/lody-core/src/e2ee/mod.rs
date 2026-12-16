@@ -132,6 +132,111 @@ pub(crate) fn decode_hex_array<const N: usize>(value: &str) -> PortResult<[u8; N
     })
 }
 
+/// Validated 32-byte E2EE workspace genesis hash (`R47`).
+///
+/// Boundaries reject uppercase hex, wrong lengths, whitespace, or non-hex
+/// characters via [`GenesisHash::parse_lowercase_hex`] / [`TryFrom<&str>`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GenesisHash([u8; 32]);
+
+impl GenesisHash {
+    /// Wraps raw 32-byte genesis digest bytes.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parses a strictly 64-character lowercase hexadecimal genesis hash.
+    pub fn parse_lowercase_hex(raw: &str) -> PortResult<Self> {
+        decode_hex_array::<32>(raw).map(Self)
+    }
+
+    /// Returns the underlying 32-byte array.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Consumes `self` into its raw 32-byte array.
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
+    /// Encodes the 32-byte hash as 64 lowercase hexadecimal characters.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl std::fmt::Debug for GenesisHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GenesisHash({})", self.to_hex())
+    }
+}
+
+impl std::fmt::Display for GenesisHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl From<[u8; 32]> for GenesisHash {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<GenesisHash> for [u8; 32] {
+    fn from(hash: GenesisHash) -> Self {
+        hash.0
+    }
+}
+
+impl AsRef<[u8; 32]> for GenesisHash {
+    fn as_ref(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for GenesisHash {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for GenesisHash {
+    type Error = PortError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse_lowercase_hex(value)
+    }
+}
+
+impl std::str::FromStr for GenesisHash {
+    type Err = PortError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_lowercase_hex(s)
+    }
+}
+
+impl serde::Serialize for GenesisHash {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for GenesisHash {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse_lowercase_hex(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 pub(crate) fn decode_base64url_unpadded(text: &str, field: &str) -> PortResult<Vec<u8>> {
     if text.is_empty()
         || !text
@@ -177,4 +282,28 @@ pub(crate) fn map_hpke_err(err: HpkeError) -> PortError {
 
 pub(crate) fn map_cbor_err(err: CborError) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GenesisHash;
+
+    #[test]
+    fn genesis_hash_enforces_strict_lowercase_64_hex() {
+        let lower = "ab".repeat(32);
+        let parsed = GenesisHash::try_from(lower.as_str()).expect("valid 64 lowercase hex");
+        assert_eq!(parsed.to_hex(), lower);
+
+        for invalid in [
+            "AB".repeat(32),
+            "ab".repeat(31),
+            format!(" {} ", "ab".repeat(32)),
+            "zz".repeat(32),
+        ] {
+            assert!(
+                GenesisHash::parse_lowercase_hex(&invalid).is_err(),
+                "must reject {invalid:?}"
+            );
+        }
+    }
 }

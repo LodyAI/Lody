@@ -21,7 +21,7 @@ use loro_repo_client::loro_repo_types::{
     EphemeralEntryWire, RoomKey, RoomKind, RoostQuery, TxId, WireValue,
 };
 use loro_repo_client::{Namespace, Observed, ReadMode};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -199,11 +199,11 @@ impl WorkspaceSessionStore {
 
 pub(crate) struct WorkspaceSessionCoordinator {
     workspace_id: WorkspaceId,
-    ns: Namespace,
+    ns: RwLock<Namespace>,
     clock: Arc<dyn ClockPort>,
     event_bus: Arc<ClientEventBus>,
     runtime_gen: Arc<Mutex<u64>>,
-    catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
+    catalog_coord: RwLock<Option<Arc<WorkspaceCatalogCoordinator>>>,
     remote_configured: AtomicBool,
     store: Mutex<WorkspaceSessionStore>,
     refresh_gate: AsyncMutex<()>,
@@ -221,15 +221,47 @@ impl WorkspaceSessionCoordinator {
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace_id,
-            ns,
+            ns: RwLock::new(ns),
             clock,
             event_bus,
             runtime_gen,
-            catalog_coord,
+            catalog_coord: RwLock::new(catalog_coord),
             remote_configured: AtomicBool::new(remote_configured),
             store: Mutex::new(WorkspaceSessionStore::default()),
             refresh_gate: AsyncMutex::new(()),
         })
+    }
+
+    fn namespace(&self) -> Namespace {
+        self.ns.read().clone()
+    }
+
+    pub(crate) fn replace_namespace(
+        self: &Arc<Self>,
+        ns: Namespace,
+        catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
+        remote_configured: bool,
+    ) {
+        let prev_remote = self
+            .remote_configured
+            .swap(remote_configured, Ordering::AcqRel);
+        *self.ns.write() = ns;
+        if catalog_coord.is_some() {
+            *self.catalog_coord.write() = catalog_coord;
+        }
+        if !prev_remote && remote_configured {
+            let session_ids: Vec<SessionId> = {
+                let mut store = self.store.lock();
+                let ids: Vec<SessionId> = store.sessions.keys().cloned().collect();
+                for st in store.sessions.values_mut() {
+                    st.abort_tasks();
+                }
+                ids
+            };
+            for sid in session_ids {
+                self.spawn_session_observers(&sid);
+            }
+        }
     }
 
     fn current_gen(&self) -> u64 {
@@ -281,12 +313,11 @@ impl WorkspaceSessionCoordinator {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let ws_name = self.workspace_id.0.clone();
 
-        let session_meta = self
-            .catalog_coord
+        let catalog_coord = self.catalog_coord.read().clone();
+        let session_meta = catalog_coord
             .as_ref()
             .and_then(|c| c.session_meta_fields(&session_id.0));
-        let catalog_presence = self
-            .catalog_coord
+        let catalog_presence = catalog_coord
             .as_ref()
             .map(|c| c.presence_snapshot())
             .unwrap_or_default();
@@ -531,7 +562,8 @@ impl WorkspaceSessionCoordinator {
         read_mode: ReadMode,
     ) -> PortResult<Option<Value>> {
         let root_path = wire_path_from_segments(&[])?.0;
-        let handle = session_doc(&self.ns, session_id);
+        let ns = self.namespace();
+        let handle = session_doc(&ns, session_id);
         match handle.read(root_path, read_mode).await {
             Ok(snap) => Ok(Some(json_from_wire_value(WireValue(snap.value))?)),
             Err(err) => {
@@ -552,9 +584,8 @@ impl WorkspaceSessionCoordinator {
         limit: usize,
         read_mode: ReadMode,
     ) -> PortResult<(Vec<RawRoostTurn>, bool, Option<String>, bool)> {
-        let roost = self
-            .ns
-            .roost(session_roost_id(&self.workspace_id, session_id));
+        let ns = self.namespace();
+        let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
         let headers_wire = match roost
             .read(
                 RoostQuery::Headers {
@@ -666,11 +697,11 @@ impl WorkspaceSessionCoordinator {
         immediate: bool,
     ) -> PortResult<()> {
         let _gate = self.refresh_gate.lock().await;
+        let ns = self.namespace();
         let remote = self.remote_configured.load(Ordering::Acquire);
         let mut remote_sync_err: Option<PortError> = None;
         if pull_once && remote {
-            match self
-                .ns
+            match ns
                 .sync_rooms(
                     vec![
                         RoomKey::doc(session_doc_id(session_id)),
@@ -800,8 +831,7 @@ impl WorkspaceSessionCoordinator {
             return Err(err);
         }
 
-        let ephem = self
-            .ns
+        let ephem = ns
             .ephemeral(session_presence_room(session_id), "presence")
             .read()
             .await
@@ -844,11 +874,12 @@ impl WorkspaceSessionCoordinator {
             return;
         }
         let mut spawned = Vec::new();
+        let ns = self.namespace();
 
         // 1. Session Doc observer (`session-{sid}`)
         let doc_coord = Arc::clone(self);
         let doc_sid = session_id.clone();
-        let mut doc_obs = session_doc(&self.ns, session_id).observe_paths();
+        let mut doc_obs = session_doc(&ns, session_id).observe_paths();
         spawned.push(tokio::spawn(async move {
             let mut last_tx = TxId::ZERO;
             while let Some(ev) = doc_obs.next().await {
@@ -894,8 +925,7 @@ impl WorkspaceSessionCoordinator {
         // 2. Roost History observer (`{ws}:sh:{sid}`)
         let roost_coord = Arc::clone(self);
         let roost_sid = session_id.clone();
-        let mut roost_obs = self
-            .ns
+        let mut roost_obs = ns
             .roost(session_roost_id(&self.workspace_id, session_id))
             .observe(RoostQuery::Changes, true);
         spawned.push(tokio::spawn(async move {
@@ -938,8 +968,7 @@ impl WorkspaceSessionCoordinator {
         // 3. Session ephemeral presence observer (`session-{sid}` "presence")
         let ephem_coord = Arc::clone(self);
         let ephem_sid = session_id.clone();
-        let mut ephem_obs = self
-            .ns
+        let mut ephem_obs = ns
             .ephemeral(session_presence_room(session_id), "presence")
             .observe();
         spawned.push(tokio::spawn(async move {
@@ -958,7 +987,7 @@ impl WorkspaceSessionCoordinator {
         }));
 
         // 4. Meta & workspace presence watch from WorkspaceCatalogCoordinator
-        if let Some(cat) = &self.catalog_coord {
+        if let Some(cat) = self.catalog_coord.read().clone() {
             let mut rx = cat.subscribe_changes();
             let cat_coord = Arc::clone(self);
             let cat_sid = session_id.clone();
@@ -1320,17 +1349,16 @@ impl WorkspaceSessionCoordinator {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let sid = SessionId(params.session_id.clone());
 
-        let session_meta = self
-            .catalog_coord
+        let catalog_coord = self.catalog_coord.read().clone();
+        let session_meta = catalog_coord
             .as_ref()
             .and_then(|c| c.session_meta_fields(&params.session_id));
-        let catalog_presence = self
-            .catalog_coord
+        let catalog_presence = catalog_coord
             .as_ref()
             .map(|c| c.presence_snapshot())
             .unwrap_or_default();
         let machine_presence: Option<MachinePresence> =
-            self.catalog_coord.as_ref().map(|c| c.machine_presence());
+            catalog_coord.as_ref().map(|c| c.machine_presence());
 
         let tracked_presence: Vec<(String, Value)> = self
             .store
@@ -1480,23 +1508,21 @@ impl SessionSyncHub {
         remote_configured: bool,
     ) -> Arc<WorkspaceSessionCoordinator> {
         let mut guard = self.workspaces.lock();
-        let coord = guard
-            .entry(workspace_id.clone())
-            .or_insert_with(|| {
-                WorkspaceSessionCoordinator::new(
-                    workspace_id.clone(),
-                    ns,
-                    Arc::clone(&self.clock),
-                    Arc::clone(&self.event_bus),
-                    Arc::clone(&self.runtime_gen),
-                    catalog_coord.clone(),
-                    remote_configured,
-                )
-            })
-            .clone();
-        coord
-            .remote_configured
-            .store(remote_configured, Ordering::Release);
+        if let Some(existing) = guard.get(workspace_id).cloned() {
+            drop(guard);
+            existing.replace_namespace(ns, catalog_coord, remote_configured);
+            return existing;
+        }
+        let coord = WorkspaceSessionCoordinator::new(
+            workspace_id.clone(),
+            ns,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.event_bus),
+            Arc::clone(&self.runtime_gen),
+            catalog_coord,
+            remote_configured,
+        );
+        guard.insert(workspace_id.clone(), Arc::clone(&coord));
         coord
     }
 
@@ -1964,6 +1990,111 @@ mod tests {
         );
 
         coord.abort_all();
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_workspace_rebinds_session_coordinator_to_promoted_namespace() {
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RpcResult, ServerMessage, TxId, decode_json_body,
+            encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let saw_remote_sync = Arc::new(AtomicBool::new(false));
+        let saw_remote_sync_srv = Arc::clone(&saw_remote_sync);
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let data = match env.request {
+                    ClientRequest::SyncRooms { remote_id, .. } => {
+                        if remote_id.as_deref() == Some(DEFAULT_REMOTE_ID) {
+                            saw_remote_sync_srv.store(true, Ordering::SeqCst);
+                        }
+                        RpcResult::SyncReport {
+                            tx_id: TxId(0),
+                            pushed_frames: 0,
+                            pulled_frames: 0,
+                            blocked_rooms: 0,
+                        }
+                    }
+                    ClientRequest::DocRead { .. } | ClientRequest::RoostRead { .. } => {
+                        RpcResult::DocSnapshot {
+                            tx_id: TxId(0),
+                            room_tx_id: TxId(0),
+                            value: serde_json::from_value(serde_json::json!({ "history": [] }))
+                                .expect("wv"),
+                        }
+                    }
+                    _ => RpcResult::Ack {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(0),
+                    },
+                };
+                let msg = ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data,
+                };
+                if let Ok(frame) = encode_length_prefixed(&msg) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(1_000));
+        let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
+        let hub = SessionSyncHub::new(clock, bus);
+        let ws = WorkspaceId("ws-promote-sess".to_string());
+        let sid = SessionId("s-promote".to_string());
+
+        let offline_ns = repo_client.namespace(
+            &ws.0,
+            NamespaceConfig {
+                remote_id: None,
+                ..NamespaceConfig::default()
+            },
+        );
+        let coord = hub.ensure_workspace(&ws, offline_ns, None, false);
+        coord
+            .refresh_session(&sid, true, true)
+            .await
+            .expect("offline refresh");
+        assert!(!saw_remote_sync.load(Ordering::SeqCst));
+
+        let promoted_ns = repo_client.namespace(
+            &ws.0,
+            NamespaceConfig {
+                remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+                ..NamespaceConfig::default()
+            },
+        );
+        let promoted_coord = hub.ensure_workspace(&ws, promoted_ns, None, true);
+        assert!(Arc::ptr_eq(&coord, &promoted_coord));
+        promoted_coord
+            .refresh_session(&sid, true, true)
+            .await
+            .expect("promoted refresh");
+        assert!(
+            saw_remote_sync.load(Ordering::SeqCst),
+            "promoted session coordinator must switch to promoted_ns and sync remote"
+        );
+
+        hub.stop_all();
         srv_task.abort();
     }
 }

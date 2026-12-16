@@ -1097,4 +1097,82 @@ mod tests {
         client.stop().expect("stop");
         let _rm = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn start_failure_rolls_back_to_stopped_and_allows_retry() {
+        let dir = unique_temp_dir("start-failure-rollback-retry");
+        let ws = "ws-start-retry";
+        let client = open_mobile_lody_client_production(production_test_config(&dir, Some(ws)))
+            .expect("open production client");
+
+        let profile = client
+            .production_plan
+            .as_ref()
+            .expect("production client has plan")
+            .profile
+            .clone();
+        let scoped_dir = profile.scoped_data_dir(&dir);
+        std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+        let pins_path = scoped_dir.join("workspace_mode_pins.json");
+        let encrypted_mode = serde_json::to_value(WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "ab".repeat(32),
+        })
+        .expect("serialize mode");
+        let pins_payload = serde_json::to_vec_pretty(&json!({
+            "v": 1,
+            "server_id": profile.server_id.as_str(),
+            "pins": {
+                ws: encrypted_mode,
+            }
+        }))
+        .expect("serialize pins");
+        std::fs::write(&pins_path, pins_payload).expect("write pins");
+
+        let err = client
+            .start(
+                Box::new(MockAuthBridge { token: None }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .expect_err(
+                "missing e2ee custody for pinned encrypted initial workspace must fail start",
+            );
+        assert!(!matches!(
+            err,
+            MobileClientError::Failed { ref code, .. } if code == "conflict"
+        ));
+        assert_eq!(client.status(), MobileClientStatus::Stopped);
+        assert!(
+            client.require_client_port().is_err(),
+            "failed start must not leave half-initialized port attached"
+        );
+        {
+            let guard = client.state.lock().expect("state lock");
+            assert!(
+                matches!(guard.facade, MobileFacadeState::Stopped),
+                "failed start must roll MobileFacadeState back to Stopped"
+            );
+        }
+
+        // Removing the blocking encrypted pin simulates recovery before retrying start().
+        std::fs::remove_file(&pins_path).expect("remove pins");
+        client
+            .start(
+                Box::new(MockAuthBridge { token: None }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .expect("retry start after failure rollback must succeed");
+        assert_eq!(
+            client.status(),
+            MobileClientStatus::Ready {
+                active_workspace: Some(ws.to_string()),
+            }
+        );
+
+        client.stop().expect("stop");
+        drop(std::fs::remove_dir_all(&dir));
+    }
 }

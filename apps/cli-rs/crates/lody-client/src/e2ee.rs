@@ -1,7 +1,12 @@
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::port::{ClientReply, E2eeState};
+use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
+use lody_core::GenesisHash;
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use loro_repo_client::NamespaceConfig;
+use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -74,16 +79,127 @@ pub enum E2eeStateV2 {
     },
 }
 
+/// Validated non-empty Loro Repo writer identifier required for encrypted namespaces (`R03`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WriterId(String);
+
+impl WriterId {
+    /// Default writer identifier used for single-writer encrypted mobile namespaces.
+    pub const DEFAULT: &'static str = "default";
+
+    /// Validates and wraps a non-empty writer identifier.
+    pub fn new(raw: impl Into<String>) -> PortResult<Self> {
+        let raw = raw.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "writer id must not be empty",
+            ));
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    /// Returns the canonical default encrypted writer identifier (`"default"`).
+    pub fn default_writer() -> Self {
+        Self(Self::DEFAULT.to_string())
+    }
+
+    /// Returns the underlying writer string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes `self` into its inner string.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// Verified namespace encryption policy (`R03`).
+///
+/// Compile-time invariants:
+/// - `Plaintext` can never carry a `writer`.
+/// - `Encrypted` always carries both a validated [`GenesisHash`] and a [`WriterId`].
+/// - `WorkspaceSecurityMode::Unknown` cannot construct this enum (fails closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedNamespaceEncryption {
+    Plaintext,
+    Encrypted {
+        genesis: GenesisHash,
+        writer: WriterId,
+    },
+}
+
+impl VerifiedNamespaceEncryption {
+    /// Converts a [`WorkspaceSecurityMode`] into a [`VerifiedNamespaceEncryption`],
+    /// using [`WriterId::default_writer()`] for encrypted workspaces and failing
+    /// closed on [`WorkspaceSecurityMode::Unknown`].
+    pub fn from_security_mode(
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<Self> {
+        Self::from_security_mode_with_writer(workspace_id, mode, WriterId::default_writer())
+    }
+
+    /// Converts a [`WorkspaceSecurityMode`] with an explicit [`WriterId`] for encrypted namespaces.
+    pub fn from_security_mode_with_writer(
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+        writer: WriterId,
+    ) -> PortResult<Self> {
+        match mode {
+            WorkspaceSecurityMode::Plaintext => Ok(Self::Plaintext),
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+                let genesis = GenesisHash::parse_lowercase_hex(genesis_hash)?;
+                Ok(Self::Encrypted { genesis, writer })
+            }
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; access blocked",
+                    workspace_id.0
+                ),
+            )),
+        }
+    }
+
+    /// Returns `(encrypted, bucket_id, aad_domain)` for Streams remote configuration.
+    pub fn remote_security_config(&self) -> (bool, &'static str, Option<String>) {
+        match self {
+            Self::Plaintext => (false, LODY_STREAMS_BUCKET_ID, None),
+            Self::Encrypted { genesis, .. } => (
+                true,
+                LODY_E2EE_STREAMS_BUCKET_ID,
+                Some(format!("lody-e2ee:{}", genesis.to_hex())),
+            ),
+        }
+    }
+
+    /// Converts this verified policy into a [`NamespaceConfig`], guaranteeing
+    /// `Plaintext` has `writer: None` and `Encrypted` has `writer: Some(...)`.
+    pub fn into_namespace_config(self, remote_id: Option<String>) -> NamespaceConfig {
+        match self {
+            Self::Plaintext => NamespaceConfig {
+                encryption: EncryptionPolicy::Plaintext,
+                writer: None,
+                remote_id,
+                ..NamespaceConfig::default()
+            },
+            Self::Encrypted { genesis: _, writer } => NamespaceConfig {
+                encryption: EncryptionPolicy::Encrypted,
+                writer: Some(writer.into_string()),
+                remote_id,
+                ..NamespaceConfig::default()
+            },
+        }
+    }
+}
+
 /// Cloud RPC transport port for user-authenticated E2EE Convex endpoints.
 #[async_trait]
 pub trait E2eeCloudRpcPort: Send + Sync {
-    async fn call_convex(
-        &self,
-        kind: &str,
-        path: &str,
-        workspace_id: Option<&str>,
-        args: Value,
-    ) -> PortResult<Value>;
+    async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value>;
 }
 
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
@@ -382,5 +498,32 @@ mod tests {
             .await
             .expect_err("seal on encrypted workspace must fail");
         assert_eq!(io_err.kind, PortErrorKind::CapabilityUnavailable);
+    }
+
+    #[test]
+    fn verified_namespace_encryption_rejects_unknown_and_enforces_writer_invariant() {
+        let ws = WorkspaceId("ws-enc-inv".to_string());
+        let unknown =
+            VerifiedNamespaceEncryption::from_security_mode(&ws, &WorkspaceSecurityMode::Unknown)
+                .expect_err("Unknown must never construct VerifiedNamespaceEncryption");
+        assert_eq!(unknown.kind, PortErrorKind::Forbidden);
+
+        let plain_cfg =
+            VerifiedNamespaceEncryption::from_security_mode(&ws, &WorkspaceSecurityMode::Plaintext)
+                .expect("plaintext")
+                .into_namespace_config(None);
+        assert_eq!(plain_cfg.encryption, EncryptionPolicy::Plaintext);
+        assert_eq!(plain_cfg.writer, None);
+
+        let enc_cfg = VerifiedNamespaceEncryption::from_security_mode(
+            &ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "a".repeat(64),
+            },
+        )
+        .expect("encrypted")
+        .into_namespace_config(Some("origin".to_string()));
+        assert_eq!(enc_cfg.encryption, EncryptionPolicy::Encrypted);
+        assert_eq!(enc_cfg.writer.as_deref(), Some("default"));
     }
 }

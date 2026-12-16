@@ -28,6 +28,7 @@ use serde_json::Value;
 use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
 use crate::error::map_client_err;
+use crate::port::{ConnectivityMode, WorkspaceRolePolicy};
 use crate::rooms::{
     json_from_wire_value, machine_flock_id, session_doc_id, wire_patch_from_ops,
     wire_path_from_segments, wire_value_from_json,
@@ -121,7 +122,12 @@ pub(super) fn encode_result<T: Serialize>(method: &str, value: T) -> PortResult<
 }
 
 pub(super) fn require_writable(runtime: &LodyClientRuntime) -> PortResult<()> {
-    if runtime.read_only_offline() {
+    if runtime.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+        || matches!(
+            runtime.connectivity_mode(),
+            ConnectivityMode::OfflineLocalOnly
+        )
+    {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "workspace_read_only",

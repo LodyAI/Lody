@@ -7,7 +7,7 @@ use super::custody_state::{
     PersistedLinkSecret, PersistedPendingJoin, load_link_secrets, load_pending_joins,
     save_link_secrets, save_pending_joins,
 };
-use super::pins::is_valid_genesis_hash;
+use super::pins::VerifiedPinProof;
 use super::projection::{format_safety_number_from_bytes, safety_number_from_hex};
 use super::s5_ops::{StoredLinkSecret, decode_s5, encode_s5, random_bytes};
 use super::s5_recovery::{
@@ -15,9 +15,11 @@ use super::s5_recovery::{
     try_install_custody_from_mailbox,
 };
 use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use hmac::{KeyInit as HmacKeyInit, Mac};
+use lody_core::GenesisHash;
 use lody_core::e2ee::machine_sharing::{
     MACHINE_SHARING_V4_DOMAIN, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
     MachineSharingScope, open_machine_sharing_frame_v1, seal_machine_sharing_frame_v1_with_nonce,
@@ -211,7 +213,7 @@ fn decode_v2_member_key_package(raw: &str) -> PortResult<DecodedMemberKeyPackage
             )
         })?;
 
-    if !is_valid_genesis_hash(cred_hash_hex) {
+    if GenesisHash::parse_lowercase_hex(cred_hash_hex).is_err() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "keyPackage credentialHash must be 64 lowercase hex chars",
@@ -424,15 +426,10 @@ pub(super) async fn try_claim_and_unlock_pending_join(
         .as_deref()
         .unwrap_or(&pending.request_id_hex);
     let claim_reply = cloud
-        .call_convex(
-            "query",
-            "e2eeMembers:claim",
-            Some(&ws.0),
-            json!({
-                "workspaceId": ws.0,
-                "requestId": claim_req_id,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersClaim {
+            workspace_id: ws.0.clone(),
+            request_id: claim_req_id.to_string(),
+        })
         .await?;
     let claim_state = claim_reply["state"].as_str().unwrap_or("");
     if let Some(claim_ws) = claim_reply.get("workspaceId").and_then(Value::as_str)
@@ -595,26 +592,21 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         obj.insert("signature".to_string(), Value::String(offer_sig_hex));
     }
 
-    let mut conv_args = json!({
-        "workspaceId": p.workspace_id,
-        "credential": mat.credential_hex.as_str(),
-        "offer": offer_wire,
-    });
-    if let Some(ref email) = p.email
-        && !email.trim().is_empty()
-        && let Some(obj) = conv_args.as_object_mut()
-    {
-        obj.insert("email".to_string(), Value::String(email.trim().to_string()));
-    }
+    let email = p
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     drop(
         cloud
-            .call_convex(
-                "mutation",
-                "e2eeMembers:createInvitation",
-                Some(&p.workspace_id),
-                conv_args,
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersCreateInvitation {
+                workspace_id: p.workspace_id.clone(),
+                credential: mat.credential_hex.clone(),
+                offer: offer_wire,
+                email,
+            })
             .await?,
     );
 
@@ -720,23 +712,13 @@ async fn submit_and_finalize_pending_join(
     offer_genesis_rec_hex: Option<&str>,
     mut pending_rec: PersistedPendingJoin,
 ) -> PortResult<Value> {
-    let mut submit_args = json!({
-        "token": pending_rec.token,
-        "keyPackageHex": pending_rec.key_package_json,
-    });
-    if let Some(ref mac) = pending_rec.request_mac
-        && let Some(obj) = submit_args.as_object_mut()
-    {
-        obj.insert("requestMac".to_string(), Value::String(mac.clone()));
-    }
-
     let submitted = cloud
-        .call_convex(
-            "mutation",
-            "e2eeMembers:submit",
-            Some(&pending_rec.workspace_id),
-            submit_args,
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersSubmit {
+            workspace_id: pending_rec.workspace_id.clone(),
+            token: pending_rec.token.clone(),
+            key_package_hex: pending_rec.key_package_json.clone(),
+            request_mac: pending_rec.request_mac.clone(),
+        })
         .await?;
 
     // R33: Server reply workspaceId MUST match the offer's workspaceId before pinning!
@@ -775,12 +757,10 @@ async fn submit_and_finalize_pending_join(
     save_pending_join_for_workspace(engine, pending_rec.clone()).await?;
 
     // R33: Safe to pin Encrypted ONLY AFTER submit succeeded AND server genesis verified.
-    engine.verify_and_pin_mode(
-        ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: pending_rec.genesis_hash.clone(),
-        },
-    )?;
+    engine.commit_verified_pin(VerifiedPinProof::from_verified_invite_submit(
+        ws.clone(),
+        GenesisHash::from_bytes(genesis_bytes),
+    ))?;
 
     engine.emit_runtime_state_event(E2eeStateEvent {
         workspace_id: pending_rec.workspace_id.clone(),
@@ -844,12 +824,10 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         Some(v) if v.get("workspaceId").is_some() && v.get("genesisHash").is_some() => v,
         _ => {
             let preview = cloud
-                .call_convex(
-                    "query",
-                    "e2eeMembers:preview",
-                    p.workspace_id.as_deref(),
-                    json!({ "token": token }),
-                )
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersPreview {
+                    workspace_id: p.workspace_id.clone(),
+                    token: token.clone(),
+                })
                 .await?;
             if preview["status"].as_str() != Some("available") {
                 return Err(PortError::new(
@@ -881,13 +859,14 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         .as_str()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "offer missing genesisHash"))?
         .to_string();
-    if !is_valid_genesis_hash(&genesis_hash) {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "offer contains invalid genesisHash",
-        ));
-    }
-    let genesis_bytes = decode_hex_32(&genesis_hash, "genesisHash")?;
+    let genesis_bytes = GenesisHash::parse_lowercase_hex(&genesis_hash)
+        .map_err(|_| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "offer contains invalid genesisHash",
+            )
+        })?
+        .into_bytes();
     let ws = WorkspaceId(workspace_id.clone());
 
     // R33: Never upgrade an already-pinned Plaintext workspace via an invite link,
@@ -1118,15 +1097,10 @@ async fn s5_invite_list_pending(
     let cloud = engine.require_cloud_rpc()?;
     let mat = engine.unseal_active_device_material(&ws).await?;
     let reply = cloud
-        .call_convex(
-            "query",
-            "e2eeMembers:pending",
-            Some(&p.workspace_id),
-            json!({
-                "workspaceId": p.workspace_id,
-                "credential": mat.credential_hex.as_str(),
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersPending {
+            workspace_id: p.workspace_id.clone(),
+            credential: mat.credential_hex.clone(),
+        })
         .await?;
     let items = reply["items"]
         .as_array()
@@ -1191,16 +1165,11 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     if !p.approve {
         drop(
             cloud
-                .call_convex(
-                    "mutation",
-                    "e2eeMembers:reject",
-                    Some(&p.workspace_id),
-                    json!({
-                        "workspaceId": p.workspace_id,
-                        "credential": mat.credential_hex.as_str(),
-                        "requestId": p.request_id,
-                    }),
-                )
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersReject {
+                    workspace_id: p.workspace_id.clone(),
+                    credential: mat.credential_hex.clone(),
+                    request_id: p.request_id.clone(),
+                })
                 .await?,
         );
         return encode_s5(
@@ -1213,16 +1182,11 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     }
 
     let req_doc = cloud
-        .call_convex(
-            "query",
-            "e2eeMembers:read",
-            Some(&p.workspace_id),
-            json!({
-                "workspaceId": p.workspace_id,
-                "credential": mat.credential_hex.as_str(),
-                "requestId": p.request_id,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersRead {
+            workspace_id: p.workspace_id.clone(),
+            credential: mat.credential_hex.clone(),
+            request_id: p.request_id.clone(),
+        })
         .await?;
     let pkg_raw = req_doc["keyPackageHex"].as_str().ok_or_else(|| {
         PortError::new(
@@ -1377,18 +1341,13 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
 
     let receipt = cloud
-        .call_convex(
-            "mutation",
-            "e2eeMailbox:put",
-            Some(&p.workspace_id),
-            json!({
-                "workspaceId": p.workspace_id,
-                "credential": mat.credential_hex.as_str(),
-                "id": mailbox_id,
-                "frameHex": hex::encode(&frame),
-                "includeReceipt": true,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
+            workspace_id: p.workspace_id.clone(),
+            credential: mat.credential_hex.clone(),
+            id: mailbox_id,
+            frame_hex: hex::encode(&frame),
+            include_receipt: true,
+        })
         .await?;
     if receipt["frameHex"] != hex::encode(&frame) {
         return Err(PortError::new(
@@ -1412,16 +1371,11 @@ async fn s5_invite_revoke(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     let cloud = engine.require_cloud_rpc()?;
     let mat = engine.unseal_active_device_material(&ws).await?;
     let reply = cloud
-        .call_convex(
-            "mutation",
-            "e2eeMembers:revoke",
-            Some(&p.workspace_id),
-            json!({
-                "workspaceId": p.workspace_id,
-                "credential": mat.credential_hex.as_str(),
-                "token": p.token,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersRevoke {
+            workspace_id: p.workspace_id.clone(),
+            credential: mat.credential_hex.clone(),
+            token: p.token.clone(),
+        })
         .await?;
     remove_persisted_link_secret(engine, &p.token).await?;
     let revoked = reply["revoked"].as_bool().unwrap_or(true);
@@ -1522,35 +1476,26 @@ async fn s5_machine_sharing_list(
         scope.validate()?;
 
         let head_res = match cloud
-            .call_convex(
-                "action",
-                "e2eeMachineSharing:readHead",
-                Some(&p.workspace_id),
-                json!({
-                    "workspaceId": p.workspace_id,
-                    "credential": mat.credential_hex.as_str(),
-                    "machineId": machine_id,
-                    "ownerMembershipId": owner_mid,
-                    "generation": generation,
-                    "includeVersion": true,
-                }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
+                workspace_id: p.workspace_id.clone(),
+                credential: mat.credential_hex.clone(),
+                machine_id: machine_id.clone(),
+                owner_membership_id: owner_mid.clone(),
+                generation: generation.clone(),
+                include_version: Some(true),
+            })
             .await
         {
             Ok(v) => Some(v),
             Err(_) => cloud
-                .call_convex(
-                    "action",
-                    "e2eeMachineSharing:readHead",
-                    Some(&p.workspace_id),
-                    json!({
-                        "workspaceId": p.workspace_id,
-                        "credential": mat.credential_hex.as_str(),
-                        "machineId": machine_id,
-                        "ownerMembershipId": owner_mid,
-                        "generation": generation,
-                    }),
-                )
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
+                    workspace_id: p.workspace_id.clone(),
+                    credential: mat.credential_hex.clone(),
+                    machine_id: machine_id.clone(),
+                    owner_membership_id: owner_mid.clone(),
+                    generation: generation.clone(),
+                    include_version: None,
+                })
                 .await
                 .ok(),
         };
@@ -1565,19 +1510,14 @@ async fn s5_machine_sharing_list(
         if !removed && revision > 0 {
             if frame_hex_opt.is_none() {
                 let ver_res = cloud
-                    .call_convex(
-                        "action",
-                        "e2eeMachineSharing:readVersion",
-                        Some(&p.workspace_id),
-                        json!({
-                            "workspaceId": p.workspace_id,
-                            "credential": mat.credential_hex.as_str(),
-                            "machineId": machine_id,
-                            "ownerMembershipId": owner_mid,
-                            "generation": generation,
-                            "revision": revision,
-                        }),
-                    )
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadVersion {
+                        workspace_id: p.workspace_id.clone(),
+                        credential: mat.credential_hex.clone(),
+                        machine_id: machine_id.clone(),
+                        owner_membership_id: owner_mid.clone(),
+                        generation: generation.clone(),
+                        revision,
+                    })
                     .await?;
                 frame_hex_opt = ver_res["frameHex"].as_str().map(ToOwned::to_owned);
             }
@@ -1704,18 +1644,14 @@ async fn s5_machine_sharing_update(
     let request_id = hex::encode(random_bytes::<16>()?);
 
     let head = cloud
-        .call_convex(
-            "action",
-            "e2eeMachineSharing:readHead",
-            Some(&p.workspace_id),
-            json!({
-                "workspaceId": p.workspace_id,
-                "credential": mat.credential_hex.as_str(),
-                "machineId": p.machine_id,
-                "ownerMembershipId": owner_membership_id,
-                "generation": generation,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
+            workspace_id: p.workspace_id.clone(),
+            credential: mat.credential_hex.clone(),
+            machine_id: p.machine_id.clone(),
+            owner_membership_id: owner_membership_id.clone(),
+            generation: generation.clone(),
+            include_version: None,
+        })
         .await
         .unwrap_or(Value::Null);
 
@@ -1821,24 +1757,19 @@ async fn s5_machine_sharing_update(
     let frame_hex = hex::encode(frame_bytes);
 
     let commit_reply = cloud
-        .call_convex(
-            "action",
-            "e2eeMachineSharing:commit",
-            Some(&p.workspace_id),
-            json!({
-                "workspaceId": p.workspace_id,
-                "credential": mat.credential_hex.as_str(),
-                "genesisHash": mat.genesis_hash,
-                "machineId": p.machine_id,
-                "ownerMembershipId": owner_membership_id,
-                "generation": generation,
-                "expectedHead": expected_head,
-                "revision": next_revision,
-                "previousDigest": previous_digest,
-                "requestId": request_id,
-                "frameHex": frame_hex,
-            }),
-        )
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingCommit {
+            workspace_id: p.workspace_id.clone(),
+            credential: mat.credential_hex.clone(),
+            genesis_hash: mat.genesis_hash.clone(),
+            machine_id: p.machine_id.clone(),
+            owner_membership_id,
+            generation,
+            expected_head,
+            revision: next_revision,
+            previous_digest,
+            request_id,
+            frame_hex,
+        })
         .await?;
 
     let status = commit_reply["status"]
@@ -1941,16 +1872,11 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
     let delivery_summary = if let Some(cloud) = engine.cloud_rpc.as_ref()
         && let Ok(mat) = engine.unseal_active_device_material(&ws).await
         && let Ok(batch) = cloud
-            .call_convex(
-                "query",
-                "e2eeMailbox:batchStatus",
-                Some(&p.workspace_id),
-                json!({
-                    "workspaceId": p.workspace_id,
-                    "credential": mat.credential_hex.as_str(),
-                    "epoch": snap.epoch,
-                }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxBatchStatus {
+                workspace_id: p.workspace_id.clone(),
+                credential: mat.credential_hex.clone(),
+                epoch: snap.epoch,
+            })
             .await
     {
         Some(E2eeMailboxDeliverySummary {
@@ -2034,14 +1960,9 @@ async fn s5_manage_action(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             let mat = engine.unseal_active_device_material(&ws).await?;
             drop(
                 cloud
-                    .call_convex(
-                        "action",
-                        "e2eeWorkspaces:deleteWorkspace",
-                        Some(&p.workspace_id),
-                        json!({
-                            "workspaceId": p.workspace_id,
-                        }),
-                    )
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDeleteWorkspace {
+                        workspace_id: p.workspace_id.clone(),
+                    })
                     .await?,
             );
             engine.unlocked_workspaces.write().remove(&ws);
@@ -2072,16 +1993,11 @@ async fn s5_member_retire(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     let cloud = engine.require_cloud_rpc()?;
     drop(
         cloud
-            .call_convex(
-                "mutation",
-                "e2eeMembers:retire",
-                Some(&p.workspace_id),
-                json!({
-                    "workspaceId": p.workspace_id,
-                    "token": p.token,
-                    "keyPackageHex": p.key_package_hex,
-                }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersRetire {
+                workspace_id: p.workspace_id.clone(),
+                token: p.token,
+                key_package_hex: p.key_package_hex,
+            })
             .await?,
     );
     let ws = WorkspaceId(p.workspace_id.clone());

@@ -1,3 +1,10 @@
+//! Production Convex control/E2EE backend adapter and JWT broker for mobile FFI.
+//!
+//! Hard invariants (`apps/cli-rs/AGENTS.md`):
+//! - JWT exchange never falls back to raw Better Auth tokens on `401`/`404` (`401` clears cache & retries once).
+//! - Streams bearer tokens never equal 32B raw device credentials; typed origin newtypes prevent URL mix-ups.
+//! - `DeviceCredentialResolver` callbacks must never `await` internal `E2eeRuntime` locks (deadlock-free order).
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -6,12 +13,14 @@ use lody_backend::{
     ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver, SecretString,
 };
 use lody_client::{
-    BlindE2eeBackendFactory, ClientHostBridge, E2eeCloudRpcPort, LoroE2eeRuntimeEngine,
+    BlindE2eeBackendFactory, ClientHostBridge, ConvexMethodKind, E2eeCloudRpcPort,
+    E2eeConvexEndpoint, LoroE2eeRuntimeEngine,
 };
 use lody_core::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
+    AuthAndAccessPort, AuthIssuerUrl, BlobStorePort, ControlApiUrl, E2eeControlPort,
+    EntitlementControlPort, LodyControlBackend, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest,
+    SessionShareRecord, SessionSharingPort, StreamsSyncUrl, StreamsTokenPort,
 };
 use lody_ports::{
     BlobUploadRequest, ClockPort, EntitlementStatus, ErrorCode, ErrorDisposition, IceServerConfig,
@@ -134,7 +143,8 @@ fn parse_jwt_refresh_deadline_ms(jwt: &str, now_ms: u64) -> u64 {
 /// - Surfaces 401, 404, and all non-2xx exchange failures explicitly (never falls back to
 ///   sending raw Better Auth credentials as Convex JWTs).
 pub(crate) struct ConvexJwtBroker {
-    profile: ServerProfile,
+    server_id: ServerId,
+    auth_issuer_url: AuthIssuerUrl,
     clock: Arc<dyn ClockPort>,
     http: reqwest::Client,
     cache: RwLock<Option<CachedConvexJwt>>,
@@ -142,10 +152,12 @@ pub(crate) struct ConvexJwtBroker {
 }
 
 impl ConvexJwtBroker {
-    pub(crate) fn new(profile: ServerProfile, clock: Arc<dyn ClockPort>) -> PortResult<Self> {
+    pub(crate) fn new(profile: &ServerProfile, clock: Arc<dyn ClockPort>) -> PortResult<Self> {
+        let auth_issuer_url = profile.auth_issuer_url()?;
         let http = build_async_http_client(&profile.network, Some(JWT_EXCHANGE_TIMEOUT))?;
         Ok(Self {
-            profile,
+            server_id: profile.server_id.clone(),
+            auth_issuer_url,
             clock,
             http,
             cache: RwLock::new(None),
@@ -211,7 +223,7 @@ impl ConvexJwtBroker {
         }
         if is_three_segment_jwt(trimmed) {
             tracing::debug!(
-                server_id = %self.profile.server_id.as_str(),
+                server_id = %self.server_id.as_str(),
                 "auth credential is already a 3-segment JWT; skipping /api/auth/convex/token exchange"
             );
             return Ok(ConvexTokenResolution {
@@ -234,13 +246,7 @@ impl ConvexJwtBroker {
             });
         }
 
-        let issuer = self
-            .profile
-            .discovery
-            .auth_issuer_url
-            .trim()
-            .trim_end_matches('/');
-        let url = format!("{issuer}/api/auth/convex/token");
+        let url = self.auth_issuer_url.convex_token_exchange_url();
         let resp = self
             .http
             .get(&url)
@@ -384,6 +390,8 @@ pub(crate) struct MobileConvexControlBackend {
 
 struct MobileConvexBackendState {
     profile: ServerProfile,
+    control_api_url: ControlApiUrl,
+    streams_sync_url: Option<StreamsSyncUrl>,
     host_bridge: Arc<dyn ClientHostBridge>,
     clock: Arc<dyn ClockPort>,
     read_only_offline: bool,
@@ -402,14 +410,18 @@ impl MobileConvexBackendState {
         read_only_offline: bool,
         fallback_user_id: Option<UserId>,
     ) -> PortResult<Self> {
+        let control_api_url = profile.control_api_url()?;
+        let streams_sync_url = profile.typed_streams_sync_url()?;
         let scm_provider_kind = if profile.server_id.is_official_cloud() {
             ScmProviderKind::GitHubCloud
         } else {
             ScmProviderKind::GenericGit
         };
-        let jwt_broker = Arc::new(ConvexJwtBroker::new(profile.clone(), Arc::clone(&clock))?);
+        let jwt_broker = Arc::new(ConvexJwtBroker::new(&profile, Arc::clone(&clock))?);
         Ok(Self {
             profile,
+            control_api_url,
+            streams_sync_url,
             host_bridge,
             clock,
             read_only_offline,
@@ -561,7 +573,7 @@ impl LodyControlBackend for MobileConvexControlBackend {
 
     fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
         (self.inner.profile.supports(PlatformCapability::CloudSync)
-            && self.inner.profile.discovery.streams_sync_url.is_some())
+            && self.inner.streams_sync_url.is_some())
         .then_some(self as &dyn E2eeControlPort)
     }
 
@@ -718,12 +730,10 @@ impl E2eeControlPort for MobileConvexControlBackend {
         // Mobile authenticates Convex with a bearer JWT. Only a CLI session
         // may supply cliToken in the request body.
         let response = self
-            .call_convex(
-                "action",
-                "e2eeContent:contentStreamsToken",
-                Some(&workspace_id.0),
-                serde_json::json!({"workspaceId":workspace_id.0,"credential":credential}),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeContentStreamsToken {
+                workspace_id: workspace_id.0.clone(),
+                credential: zeroize::Zeroizing::new(credential.to_string()),
+            })
             .await?;
         let invalid =
             || PortError::new(PortErrorKind::Forbidden, "invalid encrypted content grant");
@@ -933,40 +943,11 @@ struct ConvexRpcEnvelope {
     error_data: Option<Value>,
 }
 
-fn build_convex_rpc_url(profile: &ServerProfile, kind: &str) -> PortResult<String> {
-    let base = profile
-        .discovery
-        .control_api_url
-        .trim()
-        .trim_end_matches('/');
-    if base.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "server profile missing control_api_url",
-        ));
-    }
-    let endpoint = match kind {
-        "query" => "query",
-        "mutation" => "mutation",
-        "action" => "action",
-        other => {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("unsupported convex rpc kind '{other}'"),
-            ));
-        }
-    };
-    if let Ok(mut parsed) = reqwest::Url::parse(base) {
-        let path = parsed.path().trim_end_matches('/');
-        let next_path = if path == "/api" || path.ends_with("/api") {
-            format!("{path}/{endpoint}")
-        } else {
-            format!("{path}/api/{endpoint}")
-        };
-        parsed.set_path(&next_path);
-        return Ok(parsed.to_string());
-    }
-    Ok(format!("{base}/api/{endpoint}"))
+fn build_convex_rpc_url(
+    control_api_url: &ControlApiUrl,
+    kind: ConvexMethodKind,
+) -> PortResult<String> {
+    control_api_url.convex_rpc_url(kind.as_str())
 }
 
 fn classify_convex_envelope_error(
@@ -1042,20 +1023,17 @@ fn classify_non_success_convex_response(
 
 #[async_trait]
 impl E2eeCloudRpcPort for MobileConvexControlBackend {
-    async fn call_convex(
-        &self,
-        kind: &str,
-        path: &str,
-        _workspace_id: Option<&str>,
-        args: Value,
-    ) -> PortResult<Value> {
+    async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+        let kind = endpoint.kind();
+        let path = endpoint.path();
         if self.inner.read_only_offline {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 format!("readOnlyOffline blocks Convex E2EE RPC {path}"),
             ));
         }
-        let rpc_url = build_convex_rpc_url(&self.inner.profile, kind)?;
+        let args = endpoint.into_args()?;
+        let rpc_url = build_convex_rpc_url(&self.inner.control_api_url, kind)?;
         let mut attempt = 0u8;
         loop {
             let raw_token = self.inner.current_token().await?;
@@ -1655,8 +1633,7 @@ mod tests {
         let bridge = Arc::new(StubBridge {
             token: RwLock::new(Some("better-auth-cred-1".to_string())),
         });
-        let broker =
-            Arc::new(ConvexJwtBroker::new(profile.clone(), clock.clone()).expect("broker"));
+        let broker = Arc::new(ConvexJwtBroker::new(&profile, clock.clone()).expect("broker"));
         let inner =
             ConvexE2eeBackend::from_profile(profile.clone(), "ws-jwt-1", None, None, clock.clone())
                 .expect("e2ee backend");

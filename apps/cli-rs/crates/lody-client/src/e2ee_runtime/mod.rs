@@ -4,6 +4,12 @@
 //! - [`recovery`]: Recovery Vault (file, password, typed Passkey PRF) and KEK rewrap
 //! - [`projection`]: single-oracle `status_snapshot()` projection, notification subkeys, `rpc-secret v2`,
 //!   `machine/agent-config`, and `${workspaceId}:dn` device notes.
+//!
+//! Hard invariants (`apps/cli-rs/AGENTS.md`):
+//! - Credential non-leakage & AAD binding: never expose 32B device credentials to Streams/`RepoClient`/logs;
+//!   KEK AAD binds `(server_id, group_id, device_id)`.
+//! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
+//! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
 
 mod binding;
 mod custody_state;
@@ -18,6 +24,7 @@ mod s5_ops;
 mod s5_recovery;
 
 pub use binding::encode_key_bundle_cbor;
+pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
 use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort, E2eeStateV2};
 use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
@@ -146,7 +153,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
     pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
-    pub(super) pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    pub(super) pins: WorkspaceModePins,
     content_remotes: RwLock<BTreeSet<WorkspaceId>>,
     pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
@@ -158,8 +165,6 @@ pub struct LoroE2eeRuntimeEngine {
     pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
     pending_member_joins: AsyncMutex<BTreeMap<String, custody_state::PersistedPendingJoin>>,
     cached_vault_state: AsyncMutex<Option<custody_state::PersistedVaultState>>,
-    pin_store_path: RwLock<Option<PathBuf>>,
-    pin_isolation: RwLock<pins::PinIsolationState>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
 }
@@ -171,7 +176,7 @@ impl std::fmt::Debug for LoroE2eeRuntimeEngine {
                 "server_id",
                 &self.control_backend.profile().server_id.as_str(),
             )
-            .field("pinned_workspaces", &self.pins.read().len())
+            .field("pinned_workspaces", &self.pins.len())
             .finish()
     }
 }
@@ -205,7 +210,7 @@ impl LoroE2eeRuntimeEngine {
             event_sink_v2: RwLock::new(None),
             runtime_event_sink: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
-            pins: RwLock::new(BTreeMap::new()),
+            pins: WorkspaceModePins::new(),
             content_remotes: RwLock::new(BTreeSet::new()),
             unlocked_workspaces: RwLock::new(BTreeSet::new()),
             workspaces: AsyncMutex::new(BTreeMap::new()),
@@ -216,8 +221,6 @@ impl LoroE2eeRuntimeEngine {
             pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
             pending_member_joins: AsyncMutex::new(BTreeMap::new()),
             cached_vault_state: AsyncMutex::new(None),
-            pin_store_path: RwLock::new(None),
-            pin_isolation: RwLock::new(pins::PinIsolationState::default()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
         }
@@ -309,10 +312,7 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) fn scoped_dir(&self) -> Option<PathBuf> {
-        self.pin_store_path
-            .read()
-            .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
+        self.pins.scoped_dir()
     }
 
     pub(super) fn check_pin_isolation(
@@ -320,11 +320,19 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         require_encrypted_store: bool,
     ) -> PortResult<()> {
-        pins::check_pin_isolation_for_workspace(
-            &self.pin_isolation,
-            workspace_id,
-            require_encrypted_store,
-        )
+        self.pins
+            .check_isolation(workspace_id, require_encrypted_store)
+    }
+
+    /// Commits a verified workspace security-mode pin using a sealed [`VerifiedPinProof`] (`R33`).
+    pub(super) fn commit_verified_pin(&self, proof: VerifiedPinProof) -> PortResult<()> {
+        self.pins
+            .commit_verified_pin(self.control_backend.profile().server_id.as_str(), proof)
+    }
+
+    /// Returns `true` when `workspace_id` has an authenticated content remote ready.
+    pub(super) fn has_content_remote(&self, workspace_id: &WorkspaceId) -> bool {
+        self.content_remotes.read().contains(workspace_id)
     }
 
     pub(super) fn kek_adapter(
@@ -411,12 +419,9 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     fn set_pin_store_dir(&self, scoped_data_dir: &Path) -> PortResult<()> {
-        pins::load_and_bind_pins(
+        self.pins.load_and_bind(
             scoped_data_dir,
             self.control_backend.profile().server_id.as_str(),
-            &self.pin_store_path,
-            &self.pins,
-            &self.pin_isolation,
         )
     }
 
@@ -426,7 +431,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
-        self.pins.read().get(workspace_id).cloned()
+        self.pins.get(workspace_id)
     }
 
     fn verify_and_pin_mode(
@@ -434,14 +439,9 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         next_mode: &WorkspaceSecurityMode,
     ) -> PortResult<()> {
-        pins::verify_and_pin_mode_persisted(
-            &self.pin_store_path,
-            self.control_backend.profile().server_id.as_str(),
-            &self.pins,
-            &self.pin_isolation,
-            workspace_id,
-            next_mode,
-        )
+        let proof =
+            VerifiedPinProof::from_host_pin_assertion(workspace_id.clone(), next_mode.clone())?;
+        self.commit_verified_pin(proof)
     }
 
     async fn seal_outbound_bytes(
