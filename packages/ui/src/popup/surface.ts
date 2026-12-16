@@ -165,6 +165,7 @@ export const surface = stylex.create({
   item: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
     gap: popup.itemGap,
     minHeight: popup.itemHeight,
@@ -332,6 +333,7 @@ export const surface = stylex.create({
   groupLabel: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
     minHeight: popup.itemHeight,
     paddingInline: popup.itemPaddingX,
@@ -366,6 +368,7 @@ export const surface = stylex.create({
   empty: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
     minHeight: { default: popup.itemHeight, ':empty': 0 },
     paddingInline: { default: popup.itemPaddingX, ':empty': 0 },
@@ -424,9 +427,8 @@ export type PopupSide = 'top' | 'bottom' | 'left' | 'right' | 'inline-start' | '
  *
  * StyleX cannot express `[data-starting-style]`, so both ends of the transition
  * are read off Base UI's transition status in JS and the hidden one is a class
- * of its own. A list only ever opens below its trigger, so `popupHidden` alone
- * covers it; a menu flips to stay on screen and a submenu opens beside its row,
- * so the direction is chosen from the side rather than assumed.
+ * of its own. A Combobox or menu flips to stay on screen and a submenu opens
+ * beside its row, so the direction is chosen from the side rather than assumed.
  */
 export function hiddenSurfaceForSide(side: PopupSide | 'none' | undefined) {
   if (side === 'top') return surface.popupHiddenAbove;
