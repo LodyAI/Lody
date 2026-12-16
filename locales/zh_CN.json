@@ -5419,6 +5419,7 @@
   "machinePairing.cancelFailed": "无法取消此连接请求",
   "machinePairing.cancelled": "此连接请求已取消。",
   "machinePairing.claimed": "机器正在登录",
+  "machinePairing.claimedSlowHint": "等待时间过长？请检查远端机器的终端输出，或直接运行 `lody daemon restart` 重试（无需重新安装）。",
   "machinePairing.cliOptionDescription": "在要连接的机器上运行此命令。",
   "machinePairing.cliOptionTitle": "命令行",
   "machinePairing.commandCopied": "命令已复制",

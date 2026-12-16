@@ -5417,6 +5417,7 @@
   "machinePairing.cancelFailed": "無法取消此連線要求",
   "machinePairing.cancelled": "此連線要求已取消。",
   "machinePairing.claimed": "機器正在登入",
+  "machinePairing.claimedSlowHint": "等待時間過長？請檢查遠端機器的終端輸出，或直接執行 `lody daemon restart` 重試（無需重新安裝）。",
   "machinePairing.cliOptionDescription": "在要連線的機器上執行此指令。",
   "machinePairing.cliOptionTitle": "命令列",
   "machinePairing.commandCopied": "已複製指令",

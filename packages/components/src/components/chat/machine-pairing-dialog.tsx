@@ -51,6 +51,7 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const LODY_DESKTOP_DOWNLOAD_URL = 'https://lody.ai/download';
+const CLAIMED_SLOW_THRESHOLD_MS = 45_000;
 
 export type PairingMethod = 'cli' | 'desktop' | 'cloud';
 
@@ -116,6 +117,9 @@ const styles = stylex.create({
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
+  },
+  slowHint: {
+    maxWidth: '26rem',
   },
 
   /* The method strip and the one panel under it */
@@ -281,6 +285,10 @@ export function MachinePairingDialog({
   const [commandPlatform, setCommandPlatform] = useState<'unix' | 'windows'>('unix');
   const activeCommand = commandPlatform === 'windows' && windowsCommand ? windowsCommand : command;
   const [now, setNow] = useState(() => getServerNow());
+  const [claimedSince, setClaimedSince] = useState<{
+    requestId: string | null;
+    at: number;
+  } | null>(null);
   const [cloudProvisioning, setCloudProvisioning] = useState(false);
   const [cloudRemoving, setCloudRemoving] = useState(false);
   const [cloudProvisionError, setCloudProvisionError] = useState<string | null>(null);
@@ -353,9 +361,26 @@ export function MachinePairingDialog({
     return () => window.clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (!open || status !== 'claimed') {
+      setClaimedSince(null);
+      return;
+    }
+    setClaimedSince((previous) =>
+      previous && previous.requestId === requestId ? previous : { requestId, at: getServerNow() }
+    );
+  }, [open, requestId, status]);
+
   const remainingLabel = useMemo(
     () => (expiresAt ? formatRemainingTime(expiresAt - now) : null),
     [expiresAt, now]
+  );
+
+  const claimedSlow = Boolean(
+    status === 'claimed' &&
+    claimedSince &&
+    claimedSince.requestId === requestId &&
+    now - claimedSince.at >= CLAIMED_SLOW_THRESHOLD_MS
   );
 
   const copyCommand = async () => {
@@ -381,6 +406,13 @@ export function MachinePairingDialog({
         )
       );
     }
+  };
+
+  const retryFromClaimed = () => {
+    if (requestId) {
+      void onCancelRequest().catch(() => {});
+    }
+    onRetry();
   };
 
   const downloadDesktop = () => {
@@ -756,6 +788,17 @@ export function MachinePairingDialog({
                   {...stylex.props(styles.spinnerMuted)}
                   aria-hidden="true"
                 />
+                {claimedSlow ? (
+                  <p
+                    {...stylex.props(styles.caption, styles.slowHint)}
+                    data-testid="machine-pairing-claimed-slow-hint"
+                  >
+                    {t(
+                      'machinePairing.claimedSlowHint',
+                      'Taking longer than expected? Check the terminal on the remote machine, or run `lody daemon restart` to retry without reinstalling.'
+                    )}
+                  </p>
+                ) : null}
               </div>
             ) : (
               <Tabs.Root
@@ -820,6 +863,11 @@ export function MachinePairingDialog({
                 <Button variant="ghost" onClick={() => void cancel()}>
                   {t('machinePairing.cancelRequest', 'Cancel connection request')}
                 </Button>
+                {claimedSlow ? (
+                  <Button variant="secondary" onClick={retryFromClaimed}>
+                    {t('machinePairing.createNew', 'Create a new request')}
+                  </Button>
+                ) : null}
               </Dialog.Footer>
             ) : null}
           </>

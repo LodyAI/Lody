@@ -721,6 +721,30 @@ describe('Add machine flow shared by Settings and the new-chat machine menu', ()
     expect(document.body.textContent).toContain('lody_pair_req-1');
   });
 
+  it('shows recovery guidance and a quick retry action when claimed pairing stalls', async () => {
+    await render();
+    await act(async () => settingsAddMachine().click());
+    server.set('req-1', { status: 'claimed' });
+    await render();
+    expect(document.body.textContent).toContain('Machine is signing in');
+    expect(document.querySelector('[data-testid="machine-pairing-claimed-slow-hint"]')).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(45_000);
+    });
+    const slowHint = document.querySelector('[data-testid="machine-pairing-claimed-slow-hint"]');
+    expect(slowHint?.textContent).toContain('lody daemon restart');
+
+    const createNew = [...document.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Create a new request'
+    );
+    expect(createNew).toBeDefined();
+    await act(async () => createNew?.click());
+    expect(server.get('req-1')).toEqual({ status: 'cancelled' });
+    expect(createdIds()).toEqual(['req-1', 'req-2']);
+    expect(document.body.textContent).toContain('lody_pair_req-2');
+  });
+
   it('shows Add machine disabled with the reason on a local-only build', async () => {
     await render({ platform: platformWith(LOCAL_PLATFORM_CAPABILITIES) });
     expect(settingsAddMachine().disabled).toBe(true);

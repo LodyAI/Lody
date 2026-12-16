@@ -5185,6 +5185,7 @@
   "machinePairing.cancelFailed": "このリクエストをキャンセルできませんでした",
   "machinePairing.cancelled": "この接続リクエストはキャンセルされました。",
   "machinePairing.claimed": "マシンがサインイン中",
+  "machinePairing.claimedSlowHint": "予想より時間がかかっていますか？リモートマシンのターミナルを確認するか、再インストールせずに `lody daemon restart` を実行して再試行してください。",
   "machinePairing.cliOptionDescription": "接続したいマシンでこのコマンドを実行してください。",
   "machinePairing.cliOptionTitle": "コマンドライン",
   "machinePairing.commandCopied": "コマンドをコピーしました",

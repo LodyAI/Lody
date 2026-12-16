@@ -5420,6 +5420,7 @@
   "machinePairing.cancelFailed": "Could not cancel this request",
   "machinePairing.cancelled": "This connection request was cancelled.",
   "machinePairing.claimed": "Machine is signing in",
+  "machinePairing.claimedSlowHint": "Taking longer than expected? Check the terminal on the remote machine, or run `lody daemon restart` to retry without reinstalling.",
   "machinePairing.cliOptionDescription": "Run this command on the machine you want to connect.",
   "machinePairing.cliOptionTitle": "Command line",
   "machinePairing.commandCopied": "Command copied",

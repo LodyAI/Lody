@@ -5186,6 +5186,7 @@
   "machinePairing.cancelFailed": "No se pudo cancelar esta solicitud",
   "machinePairing.cancelled": "Se canceló esta solicitud de conexión.",
   "machinePairing.claimed": "La máquina está iniciando sesión",
+  "machinePairing.claimedSlowHint": "¿Tarda más de lo esperado? Revisa la terminal en la máquina remota o ejecuta `lody daemon restart` para reintentar sin reinstalar.",
   "machinePairing.cliOptionDescription": "Ejecuta este comando en la máquina que deseas conectar.",
   "machinePairing.cliOptionTitle": "Línea de comandos",
   "machinePairing.commandCopied": "Comando copiado",

@@ -1530,3 +1530,42 @@ it.each(['corrupt', 'incompatible'] as const)(
     }
   }
 );
+
+it('starts queued workspaces beyond the concurrency cap while an earlier workspace is still pending', async () => {
+  const harness = createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))));
+  const fleet = harness.fleet as unknown as {
+    applyWorkspaceList(next: unknown[]): Promise<void>;
+    startWorkspace(workspace: { id: string }): Promise<void>;
+    stopped: boolean;
+  };
+  let releaseFirst!: () => void;
+  const firstBlocked = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let notifyFifthStarted!: () => void;
+  const fifthStarted = new Promise<void>((resolve) => {
+    notifyFifthStarted = resolve;
+  });
+  const started: string[] = [];
+  fleet.startWorkspace = async (workspace) => {
+    started.push(workspace.id);
+    if (workspace.id === 'ws-1') {
+      await firstBlocked;
+    }
+    if (workspace.id === 'ws-5') {
+      notifyFifthStarted();
+    }
+  };
+  const workspaces = ['ws-1', 'ws-2', 'ws-3', 'ws-4', 'ws-5'].map((id) => ({
+    id,
+    name: id,
+    slug: id,
+    role: 'owner',
+  }));
+  const apply = fleet.applyWorkspaceList(workspaces);
+  await fifthStarted;
+  expect(started).toEqual(['ws-1', 'ws-2', 'ws-3', 'ws-4', 'ws-5']);
+  releaseFirst();
+  await apply;
+  fleet.stopped = true;
+});

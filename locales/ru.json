@@ -5188,6 +5188,7 @@
   "machinePairing.cancelFailed": "Не удалось отменить этот запрос",
   "machinePairing.cancelled": "Этот запрос на подключение был отменён.",
   "machinePairing.claimed": "Выполняется вход на машине",
+  "machinePairing.claimedSlowHint": "Занимает больше времени, чем ожидалось? Проверьте терминал на удалённой машине или выполните `lody daemon restart`, чтобы повторить попытку без переустановки.",
   "machinePairing.cliOptionDescription": "Выполните эту команду на машине, которую хотите подключить.",
   "machinePairing.cliOptionTitle": "Командная строка",
   "machinePairing.commandCopied": "Команда скопирована",
