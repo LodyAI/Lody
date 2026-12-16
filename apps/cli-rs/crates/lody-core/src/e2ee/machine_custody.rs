@@ -786,8 +786,10 @@ fn decode_windows_credential_blob(
         return Err(corrupt());
     }
     let units: Zeroizing<Vec<u16>> = Zeroizing::new(
-        blob.chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        blob.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect(),
     );
     String::from_utf16(&units)
