@@ -21,7 +21,34 @@ const platform = process.env.VITE_LODY_PLATFORM?.trim() === 'cloud' ? 'cloud' : 
 const electronMode = platform === 'cloud' ? process.env.LODY_ENV || 'production' : 'oss'
 const cachePath = path.join(electronDir, '.cache', 'e2e-build-stamp.json')
 
+if (
+  platform === 'cloud' &&
+  (process.env.LODY_E2E_SELFHOST_URL !== undefined ||
+    !['VITE_CONVEX_DEPLOY_URL', 'VITE_CONVEX_SITE_URL', 'VITE_SITE_URL', 'VITE_SERVER_URL'].some(
+      (key) => key in process.env
+    ))
+) {
+  const origin = 'http://127.0.0.1:18443'
+  const nightly = process.env.LODY_RELEASE_CHANNEL === 'nightly'
+  Object.assign(process.env, {
+    VITE_CONVEX_DEPLOY_URL: origin,
+    VITE_CONVEX_SITE_URL: origin,
+    VITE_SERVER_URL: origin,
+    VITE_SITE_URL: origin,
+    VITE_LORO_STREAMS_BASE_URL: origin,
+    VITE_SESSION_SHARE_ORIGIN: origin,
+    VITE_ELECTRON_UPDATE_URL: `${origin}/${electronMode}${nightly ? '/nightly' : ''}`,
+    VITE_ELECTRON_UPDATE_CHANNEL: nightly
+      ? 'nightly'
+      : electronMode === 'staging'
+        ? 'next'
+        : 'latest',
+    VITE_LORO_STREAMS_WS_ENABLED: process.env.VITE_LORO_STREAMS_WS_ENABLED ?? '1'
+  })
+}
+
 const IGNORED_DIRS = new Set([
+  '.git',
   'node_modules',
   'dist',
   'dist-dev',
@@ -49,43 +76,32 @@ function isIgnoredFile(name, includeMarkdown) {
 function hashTree(paths, extra = '', { includeMarkdown = false } = {}) {
   const hash = createHash('sha256')
   hash.update(extra)
-  const files = []
+  function addFile(file) {
+    const bytes = fs.readFileSync(file)
+    hash.update(path.relative(ossRoot, file)).update(`\0${bytes.length}\0`).update(bytes)
+  }
 
   function walk(target) {
-    if (!fs.existsSync(target)) return
-    const stat = fs.statSync(target)
-    if (stat.isFile()) {
-      files.push([path.relative(ossRoot, target), stat.size, Math.trunc(stat.mtimeMs)])
-      return
-    }
-    if (!stat.isDirectory()) return
-    for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
-      const fullPath = path.join(target, entry.name)
+    const entries = fs.readdirSync(target, { withFileTypes: true })
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const file = path.join(target, entry.name)
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue
-        walk(fullPath)
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
-        if (isIgnoredFile(entry.name, includeMarkdown)) continue
-        try {
-          const fileStat = fs.statSync(fullPath)
-          if (fileStat.isFile()) {
-            files.push([
-              path.relative(ossRoot, fullPath),
-              fileStat.size,
-              Math.trunc(fileStat.mtimeMs)
-            ])
-          }
-        } catch {
-          // Broken symlink; ignore.
-        }
+        if (!IGNORED_DIRS.has(entry.name)) walk(file)
+      } else if (
+        !isIgnoredFile(entry.name, includeMarkdown) &&
+        (entry.isFile() ||
+          (entry.isSymbolicLink() && fs.statSync(file, { throwIfNoEntry: false })?.isFile()))
+      ) {
+        addFile(file)
       }
     }
   }
 
-  for (const target of paths) walk(target)
-  files.sort((a, b) => a[0].localeCompare(b[0]))
-  for (const [rel, size, mtime] of files) {
-    hash.update(`${rel}:${size}:${mtime}\n`)
+  for (const target of paths) {
+    const stat = fs.statSync(target, { throwIfNoEntry: false })
+    if (stat?.isFile()) addFile(target)
+    else if (stat?.isDirectory()) walk(target)
   }
   return hash.digest('hex')
 }
@@ -136,11 +152,13 @@ function withMinHeapBudget(env, minMb) {
 }
 
 const startedAt = Date.now()
-const cache = readCache()
-const nextCache = { ...cache }
+const previous = readCache()
+const cache = previous.platform === platform ? previous : {}
+const nextCache = { ...cache, platform }
 const timings = []
 
 const workspaceManifestInputs = [
+  fileURLToPath(import.meta.url),
   path.join(ossRoot, 'package.json'),
   path.join(ossRoot, 'pnpm-workspace.yaml'),
   path.join(ossRoot, 'pnpm-lock.yaml'),
@@ -348,6 +366,11 @@ const needMainPreload = force || !mainPreloadReady || cache.mainPreload !== main
 const skipRendererForDevServer = Boolean(process.env.LODY_E2E_RENDERER_URL?.trim())
 const needRenderer =
   !skipRendererForDevServer && (force || !rendererReady || cache.renderer !== rendererStamp)
+
+if (needCli) delete nextCache.cli
+if (needMainPreload) delete nextCache.mainPreload
+if (needRenderer) delete nextCache.renderer
+if (needCli || needMainPreload || needRenderer) writeCache(nextCache)
 
 const tasks = []
 

@@ -812,7 +812,8 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
   const ts = require('typescript')
   const shared = await import('@lody/shared/electron-ipc')
   const policy = await import('../../preload/ipc-invoke-policy.ts')
-  for (const [contextIsolated, nativeEnabled] of [
+  for (const [contextIsolated, nativeEnabled, cloud = false] of [
+    [true, false, true],
     [true, false],
     [true, true],
     [false, false],
@@ -840,13 +841,19 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     const load = async (file, deps) => {
       const exports = {}
       runInNewContext(
-        ts.transpileModule(await readFile(new URL(file, import.meta.url), 'utf8'), {
-          compilerOptions: {
-            target: ts.ScriptTarget.ES2022,
-            module: ts.ModuleKind.CommonJS,
-            esModuleInterop: true
+        ts.transpileModule(
+          (await readFile(new URL(file, import.meta.url), 'utf8')).replaceAll(
+            'import.meta.env.VITE_LODY_PLATFORM',
+            JSON.stringify(cloud ? 'cloud' : 'local')
+          ),
+          {
+            compilerOptions: {
+              target: ts.ScriptTarget.ES2022,
+              module: ts.ModuleKind.CommonJS,
+              esModuleInterop: true
+            }
           }
-        }).outputText,
+        ).outputText,
         {
           exports,
           window: exposed,
@@ -857,7 +864,11 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
             arch: 'arm64',
             versions: {},
             env: { SYNTHETIC_SECRET: 'must-stay-in-preload' },
-            argv: nativeEnabled ? [shared.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [],
+            argv: [
+              ...(nativeEnabled ? [shared.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : []),
+              '--lody-cloud-endpoints=' +
+                encodeURIComponent(JSON.stringify({ VITE_SERVER_URL: 'https://localhost:4040' }))
+            ],
             getSystemVersion: () => 'synthetic'
           },
           require: (id) => {
@@ -888,6 +899,10 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
       './boot-profiler': {},
       '@lody/shared/electron-ipc': shared
     })
+    assert.equal(
+      exposed.__LODY_CLOUD_ENDPOINTS__?.VITE_SERVER_URL,
+      cloud ? 'https://localhost:4040' : undefined
+    )
     assert.equal(exposed.electron, undefined)
     assert.equal(exposed.process, undefined)
     assert.equal(exposed.__LODY_ELECTRON__, true)

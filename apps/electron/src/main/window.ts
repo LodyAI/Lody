@@ -37,7 +37,7 @@ import { createRendererProcessGoneHandling } from './renderer-process-gone'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
-import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
+import { isLocalPlatform, desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
 import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   E2EE_CLIENT_LOSS_PROBE,
@@ -62,6 +62,8 @@ import {
   type ReloadTarget,
   type RecoveryContext
 } from './renderer-recovery'
+
+declare const __LODY_CLOUD_ENDPOINTS__: Readonly<Record<string, string>>
 
 let productWindowIcon = ''
 
@@ -422,6 +424,11 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       // language detection does not mistake the available .pak for user intent.
       additionalArguments: [
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
+        ...(isLocalPlatform()
+          ? []
+          : [
+              `--lody-cloud-endpoints=${encodeURIComponent(JSON.stringify(__LODY_CLOUD_ENDPOINTS__))}`
+            ]),
         // Preload admits the probe channels only when main registered them.
         ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
         ...(nativeWorkspaceMetaEnabled ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
