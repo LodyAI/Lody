@@ -396,9 +396,6 @@ test(
           return { raw, parsed, replyEntry: res.replyEntry, fullHistory: res.fullHistory };
         };
 
-        // -------------------------------------------------------------------
-        // 1. Cross-machine lody_session_create (Machine A -> Machine B) with PNG + file
-        // -------------------------------------------------------------------
         const createImgBytes = Buffer.concat([
           VALID_1X1_PNG,
           Buffer.from('PNG-CREATE-' + createFileCanary, 'utf8'),
@@ -465,7 +462,6 @@ test(
         assert.equal(createInspect.fileDigests?.[0]?.byteLen, createFileBytes.length);
         assert.equal(createInspect.fileDigests?.[0]?.sha256, sha256Hex(createFileBytes));
 
-        // Independent E2EE receiver decrypts session stream & both create attachments from relay
         const indCreateHistory = await journeyDeps.waitFor(
           async () => {
             const hist = await readEncryptedSessionHistoryIndependent(rig, remoteSid);
@@ -505,9 +501,6 @@ test(
           label: 'cross-machine create file',
         });
 
-        // -------------------------------------------------------------------
-        // 2. Cross-machine lody_session_chat with JPEG + file + byte verification
-        // -------------------------------------------------------------------
         const chatImgBytes = Buffer.concat([
           VALID_1X1_JPEG_HEADER,
           Buffer.from('JPEG-CHAT-' + chatFileCanary, 'utf8'),
@@ -586,9 +579,6 @@ test(
           label: 'cross-machine chat file',
         });
 
-        // -------------------------------------------------------------------
-        // 3. Cross-machine lody_upload (kind=images and kind=files on Machine B)
-        // -------------------------------------------------------------------
         const upImgBytes = Buffer.concat([
           VALID_1X1_PNG,
           Buffer.from('PNG-UPLOAD-' + uploadFileCanary, 'utf8'),
@@ -672,9 +662,6 @@ test(
           label: 'cross-machine lody_upload file',
         });
 
-        // -------------------------------------------------------------------
-        // 4. Cross-machine queuing (deliveryMode=queue) with image/file + list + withdraw
-        // -------------------------------------------------------------------
         const holdDir = join(rig.sandbox.root, 'queue-hold');
         mkdirSync(holdDir, { recursive: true });
         const holdOpId = `op-q-hold-${rig.rng.hex(4)}`;
@@ -727,7 +714,6 @@ test(
         const q2TurnId = q2Target.userTurnId as string;
         assert.ok(q2TurnId);
 
-        // Verify lody_session_queue(list) reports both queued items
         const qListed = await journeyDeps.waitFor(
           async () => {
             const res = await callCtrlMcp('lody_session_queue', {
@@ -746,7 +732,6 @@ test(
         assert.equal(q1Listed?.own, true);
         assert.equal(q1Listed?.sender?.sessionId, ctrlSid);
 
-        // Verify lody_session_status_many shows busy + queuedTurnCount >= 2
         const stWhileHeld = await callCtrlMcp('lody_session_status_many', {
           sessionIds: [remoteSid],
         });
@@ -754,7 +739,6 @@ test(
         assert.equal(remoteStatus?.execution?.executionState, 'busy');
         assert.ok((remoteStatus?.execution?.queuedTurnCount ?? 0) >= 2);
 
-        // Withdraw q2 via signed E2EE RPC `session/withdraw-input` on Machine B before releasing HOLD
         const withdrawRpc = await sendEncryptedRpc(
           rig,
           journeyDeps,
@@ -781,7 +765,6 @@ test(
         assert.ok(remainingIds.includes(q1TurnId));
         assert.ok(!remainingIds.includes(q2TurnId));
 
-        // Release HOLD barrier and verify q1 executes with exact decrypted attachments, q2 never executes
         await writeFile(join(holdDir, 'release'), 'go', 'utf8');
         const q1Done = await journeyDeps.waitFor(
           async () => {
@@ -830,12 +813,6 @@ test(
           label: 'queued cross-machine file',
         });
 
-        // -------------------------------------------------------------------
-        // 5. Receipts & Read State:
-        //    (a) Pause ctrl inbox so auto-delivery waits -> inspect unreadCompletedOperations ->
-        //        acknowledge via lody_session_history -> verify cleared!
-        //    (b) Unpause ctrl inbox -> fire async chat -> verify automatic inbox receipt delivery!
-        // -------------------------------------------------------------------
         const pausePatch = new Flock('ctrl-pause');
         pausePatch.set(['m', ctrlRoomId, 'queuePaused'], true);
         dpA.sendUpdate(
@@ -885,7 +862,6 @@ test(
         assert.equal(unreadEntry.status, 'succeeded');
         assert.ok(unreadEntry.assistantTurnId, 'unread entry should carry assistantTurnId');
 
-        // Full transcript read via lody_session_history acknowledges the unread operation
         const ackHist = await callCtrlMcp('lody_session_history', {
           sessionId: remoteSid,
           limit: 5,
@@ -906,7 +882,6 @@ test(
           `unreadCompletedOperations should clear after lody_session_history read, got: ${JSON.stringify(remainingUnread)}`
         );
 
-        // Unpause ctrlSid and verify automatic delegated receipt wakes ctrlSid
         const unpausePatch = new Flock('ctrl-unpause');
         unpausePatch.set(['m', ctrlRoomId, 'queuePaused'], false);
         dpA.sendUpdate(

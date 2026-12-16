@@ -8,7 +8,7 @@ import {
 } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { motion, useReducedMotion, type Variants } from 'framer-motion';

@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Check, ChevronDown, Filter } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';

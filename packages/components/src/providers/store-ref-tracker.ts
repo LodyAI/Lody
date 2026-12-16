@@ -51,6 +51,8 @@ export function createStoreRefTracker<K>(opts: {
     }
     entry.refCount = Math.max(0, entry.refCount - 1);
     if (entry.refCount === 0 && entry.timerId === null) {
+      entries.delete(key);
+      entries.set(key, entry);
       entry.timerId = setTimeout(() => {
         entries.delete(key);
         opts.onRelease(key);
@@ -141,6 +143,7 @@ export type ManagedStoreCache<K, V> = {
 export function createManagedStoreCache<K, V extends { dispose(): void }>(opts: {
   create: (key: K) => Promise<V>;
   releaseDelayMs: number;
+  idleCap?: number;
   /**
    * Called after `dispose()` on every hard release to free the resource
    * backing the store (e.g. `repo.unloadDoc(roomId)`). Failures are logged
@@ -240,6 +243,14 @@ export function createManagedStoreCache<K, V extends { dispose(): void }>(opts: 
 
   const releaseRef = (key: K): void => {
     tracker.release(key);
+    if (opts.idleCap !== undefined && Number.isFinite(opts.idleCap) && opts.idleCap >= 0) {
+      const pending = tracker.getPendingReleaseKeys();
+      const overflow = pending.length - opts.idleCap;
+      for (let i = 0; i < overflow; i += 1) {
+        const victim = pending[i];
+        if (victim !== undefined) void release(victim);
+      }
+    }
   };
 
   const releaseIfIdle = async (key: K): Promise<void> => {

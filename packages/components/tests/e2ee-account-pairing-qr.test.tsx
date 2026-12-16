@@ -257,6 +257,7 @@ describe('instant QR join and form-factor pairing', () => {
   const verifiedReview = {
     ...review,
     requestId: 'native-request',
+    requestedAt: NOW,
     workspaces: [{ workspaceId: 'w1', name: 'Synthetic team' }],
   };
   const enterCode = async (value: string) => {
@@ -346,6 +347,7 @@ describe('instant QR join and form-factor pairing', () => {
     await flush();
     expect(checked).toEqual([['request', CODE]]);
     expect(document.querySelector('[data-testid="e2ee-approval-verified"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="e2ee-approval-requested"]')).not.toBeNull();
     await press('e2ee-approval-authorize');
     await flush();
     expect(approved).toEqual([['request', ['w1']]]);

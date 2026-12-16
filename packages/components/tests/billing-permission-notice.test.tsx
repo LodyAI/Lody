@@ -107,6 +107,20 @@ describe('BillingSettingsView', () => {
       .find((text) => text === 'Free' || text === 'Plus' || text === 'Enterprise');
   }
 
+  it('shows the retained monthly price without advertising savings on the more expensive annual plan', async () => {
+    await renderView({
+      interval: 'month',
+      overview: {
+        ...freeOverview,
+        monthlyDiscount: { startsAt: 1, pending: false, standardMonthly: 1000 },
+        pricing: { ...freeOverview.pricing, monthlyAmountCents: 700 },
+      },
+    });
+    expect(container?.textContent).toContain('30% off monthly seats');
+    expect(container?.textContent).toContain('$7');
+    expect(container?.textContent).not.toContain('Save 20%');
+  });
+
   it('offers a yearly switch during the first paid month after a gift ends', async () => {
     await renderView({
       overview: {
@@ -519,7 +533,7 @@ describe('BillingSettingsView', () => {
       },
     });
 
-    expect(container?.textContent).toContain('Apply a Plus gift code');
+    expect(container?.textContent).toContain('Apply a Plus code');
     expect(container?.querySelector('#billing-redemption-code')).not.toBeNull();
   });
 
@@ -536,7 +550,7 @@ describe('BillingSettingsView', () => {
       },
     });
 
-    expect(container?.textContent).not.toContain('Apply a Plus gift code');
+    expect(container?.textContent).not.toContain('Apply a Plus code');
   });
 
   it('offers deferred billing during an active gift without claiming an immediate charge', async () => {

@@ -39,7 +39,7 @@ import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/lay
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,

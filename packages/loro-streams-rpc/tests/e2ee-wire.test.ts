@@ -14,8 +14,21 @@ import {
   E2EE_RPC_MAX_FRAME_BYTES,
   type E2eeRpcResponseBody,
 } from '../src/index';
-import { makeEncryptedRpcListener, makeEncryptedStreamsChannel } from '../src/e2ee-streams';
-import type { LoroStreamsJsonStreamClient } from '../src/rpc';
+import {
+  makeEncryptedRpcListener,
+  makeEncryptedStreamsChannel,
+  makeEncryptedStreamsEnvelopeDelivery,
+} from '../src/e2ee-streams';
+import { createLoroStreamsJsonStreamClient, type LoroStreamsJsonStreamClient } from '../src/rpc';
+import {
+  DS_WS_SUBPROTOCOL_V1_1,
+  decodeClientFrame,
+  encodeServerFrame,
+  type DsWebSocketFactory,
+  type DsWebSocketLike,
+  type WsAppendFrame,
+  type WsClientFrame,
+} from '@loro-dev/streams-client';
 import vector from './fixtures/e2ee-wire-v0.json';
 import contentV1 from '../../e2ee-core/test/content-v1-vector.json';
 import { Bytes } from '@lody/e2ee-core/protocol';
@@ -546,6 +559,423 @@ describe('content frame v1 RPC vector (formats-v1 §12)', () => {
       expect(toHex(response.requestDigest)).not.toBe(toHex(e2eeRpcDigest(requestFrame)));
     } finally {
       disposeContentKey(key);
+    }
+  });
+});
+
+describe('encrypted streams WebSocket autoCreate and delivery', () => {
+  it('skips upfront ensureJsonStream and passes autoCreate when webSocketEnabled is true, falling back on 404', async () => {
+    const runtime = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
+    try {
+      await runtime.context();
+      let ensureCalls = 0;
+      const readCalls: Array<{ stream: string; autoCreate?: unknown }> = [];
+      let attempt = 0;
+      const client = {
+        webSocketEnabled: true,
+        ensureJsonStream: async () => {
+          ensureCalls++;
+        },
+        readJsonLive: async (
+          stream: string,
+          _state: unknown,
+          _onBatch: unknown,
+          options?: { signal?: AbortSignal; autoCreate?: unknown }
+        ) => {
+          readCalls.push({ stream, autoCreate: options?.autoCreate });
+          attempt++;
+          if (attempt === 1) {
+            throw Object.assign(new Error('stream_not_found'), { status: 404 });
+          }
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+        },
+        appendJson: async () => {},
+      } as unknown as LoroStreamsJsonStreamClient;
+
+      const scope = await runtime.runPromise(Scope.make());
+      try {
+        await runtime.runPromise(
+          Scope.provide(scope)(
+            makeEncryptedRpcListener({
+              workspaceId: 'ws-1',
+              machineId: 'machine-1',
+              client,
+              receive: () => Effect.void,
+            })
+          )
+        );
+        await runtime.runPromise(
+          Scope.provide(scope)(
+            makeEncryptedStreamsChannel<{ tag: string }, string>({
+              workspaceId: 'ws-1',
+              requesterDevice: 'aa'.repeat(32),
+              client,
+              acceptResponse: async () => 'ok',
+            })
+          )
+        );
+        await runtime.runPromise(TestClock.adjust(0));
+        expect(ensureCalls).toBe(0);
+        expect(readCalls).toEqual([
+          {
+            stream: 'ws-1:e2ee-rpc:req:bWFjaGluZS0x',
+            autoCreate: { contentType: 'application/json', ttlSeconds: 86400 },
+          },
+          {
+            stream: `ws-1:e2ee-rpc:res:${'aa'.repeat(32)}`,
+            autoCreate: { contentType: 'application/json', ttlSeconds: 86400 },
+          },
+        ]);
+
+        await runtime.runPromise(TestClock.adjust(1000));
+        expect(ensureCalls).toBe(1);
+        expect(readCalls.length).toBeGreaterThanOrEqual(3);
+      } finally {
+        await runtime.runPromise(Scope.close(scope, Effect.void as never));
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('skips upfront ensureJsonStream in envelope delivery when webSocketEnabled is true and recovers on 404', async () => {
+    const ops: string[] = [];
+    let fail404Next = true;
+    const wsDelivery = makeEncryptedStreamsEnvelopeDelivery({
+      webSocketEnabled: true,
+      ensureJsonStream: async (stream) => {
+        ops.push(`ensure:${stream}`);
+      },
+      appendJson: async (stream) => {
+        ops.push(`append:${stream}`);
+        if (fail404Next) {
+          fail404Next = false;
+          throw Object.assign(new Error('stream_not_found'), { status: 404 });
+        }
+        return '1';
+      },
+      readJsonLive: async () => {},
+    });
+
+    const envelope = { id: 'ab'.repeat(16), frame: 'cd'.repeat(150) };
+    await Effect.runPromise(wsDelivery.ensure('ws-1:e2ee-rpc:res:dev'));
+    expect(ops).toEqual([]);
+
+    let admitCalls = 0;
+    await Effect.runPromise(
+      wsDelivery.deliver('ws-1:e2ee-rpc:res:dev', envelope, () => {
+        admitCalls += 1;
+      })
+    );
+    expect(admitCalls).toBe(2);
+    expect(ops).toEqual([
+      'append:ws-1:e2ee-rpc:res:dev',
+      'ensure:ws-1:e2ee-rpc:res:dev',
+      'append:ws-1:e2ee-rpc:res:dev',
+    ]);
+
+    ops.length = 0;
+    const sseDelivery = makeEncryptedStreamsEnvelopeDelivery({
+      webSocketEnabled: false,
+      ensureJsonStream: async (stream) => {
+        ops.push(`ensure:${stream}`);
+      },
+      appendJson: async (stream) => {
+        ops.push(`append:${stream}`);
+        return '1';
+      },
+      readJsonLive: async () => {},
+    });
+    await Effect.runPromise(sseDelivery.deliver('ws-1:e2ee-rpc:res:dev', envelope));
+    expect(ops).toEqual(['ensure:ws-1:e2ee-rpc:res:dev', 'append:ws-1:e2ee-rpc:res:dev']);
+  });
+
+  it('runs a full encrypted channel + listener round-trip over loro-ds-v1.1 WebSocket with autoCreate and WS APPEND', async () => {
+    const streams = new Map<string, Uint8Array[]>();
+    const subscribers = new Map<
+      string,
+      Set<{
+        socket: DsWebSocketLike;
+        alias: number;
+      }>
+    >();
+    const joinedFrames: Array<Extract<WsClientFrame, { type: 'join' }>> = [];
+    const appendFrames: WsAppendFrame[] = [];
+    const httpStreamRequests: Array<{ method: string; url: string }> = [];
+
+    const webSocketFactory: DsWebSocketFactory = () => {
+      const aliasStreams = new Map<number, string>();
+      const socket: DsWebSocketLike = {
+        protocol: DS_WS_SUBPROTOCOL_V1_1,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data) {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+          const frame = decodeClientFrame(bytes, true);
+          if (frame.type === 'auth') {
+            queueMicrotask(() => {
+              socket.onmessage?.({
+                data: encodeServerFrame(
+                  {
+                    type: 'auth_ok',
+                    reqId: frame.reqId,
+                    expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+                  },
+                  true
+                ),
+              });
+            });
+            return;
+          }
+          if (frame.type === 'join') {
+            joinedFrames.push(frame);
+            if (!streams.has(frame.stream) && frame.createIfNotFound) {
+              streams.set(frame.stream, []);
+            }
+            const rows = streams.get(frame.stream) ?? [];
+            aliasStreams.set(frame.alias, frame.stream);
+            const subs = subscribers.get(frame.stream) ?? new Set();
+            subs.add({ socket, alias: frame.alias });
+            subscribers.set(frame.stream, subs);
+            queueMicrotask(() => {
+              socket.onmessage?.({
+                data: encodeServerFrame(
+                  {
+                    type: 'join_ok',
+                    alias: frame.alias,
+                    startOffset: 0n,
+                    streamClosed: false,
+                    contentType: frame.contentType ?? 'application/json',
+                  },
+                  true
+                ),
+              });
+              for (let idx = 0; idx < rows.length; idx += 1) {
+                socket.onmessage?.({
+                  data: encodeServerFrame(
+                    {
+                      type: 'data',
+                      alias: frame.alias,
+                      nextOffset: BigInt(idx + 1),
+                      upToDate: false,
+                      streamClosed: false,
+                      checkpoint: false,
+                      messages: [rows[idx]!],
+                    },
+                    true
+                  ),
+                });
+              }
+              socket.onmessage?.({
+                data: encodeServerFrame(
+                  {
+                    type: 'ctrl',
+                    alias: frame.alias,
+                    nextOffset: BigInt(rows.length),
+                    upToDate: true,
+                    streamClosed: false,
+                  },
+                  true
+                ),
+              });
+            });
+            return;
+          }
+          if (frame.type === 'append') {
+            appendFrames.push(frame);
+            const targetStream = frame.stream ?? '';
+            const rows = streams.get(targetStream);
+            if (!rows) {
+              queueMicrotask(() => {
+                socket.onmessage?.({
+                  data: encodeServerFrame(
+                    {
+                      type: 'error',
+                      targetKind: 'request',
+                      targetId: frame.reqId,
+                      httpStatus: 404,
+                      streamErrorCode: 0,
+                      meta: [],
+                      message: 'stream_not_found',
+                    },
+                    true
+                  ),
+                });
+              });
+              return;
+            }
+            rows.push(frame.payload);
+            const nextOffset = BigInt(rows.length);
+            queueMicrotask(() => {
+              socket.onmessage?.({
+                data: encodeServerFrame(
+                  {
+                    type: 'ack',
+                    reqId: frame.reqId,
+                    nextOffset,
+                    created: false,
+                    duplicate: false,
+                  },
+                  true
+                ),
+              });
+              for (const sub of subscribers.get(targetStream) ?? []) {
+                sub.socket.onmessage?.({
+                  data: encodeServerFrame(
+                    {
+                      type: 'data',
+                      alias: sub.alias,
+                      nextOffset,
+                      upToDate: false,
+                      streamClosed: false,
+                      checkpoint: false,
+                      messages: [frame.payload],
+                    },
+                    true
+                  ),
+                });
+                sub.socket.onmessage?.({
+                  data: encodeServerFrame(
+                    {
+                      type: 'ctrl',
+                      alias: sub.alias,
+                      nextOffset,
+                      upToDate: true,
+                      streamClosed: false,
+                    },
+                    true
+                  ),
+                });
+              }
+            });
+            return;
+          }
+          if (frame.type === 'leave') {
+            const streamName = aliasStreams.get(frame.alias);
+            aliasStreams.delete(frame.alias);
+            if (streamName) {
+              for (const sub of subscribers.get(streamName) ?? []) {
+                if (sub.socket === socket && sub.alias === frame.alias) {
+                  subscribers.get(streamName)?.delete(sub);
+                }
+              }
+            }
+            queueMicrotask(() => {
+              socket.onmessage?.({
+                data: encodeServerFrame(
+                  { type: 'left', alias: frame.alias, serverInitiated: false },
+                  true
+                ),
+              });
+            });
+          }
+        },
+        close() {},
+      };
+      queueMicrotask(() => socket.onopen?.({}));
+      return socket;
+    };
+
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      httpStreamRequests.push({ method: init?.method ?? 'GET', url });
+      return new Response(null, { status: 500 });
+    });
+
+    const requesterDevice = 'aa'.repeat(32);
+    const requesterClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'ec-bucket',
+      baseUrl: 'https://streams.example.com',
+      getToken: async () => 'rpc-only-token',
+      fetchImpl,
+      webSocket: {
+        enabled: true,
+        url: 'https://streams.example.com',
+        authPoolKey: `ws-pool:e2ee-rpc:${requesterDevice}`,
+        probe: false,
+        webSocketFactory,
+      },
+    });
+    const listenerClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'ec-bucket',
+      baseUrl: 'https://streams.example.com',
+      getToken: async () => 'rpc-only-token',
+      fetchImpl,
+      webSocket: {
+        enabled: true,
+        url: 'https://streams.example.com',
+        authPoolKey: 'ws-pool:machine-1',
+        probe: false,
+        webSocketFactory,
+      },
+    });
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const delivery = makeEncryptedStreamsEnvelopeDelivery(listenerClient);
+      await Effect.runPromise(
+        Scope.provide(scope)(
+          makeEncryptedRpcListener({
+            workspaceId: 'ws-1',
+            machineId: 'machine-1',
+            client: listenerClient,
+            receive: (envelope) =>
+              delivery.deliver(`ws-1:e2ee-rpc:res:${requesterDevice}`, {
+                id: envelope.id,
+                frame: envelope.frame,
+              }),
+          })
+        )
+      );
+      const channel = await Effect.runPromise(
+        Scope.provide(scope)(
+          makeEncryptedStreamsChannel<{ tag: string }, string>({
+            workspaceId: 'ws-1',
+            requesterDevice,
+            client: requesterClient,
+            acceptResponse: async (_prepared, _input, frame) => `ws-ok:${frame.slice(0, 6)}`,
+          })
+        )
+      );
+
+      await vi.waitFor(() => expect(joinedFrames).toHaveLength(2));
+      expect(joinedFrames.map((frame) => frame.stream).sort()).toEqual([
+        'ec-bucket/ws-1:e2ee-rpc:req:bWFjaGluZS0x',
+        `ec-bucket/ws-1:e2ee-rpc:res:${requesterDevice}`,
+      ]);
+      for (const frame of joinedFrames) {
+        expect(frame.createIfNotFound).toBe(true);
+        expect(frame.contentType).toBe('application/json');
+        expect(frame.ttlSeconds).toBe(86400n);
+      }
+
+      const requestId = 'ef'.repeat(16);
+      const frameHex = 'ab'.repeat(150);
+      const reply = await Effect.runPromise(
+        channel.send(
+          {
+            requestId,
+            requesterDevice,
+            targetMachineId: 'machine-1',
+            frameHex,
+          } as never,
+          { tag: 'roundtrip' },
+          5_000
+        )
+      );
+
+      expect(reply).toBe('ws-ok:ababab');
+      expect(httpStreamRequests).toEqual([]);
+      expect(appendFrames.map((frame) => frame.stream)).toEqual([
+        'ec-bucket/ws-1:e2ee-rpc:req:bWFjaGluZS0x',
+        `ec-bucket/ws-1:e2ee-rpc:res:${requesterDevice}`,
+      ]);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.void as never));
     }
   });
 });

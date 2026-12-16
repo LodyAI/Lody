@@ -1,3 +1,4 @@
+@layer theme, base, stylex, components, utilities;
 @import 'tailwindcss';
 @import 'tw-animate-css';
 @import 'fumadocs-ui/css/ocean.css';
@@ -196,6 +197,7 @@
    follow app palette changes automatically. */
 .lody-app-preview {
   color-scheme: light;
+  --ui-font-size: 14px;
   --background: 0 0% 97.6%;
   --foreground: 225 7.1% 11%;
   --card: 240 6.7% 94.1%;

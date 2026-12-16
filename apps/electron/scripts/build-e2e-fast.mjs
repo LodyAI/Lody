@@ -339,6 +339,8 @@ const rendererStamp = hashTree(
     path.join(electronDir, 'src/renderer'),
     path.join(ossRoot, 'locales'),
     path.join(ossRoot, 'packages/components/src'),
+    path.join(ossRoot, 'packages/views/src'),
+    path.join(ossRoot, 'packages/views/package.json'),
     path.join(ossRoot, 'packages/ui/src'),
     path.join(ossRoot, 'packages/ui/stylex-options.ts'),
     path.join(ossRoot, 'packages/shared/src'),

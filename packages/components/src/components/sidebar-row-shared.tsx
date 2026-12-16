@@ -5,6 +5,8 @@ import {
 } from './sidebar-section-markers.stylex';
 import { sidebar } from './sidebar.tokens.stylex';
 import {
+  createContext,
+  useContext,
   useId,
   useState,
   type CSSProperties,
@@ -30,6 +32,7 @@ import {
   GitBranchPlus,
   Hand,
   MoreHorizontal,
+  Moon,
   Unlink,
   X,
   type LucideIcon,
@@ -54,7 +57,12 @@ import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { Skeleton } from '@lody/ui/skeleton';
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import {
+  getGitHostPresentation,
+  resolveGitHostPresentationFromUrl,
+  type GitHostIconComponent,
+} from '@/lib/git-host-presentation';
+import type { GitHostKind } from '@lody/shared';
 import { SidebarConfirmArchiveButton } from '@/components/sidebar-confirm-archive-button';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import { UserAvatar } from '@/components/user-avatar';
@@ -64,7 +72,7 @@ import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
 import { SidebarShortcutPill, useSidebarRowShortcut } from './sidebar-shortcut-pill';
 import { sidebarSurface } from './sidebar-surface';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
 import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
@@ -385,6 +393,13 @@ const rowParts = stylex.create({
   },
   destructiveGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.destructive },
   primaryGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.primary },
+  idleMark: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1],
+  },
+  idleGlyph: { width: themeSpace[3], height: themeSpace[3], color: sidebar.faintText },
   warningGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.statusWarning },
   smallGlyph: { width: themeSpace[3], height: themeSpace[3], flexShrink: 0 },
   /** A row's trailing meta: a quiet line that never wraps. */
@@ -525,7 +540,7 @@ function MaskedPrCiIcon({
   verdict,
   className,
 }: {
-  BaseIcon: LucideIcon;
+  BaseIcon: GitHostIconComponent;
   VerdictIcon: LucideIcon | null;
   baseToneClassName: string;
   verdict: PrCiVerdict;
@@ -886,11 +901,15 @@ const SIDEBAR_PR_ICON_COMPACT_CLASS = stylex.props(rowParts.compactPr).className
 export function SessionPrIcon({
   prStatus,
   prCiState,
+  provider,
+  prUrl,
   compact = false,
   className,
 }: {
   prStatus: PrStatus;
   prCiState?: SessionPullRequestCiState | null;
+  provider?: GitHostKind | null;
+  prUrl?: string | null;
   /**
    * Sidebar rows: a 12px mark (14px with a CI verdict) at reduced saturation, so
    * the GitHub status hues stay readable without outshining the titles.
@@ -898,7 +917,10 @@ export function SessionPrIcon({
   compact?: boolean;
   className?: string;
 }) {
-  const meta = PR_STATUS_META[prStatus] ?? PR_STATUS_META.open;
+  const presentation = provider
+    ? getGitHostPresentation(provider)
+    : resolveGitHostPresentationFromUrl(prUrl);
+  const meta = presentation.getStatusVisual(prStatus);
   const BaseIcon = meta.icon;
   const toneClassName =
     stylex.props(
@@ -1314,6 +1336,30 @@ export function SidebarRowActionButton({
 }
 
 /**
+ * Conversations that draw the display-only idle mark (Focus or pinned, quiet for
+ * seven days, not working and not waiting). `loro-app-sidebar.tsx` provides it,
+ * stable by content, from the shared Status view rule; rows read it in the end
+ * slot so every organize mode marks the same conversations.
+ */
+export const SidebarIdleSessionsContext = createContext<ReadonlySet<string>>(new Set());
+
+/** The low-emphasis idle mark: a faint moon left of the row's resting content. */
+export function SessionRowIdleMark() {
+  const { t } = useTranslation();
+  return (
+    <span
+      data-session-idle=""
+      role="img"
+      aria-label={t('sidebar.status.idle', 'Idle')}
+      title={t('sidebar.status.idleHint', 'Quiet for 7 days')}
+      {...stylex.props(rowParts.statusMark)}
+    >
+      <Moon {...stylex.props(rowParts.idleGlyph)} aria-hidden="true" />
+    </span>
+  );
+}
+
+/**
  * ③ The final slot at the row's right edge, and the row's ONE status channel.
  *
  * A working / waiting / unread session shows only its status mark here: the
@@ -1413,6 +1459,20 @@ export function SidebarRowEndSlot({
       sendState: effectiveSendState,
       prMergePhase: activePrMergePhase,
     });
+  // Idle is the quietest fact a row carries: any status mark replaces it, and it
+  // sits beside (never instead of) the resting metrics.
+  const idle = useContext(SidebarIdleSessionsContext).has(sessionId ?? '');
+  const restWithIdle =
+    idle && restIcon ? (
+      <span {...stylex.props(rowParts.idleMark)}>
+        <SessionRowIdleMark />
+        {restIcon}
+      </span>
+    ) : idle ? (
+      <SessionRowIdleMark />
+    ) : (
+      restIcon
+    );
   const restContent = shortcut ? (
     <SidebarShortcutPill index={shortcut.index} platform={shortcut.platform} selected={selected} />
   ) : showStatus ? (
@@ -1436,7 +1496,7 @@ export function SidebarRowEndSlot({
   ) : prMergeStatus?.phase === 'merged' ? (
     <SessionPrIcon compact prStatus="merged" />
   ) : (
-    restIcon
+    restWithIdle
   );
   const hasRest = Boolean(restContent);
   const showActions = !shortcut && (Boolean(menu) || Boolean(archive));

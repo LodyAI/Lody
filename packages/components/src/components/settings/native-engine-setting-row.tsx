@@ -10,8 +10,8 @@ import { isNativeEngineSettingVisible } from './native-engine-setting-visibility
 
 /**
  * Desktop only: the experimental native engine. Desktop main reads the stored
- * choice at startup, so a change applies after a restart; a remote "disabled"
- * (cloud builds) or an environment variable, when set, decides instead.
+ * choice at startup, so a change applies after a restart; an environment
+ * variable, when set, decides instead.
  */
 export function NativeEngineSettingRow() {
   const { t } = useTranslation();
@@ -35,12 +35,12 @@ export function NativeEngineSettingRow() {
     !isNativeEngineSettingVisible({
       desktop: true,
       engaged: view.enabled || view.setting === true,
+      settingAvailable: view.settingAvailable,
     })
   )
     return null;
-  const remoteOff = view.remoteDisabled === true;
-  const locked = remoteOff || view.source === 'environment';
-  const checked = remoteOff ? false : locked ? view.enabled : (view.setting ?? false);
+  const locked = view.source === 'environment';
+  const checked = locked ? view.enabled : (view.setting ?? view.enabled);
   const label = t('settings.nativeEngine.label', 'Experimental: native engine');
   const scope = cloud
     ? t(
@@ -51,13 +51,11 @@ export function NativeEngineSettingRow() {
         'settings.nativeEngine.helperLocal',
         'Workspace data on this computer is stored by the native engine.'
       );
-  const status = remoteOff
-    ? t('settings.nativeEngine.remote', 'Turned off by Lody for now.')
-    : locked
-      ? t('settings.nativeEngine.environment', 'Set by an environment variable.')
-      : view.restartRequired
-        ? t('settings.nativeEngine.restartPending', 'Restart Lody to apply this change.')
-        : t('settings.nativeEngine.restartNote', 'Changes apply after Lody restarts.');
+  const status = locked
+    ? t('settings.nativeEngine.environment', 'Set by an environment variable.')
+    : view.restartRequired
+      ? t('settings.nativeEngine.restartPending', 'Restart Lody to apply this change.')
+      : t('settings.nativeEngine.restartNote', 'Changes apply after Lody restarts.');
 
   return (
     <CompactRow label={label} helper={`${scope} ${status}`} disabled={locked}>

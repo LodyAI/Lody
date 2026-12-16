@@ -1,5 +1,10 @@
 import { SessionLocalAttachmentSchema } from '@lody/shared/message-schemas';
-import { SESSION_IMAGE_MAX_COUNT, type MessageContent } from '@lody/shared';
+import {
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  SESSION_IMAGE_MAX_COUNT,
+  type LocalWorktreeBaseWarningSource,
+  type MessageContent,
+} from '@lody/shared';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -14,6 +19,38 @@ const readStringLike = (value: unknown): string | null => {
   const text = toString.call(value);
   return typeof text === 'string' && text !== '[object Object]' ? text : null;
 };
+
+const LOCAL_WORKTREE_BASE_WARNING_SOURCE_VALUES = new Set<string>(
+  Object.values(LOCAL_WORKTREE_BASE_WARNING_SOURCES)
+);
+
+export type LocalWorktreeBaseWarningMeta = {
+  source: LocalWorktreeBaseWarningSource;
+  message: string;
+  branch?: string;
+};
+
+/**
+ * Reads the `agent_warning` meta that records how a fresh local worktree picked its
+ * base. Those notices render as the conversation's origin line, so both the stream
+ * projection and the notice row need the same recognition rule.
+ */
+export function readLocalWorktreeBaseWarningMeta(
+  meta: unknown
+): LocalWorktreeBaseWarningMeta | null {
+  if (!isRecord(meta)) return null;
+  const source = meta.source;
+  if (typeof source !== 'string' || !LOCAL_WORKTREE_BASE_WARNING_SOURCE_VALUES.has(source)) {
+    return null;
+  }
+  const message = readStringLike(meta.message) ?? '';
+  const branch = readStringLike(meta.branch);
+  return {
+    source: source as LocalWorktreeBaseWarningSource,
+    message,
+    ...(branch ? { branch } : {}),
+  };
+}
 
 const normalizeProposedPlanContent = (
   value: Record<string, unknown>

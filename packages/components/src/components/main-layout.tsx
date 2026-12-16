@@ -3,6 +3,7 @@ import { WorkspaceCodeWarmup } from './workspace-code-warmup';
 import { MagpieImportDialogContainer } from './settings/magpie-import-dialog-container';
 import { useWorkspaceBadge } from '@/hooks/use-workspace-badge';
 import { useAgentRoleSchemaReconciliation } from '@/hooks/use-agent-role-schema-reconciliation';
+import { useE2eeDeviceNotesWriter } from '@/hooks/use-e2ee-device-notes';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useWorkspaceWindowOwner, WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { type ReactNode, lazy, Suspense, useEffect, useState, useLayoutEffect } from 'react';
@@ -10,16 +11,15 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { useScheduleRegistrySync } from '@/hooks/use-schedules';
 import { useIsCompactDesktop, useIsMobile } from '../hooks/use-mobile';
 import { syncCompactDesktopLayoutAtom } from '@/atoms/layout-state';
+import { lazyWorkspaceLayout, useWorkspaceLayoutReady } from './startup-assets';
 import { WebWorkspaceLayout } from './web-workspace-layout';
 
 /* Lazy so the mobile layout graph (including `TerminalDockHost` → the lazy
    xterm chunk) stays out of the desktop boot chunk. `useIsMobile` resolves
    synchronously, so mobile loads this on first render; desktop never does. */
-const MobileWorkspaceLayout = lazy(() =>
-  import('./mobile/mobile-workspace-layout').then((module) => ({
-    default: module.MobileWorkspaceLayout,
-  }))
-);
+const MobileWorkspaceLayout = lazyWorkspaceLayout(async () => ({
+  default: (await import('./mobile/mobile-workspace-layout')).MobileWorkspaceLayout,
+}));
 import { BugReportDialogContainer } from './bug-report/bug-report-dialog-container';
 import { LodyAgentSpotlightHost } from './feature-spotlight/lody-agent-spotlight-host';
 import { JoinCommunityDialogContainer } from './settings/join-community-dialog-container';
@@ -55,6 +55,7 @@ export function WorkspaceRuntimeShell({
   workspaceReady?: boolean;
 }) {
   const isMobile = useIsMobile();
+  useWorkspaceLayoutReady(workspaceReady && !isMobile);
   if (isMobile) {
     return (
       <Suspense fallback={null}>
@@ -73,6 +74,11 @@ function WorkspaceBadge() {
 
 function AgentRoleSchemaReconciliation() {
   useAgentRoleSchemaReconciliation();
+  return null;
+}
+
+function E2eeDeviceNotesWriter() {
+  useE2eeDeviceNotesWriter();
   return null;
 }
 
@@ -120,11 +126,12 @@ export function MainLayout({
           {workspaceReady ? <ScheduleRegistrySync /> : null}
           {owner && workspaceReady ? <WorkspaceBadge /> : null}
           {owner && workspaceReady ? <AgentRoleSchemaReconciliation /> : null}
+          {owner && workspaceReady ? <E2eeDeviceNotesWriter /> : null}
           {workspaceReady ? <BugReportDialogContainer /> : null}
           <JoinCommunityDialogContainer />
           <StuckConnectionBannerContainer />
           {workspaceReady ? <DeferredDesktopSettingsModal /> : null}
-          {workspaceReady ? <LodyAgentSpotlightHost /> : null}
+          {owner && workspaceReady ? <LodyAgentSpotlightHost /> : null}
           {workspaceReady ? <MagpieImportDialogContainer /> : null}
           {workspaceReady ? <ProjectEditorHost /> : null}
         </WorkspaceRuntimeShell>

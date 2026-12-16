@@ -28,7 +28,7 @@ import { SorbetBridge, useHarnessMachine } from './sorbet';
 import { useAtomValue } from 'jotai';
 import { getAllAgentConfigAtom, getAllProviderSetupsAtom } from '@/atoms/agents';
 import { useSessionDefaults } from './session-defaults';
-import { harness, useHarness } from './store';
+import { deviceSetupStep, harness, isDeviceSetupDone, useHarness } from './store';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
@@ -55,6 +55,8 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
       setup.config.agentType === 'sorbet'
   );
   const hasCredentials = Object.keys(state.credentials).length > 0;
+  const setupDone = isDeviceSetupDone(state, machineId);
+  const setupStep = deviceSetupStep(state, machineId);
 
   // Latch active onboarding per machine so connecting the first provider on
   // Step 1 keeps the wizard open through Steps 2–5, while opening a fresh
@@ -71,9 +73,10 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
     };
   }
   if (
-    !state.setupDone &&
-    (state.setupStep > 0 ||
+    !setupDone &&
+    (setupStep > 0 ||
       hasPendingSetup ||
+      !configured ||
       (configured && state.status !== 'loading' && state.status !== 'no-agent' && !hasCredentials))
   ) {
     wizardSessionRef.current.active = true;
@@ -81,18 +84,18 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
 
   const wizardActive = wizardSessionRef.current.active;
   const checkingExistingMachine =
-    !state.setupDone &&
+    !setupDone &&
     !wizardActive &&
     configured &&
     !hasCredentials &&
     (state.status === 'loading' || state.status === 'no-agent');
-  const alreadyReadyOnMachine = !state.setupDone && !wizardActive && configured && hasCredentials;
+  const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
 
   useEffect(() => {
     if (alreadyReadyOnMachine) {
-      harness.finish();
+      harness.finish(machineId);
     }
-  }, [alreadyReadyOnMachine]);
+  }, [alreadyReadyOnMachine, machineId]);
 
   const stage: HarnessStage = !devices.length
     ? devicesLoading
@@ -100,7 +103,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
       : 'empty'
     : checkingExistingMachine || alreadyReadyOnMachine
       ? 'settings'
-      : !state.setupDone || !configured
+      : !setupDone || !configured
         ? 'setup'
         : 'settings';
 
@@ -108,7 +111,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   // the reminder on the overview instead of reopening on every render.
   useEffect(() => {
     if (stage === 'setup') setSetupOpen(true);
-  }, [stage]);
+  }, [stage, machineId]);
 
   return (
     <SorbetBridge>

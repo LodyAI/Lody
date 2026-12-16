@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AnyRpcSecretEnvelopeSchema } from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema } from './rpc-secret';
 
 const id = z.string().min(1).max(200);
 
@@ -174,7 +174,7 @@ export const IosSimulatorResponseSchema = z
 
 export const IosSimulatorRemoteResponseSchema = IosSimulatorResponseSchema.extend({
   preview: IosSimulatorPreviewSchema.omit({ viewerUrl: true })
-    .extend({ viewerUrlEnvelope: AnyRpcSecretEnvelopeSchema.optional() })
+    .extend({ viewerUrlEnvelope: RpcSecretEnvelopeV2Schema.optional() })
     .strict()
     .refine((p) => p.phase !== 'ready' || p.viewerUrlEnvelope !== undefined)
     .optional(),

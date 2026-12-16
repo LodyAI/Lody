@@ -28,13 +28,25 @@ agent's answer and the agent's own warning about it.
 - Merging mutates the host item, so its cache entry is dropped: the host entry
   itself is unchanged, and a reused copy would come back without the notice.
 
+## Worktree base is provenance, not a turn result
+
+A local-worktree base notice reuses the `agent_warning` carrier, but it says where
+the conversation started. The CLI can record it after the first turn (fast-path
+starts), which used to leave it at the bottom of the conversation.
+
+- `buildChatStreamItems()` lifts these notices to the head of the stream, so they
+  open the conversation above the first user turn. That row is a dashed rule with
+  the branch name, not a banner.
+- `meta.branch` carries the ref. Notices written before the payload had one fall
+  back to the session's `baseBranch`, so an older conversation still names its
+  source instead of showing a generic label.
+
 ## One banner, two tones
 
 - A soft tone well carrying the glyph and label, then the raw error at the
   well's leading edge — always open, never behind a modal or a disclosure. The
   previous `chat_failed` modal put the payload one click away on a surface the
-  reader had no reason to expect; `chat-failed-detail-dialog.tsx` is no longer
-  reached from the conversation.
+  reader had no reason to expect, and has been removed.
 - Failure detail uses the full raw message once, without prepending its extracted
   summary. Prefix stripping and JSON extraction can produce a different string
   with the same information, so exact-string deduplication cannot prevent echoes.
@@ -68,6 +80,10 @@ be running. `sessionCancelFailed` identifies provider-cancel rejection,
 forced termination, and `sessionTerminationFailed` identifies failed termination.
 Each has a localized title and guidance followed by the original diagnostic message.
 Older readers can still show the message as an ordinary warning.
+
+A timeout notice stays in history after a restart or a successful follow-up. Describe
+the forced stop as an attempt, without claiming the original task is still running.
+If resuming keeps failing, advise checking prior effects before continuing in a new session.
 
 The notice remains open in the conversation. It neither completes the assistant nor
 claims that sending the Stop RPC stopped the provider. Repeated Stop does not add

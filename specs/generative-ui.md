@@ -105,6 +105,12 @@ theme already in place.
   reader-facing.
 - The catalog is the contract: nothing outside it can reach the DOM, the
   network, or host APIs.
+- **Render diagnostics feedback**: a settled surface that produced diagnostics
+  reports them to the host, which queues a bounded, deduplicated note (per
+  surface, fence body and diagnostics signature) and appends it to the
+  execution prompt of the next user turn from that client. The authored
+  message stays unchanged, streaming fences report nothing, and the note
+  never covers failures that raise no diagnostic.
 
 ## Unresolved questions
 
@@ -119,9 +125,6 @@ theme already in place.
   submits a user message on the conversation's ordinary send path
   (queue/guide/dispatch routing, like the composer). Further members
   (open file, copy) extend the same static manifest.
-- The error feedback loop: surface diagnostics are model-facing but not yet
-  reported back to the agent, so a rejected surface cannot currently
-  trigger a describe-and-retry repair.
 
 ## Evidence
 
@@ -129,6 +132,9 @@ theme already in place.
   `evaluate.ts`, `state.ts`, `surface.ts`); tests in
   `packages/genui/test/genui.test.ts`.
 - React adapter: `packages/components/src/components/ai-gui/genui/`.
+- Diagnostics feedback: `packages/components/src/components/ai-gui/genui/genui-diagnostics.ts`
+  and the `GenuiDiagnosticsContext` wiring in `session-chat-interface.tsx`; tests in
+  `packages/components/tests/genui-diagnostics.test.tsx`.
 - Inline dispatch: `remark-genui-inline.ts` + the `genui-inline` entry in
   `markdown-renderer.tsx` `createMarkdownComponents`; tests in
   `remark-genui-inline.test.ts`.

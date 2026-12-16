@@ -240,7 +240,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
   const clock = yield* Clock.Clock;
   const parent = yield* Scope.Scope;
   const active = new Map<SessionId, ActivePresenceState>();
-  const nativeWork = new Map<SessionId, 'running' | 'background'>();
+  const nativeWork = new Map<SessionId, 'running'>();
   const lateActivityUntil = new Map<SessionId, number>();
   const outOfTurnLastOutputAt = new Map<SessionId, number>();
   const nativePublished = new Map<SessionId, number>();
@@ -446,7 +446,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     hold,
     setNativeWork: (sessionId, work) => {
       if (retired) return;
-      if (work) nativeWork.set(sessionId, work);
+      if (work === 'running') nativeWork.set(sessionId, work);
       else nativeWork.delete(sessionId);
     },
     noteOutput: (sessionId, serverNowMs) => {

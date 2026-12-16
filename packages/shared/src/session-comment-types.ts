@@ -81,6 +81,12 @@ export interface GitHubIssueComment {
 
 export interface GitHubReviewThread {
   id: number;
+  /** Provider-native string discussion ID (e.g. GitLab 40-char discussion SHA) when not numeric. */
+  discussionId?: string;
+  /** Whether a resolvable review discussion is currently resolved (GitLab / future GitHub). */
+  resolved?: boolean;
+  /** Whether the provider supports resolving/unresolving this discussion. */
+  resolvable?: boolean;
   anchor: {
     path: string;
     line: number;

@@ -217,15 +217,26 @@ the extra thumbnail-load gap documented in the
   the photo by capping `width`/`height` (PhotoView centers the box IT sized, so a
   capped box lands off center) or by padding (it erases an image smaller than the
   inset).
-- Right-click inside the viewer opens a NATIVE Copy / Save menu, Electron only
-  (`../../lib/image-preview-export.ts` + `apps/electron/.../image-export-service.ts`).
-  The image is a `blob:` URL, so main cannot download it: main pops the menu and
-  the renderer sends bytes for the chosen action — PNG re-encoded through a canvas
-  for the clipboard, original encoding for the save. Callers pass `fileName` on
-  each `ZoomableImageViewerItem` for the save-dialog default. With no preload
-  bridge the handler must not `preventDefault()`: web keeps the browser's menu.
-- Still plain non-zoomable `<img>`, by scope not by accident: tool-call `image`
-  content blocks in `view.tsx` and markdown images in `markdown-renderer.tsx`.
+- Right-click inside the viewer or directly on inline conversation/file images
+  opens a NATIVE Copy / Save menu, Electron only
+  (`../../lib/image-preview-export.ts` + `useImageExportContextMenu` in
+  `../shared/zoomable-image-viewer.tsx` + `apps/electron/.../image-export-service.ts`).
+  The image lives in the renderer as a `blob:`/`data:`/`lody-resource:` URL, so
+  main cannot download it: main pops the menu and the renderer sends bytes for
+  the chosen action — PNG re-encoded through a canvas for the clipboard,
+  original encoding for the save. Inline attachment thumbnails fetch original
+  bytes on demand only after Copy or Save is picked, and `data:` URLs decode
+  directly without `fetch()` so Electron's `connect-src` CSP never rejects them.
+  Callers pass `fileName` on each `ZoomableImageViewerItem` (or derive it from a
+  non-opaque URL) for the save-dialog default. With no preload bridge the
+  handler must not `preventDefault()`: web keeps the browser's menu. Read-only
+  history views suppress export on both inline and full-screen images.
+- Tool-call `image` content blocks (`view.tsx`), live workspace Markdown images
+  (`markdown-file-image.tsx`), and non-linked Markdown images
+  (`markdown-renderer.tsx`) also reuse `ZoomableImageViewer` on click. Markdown
+  images wrapped in a link (such as badges) keep normal link navigation and
+  avoid nesting a button inside an anchor, while retaining inline right-click
+  export in Electron.
 
 Path-based local image attachments on the original desktop use their payload path
 and display an inline image through Electron’s file-resource URL, with the existing zoomable

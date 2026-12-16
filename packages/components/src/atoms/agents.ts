@@ -3,11 +3,9 @@ import { isMagpieGatewayUrl } from '@lody/shared';
 import { atom } from 'jotai';
 import {
   AGENT_CONFIG_DOC_PREFIX,
-  assertManagedCodexProfileConfig,
-  encodeCodexProfileConfig,
+  assertManagedAgentAccountProfileConfig,
   getMachineFlockAgentConfigs,
   getMachineFlockProviderSetups,
-  getMachineFlockDocId,
   getServerNow,
   hasBuiltinRuntimeOverrideValues,
   isAgentBrandId,
@@ -16,9 +14,7 @@ import {
   isCustomAcpLaunchSpec,
   isLoroRepoDocDeleted,
   machineFlockKeys,
-  findBuiltinAgentOptOutToRetract,
-  planBuiltinAgentOptOutForDeletedConfig,
-  readMachineFlockRowsFromFlock,
+  projectMachineAgentRow,
   serializeMachineFlockKey,
   type AgentBrandId,
   type AgentConfigId,
@@ -27,12 +23,11 @@ import {
   type AcpConfigOptionValue,
   type CustomAcpLaunchSpec,
   type BuiltinRuntimeOverrides,
+  type MachineFlockRow,
   type MachineFlockRowMap,
   type MachineId,
-  type ProviderSetupCancellation,
   type ProviderSetupTask,
   type TitleGenerationConfig,
-  getAgentConfigRoomId,
 } from '@lody/shared';
 import { atomFamily } from 'jotai/utils';
 import { agentConfigMetaCacheAtom } from './doc-meta';
@@ -40,136 +35,18 @@ import {
   machineFlockRowsByWorkspaceAtom,
   setMachineFlockRowsForMachineAtom,
 } from './machine-flock';
-import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from './runtime';
+import { activeWorkspaceRuntimeAtom } from './runtime';
+import {
+  controlMachineAgents,
+  patchMachineAgent,
+  readMachineAgentView,
+  saveMachineAgent,
+  type AgentConfigPatch,
+  type MachineAgentEdit,
+} from '@/lib/machine-agent-control';
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
-
-export async function writeAgentConfigToMachineFlock(
-  runtime: WorkspaceRuntime,
-  config: AgentConfigMeta
-): Promise<MachineFlockRowMap> {
-  const flockDocId = getMachineFlockDocId(runtime.workspaceId, config.machineId);
-  const key = machineFlockKeys.agentConfig(config.id);
-  assertManagedCodexProfileConfig(config);
-  await runtime.writer.flockRowPut(flockDocId, key, encodeCodexProfileConfig(config));
-  // The write goes through the writer seam (in local-first mode the CLI is the
-  // sole author and the row syncs back into the local mirror asynchronously).
-  // Read back the current rows from the local mirror and overlay the just-written
-  // row so the optimistic jotai cache reflects it immediately in both modes.
-  const handle = await runtime.repo.openFlockDoc(flockDocId);
-  const rows: MachineFlockRowMap = {
-    ...readMachineFlockRowsFromFlock(handle.flock),
-    [serializeMachineFlockKey(key)]: { key, value: config },
-  };
-  // Adding a builtin provider explicitly retracts the earlier removal. Check the
-  // local mirror first so the steady state (no opt-out) costs no extra writer round trip.
-  const optOutKey = findBuiltinAgentOptOutToRetract(rows, config);
-  if (optOutKey) {
-    await runtime.writer.flockRowDelete(flockDocId, optOutKey);
-    delete rows[serializeMachineFlockKey(optOutKey)];
-  }
-  return rows;
-}
-
-async function deleteAgentConfigFromMachineFlock(
-  runtime: WorkspaceRuntime,
-  config: AgentConfigMeta
-): Promise<MachineFlockRowMap> {
-  const flockDocId = getMachineFlockDocId(runtime.workspaceId, config.machineId);
-  const key = machineFlockKeys.agentConfig(config.id);
-  const handle = await runtime.repo.openFlockDoc(flockDocId);
-  const rows: MachineFlockRowMap = { ...readMachineFlockRowsFromFlock(handle.flock) };
-  // The delete is a hard delete and leaves no trace of the row, so a managed builtin
-  // provider needs its own removal record; otherwise the next CLI startup only sees
-  // "not in the list", treats it as never created and adds it back. Record first, then
-  // delete, so an interruption cannot degrade into "removed but not remembered".
-  const optOut = planBuiltinAgentOptOutForDeletedConfig(rows, config, getServerNow());
-  if (optOut) {
-    await runtime.writer.flockRowPut(flockDocId, optOut.key, optOut.value);
-    rows[serializeMachineFlockKey(optOut.key)] = optOut;
-  }
-  await runtime.writer.flockRowDelete(flockDocId, key);
-  delete rows[serializeMachineFlockKey(key)];
-  return rows;
-}
-
-async function writeProviderSetupToMachineFlock(
-  runtime: WorkspaceRuntime,
-  setup: ProviderSetupTask
-): Promise<MachineFlockRowMap> {
-  const flockDocId = getMachineFlockDocId(runtime.workspaceId, setup.machineId);
-  const key = machineFlockKeys.providerSetup(setup.id);
-  assertManagedCodexProfileConfig(setup.config);
-  await runtime.writer.flockRowPut(flockDocId, key, {
-    ...setup,
-    config: encodeCodexProfileConfig(setup.config),
-  });
-  const handle = await runtime.repo.openFlockDoc(flockDocId);
-  return {
-    ...readMachineFlockRowsFromFlock(handle.flock),
-    [serializeMachineFlockKey(key)]: { key, value: setup },
-  };
-}
-
-async function cancelProviderSetupInMachineFlock(
-  runtime: WorkspaceRuntime,
-  setup: ProviderSetupTask,
-  optimisticRows: MachineFlockRowMap
-): Promise<MachineFlockRowMap> {
-  const flockDocId = getMachineFlockDocId(runtime.workspaceId, setup.machineId);
-  const cancelledAt = getServerNow();
-  const cancellation: ProviderSetupCancellation = {
-    v: 1,
-    id: setup.id,
-    machineId: setup.machineId,
-    cancelledAt,
-  };
-  const cancellationKey = machineFlockKeys.providerSetupCancellation(setup.id);
-  const setupKey = machineFlockKeys.providerSetup(setup.id);
-  const configKey = machineFlockKeys.agentConfig(setup.id);
-
-  // The durable marker is the cancellation accept boundary. The target CLI can
-  // reconcile both rows from it even if either best-effort cleanup is interrupted.
-  // Nothing is read from the mirror before it, so the boundary is never delayed.
-  await runtime.writer.flockRowPut(flockDocId, cancellationKey, cancellation);
-
-  const handle = await runtime.repo.openFlockDoc(flockDocId);
-  const rows: MachineFlockRowMap = {
-    ...readMachineFlockRowsFromFlock(handle.flock),
-    ...optimisticRows,
-    [serializeMachineFlockKey(cancellationKey)]: {
-      key: cancellationKey,
-      value: cancellation,
-    },
-  };
-  // Once the setup is published as an agentConfig, cancelling is the user removing this
-  // provider and needs the same removal record as deleting it from the list, or the next
-  // CLI startup adds it back.
-  const publishedConfigs = getMachineFlockAgentConfigs(rows);
-  const optOut =
-    setup.id in publishedConfigs
-      ? planBuiltinAgentOptOutForDeletedConfig(rows, publishedConfigs[setup.id], cancelledAt)
-      : null;
-  if (optOut) {
-    await runtime.writer.flockRowPut(flockDocId, optOut.key, optOut.value);
-    rows[serializeMachineFlockKey(optOut.key)] = optOut;
-  }
-  await Promise.allSettled([
-    runtime.writer.flockRowDelete(flockDocId, setupKey),
-    runtime.writer.flockRowDelete(flockDocId, configKey),
-  ]);
-
-  delete rows[serializeMachineFlockKey(setupKey)];
-  delete rows[serializeMachineFlockKey(configKey)];
-  return rows;
-}
-
-/**
- * Agent config meta as persisted before the machine-association refactor.
- * Exposed for the one-shot migration in `useAgentConfigMigration` only.
- */
-export type LegacyAgentConfigMeta = Omit<AgentConfigMeta, 'machineId'>;
 
 type ParsedConfigRaw = {
   id: AgentConfigId;
@@ -238,8 +115,7 @@ function parseAgentConfigRaw(roomId: string, raw: unknown): ParsedConfigRaw | nu
 
 /**
  * Returns a fully-resolved `AgentConfigMeta` (with `machineId`) or `null`.
- * Configs without `machineId` are treated as legacy and filtered out here —
- * they surface only through `getLegacyAgentConfigsAtom` for the migration.
+ * Records without `machineId` predate machine-scoped Agents; no machine can run them.
  */
 function buildAgentConfigMeta(roomId: string, raw: unknown): AgentConfigMeta | null {
   const parsed = parseAgentConfigRaw(roomId, raw);
@@ -247,25 +123,6 @@ function buildAgentConfigMeta(roomId: string, raw: unknown): AgentConfigMeta | n
   return {
     id: parsed.id,
     machineId: parsed.machineId,
-    name: parsed.name,
-    description: parsed.description,
-    cliType: parsed.cliType,
-    agentType: parsed.agentType,
-    customAcp: parsed.customAcp,
-    runtimeOverrides: parsed.runtimeOverrides,
-    magpieGatewayUrl: parsed.magpieGatewayUrl,
-    env: parsed.env,
-    prompt: parsed.prompt,
-    titleGeneration: parsed.titleGeneration,
-    brandId: parsed.brandId,
-  };
-}
-
-function buildLegacyAgentConfigMeta(roomId: string, raw: unknown): LegacyAgentConfigMeta | null {
-  const parsed = parseAgentConfigRaw(roomId, raw);
-  if (!parsed || parsed.machineId) return null;
-  return {
-    id: parsed.id,
     name: parsed.name,
     description: parsed.description,
     cliType: parsed.cliType,
@@ -342,6 +199,11 @@ export const getAllAgentConfigAtom = atom((get) => {
   ];
 });
 
+/** What a conversation may start with; an Agent waiting for its owner's review cannot run. */
+export const getRunnableAgentConfigsAtom = atom((get) =>
+  get(getAllAgentConfigAtom).filter((config) => !config.needsReview)
+);
+
 export const getAllAgentConfigIdsAtom = atom((get) => get(getAllAgentConfigAtom).map((c) => c.id));
 
 export const getAgentConfigsByMachineAtomFamily = atomFamily((machineId?: MachineId) =>
@@ -371,49 +233,37 @@ export const getProviderSetupsByMachineAtomFamily = atomFamily((machineId?: Mach
   })
 );
 
-/**
- * Pre-refactor `AgentConfigMeta` values that have no `machineId` yet. Fed into
- * the one-shot migration hook; do not render directly in the UI.
- */
-export const getLegacyAgentConfigsAtom = atom((get) => {
-  const cache = get(agentConfigMetaCacheAtom);
-  return Object.entries(cache)
-    .map(([roomId, meta]) => buildLegacyAgentConfigMeta(roomId, meta))
-    .filter((c): c is LegacyAgentConfigMeta => c !== null);
+/** Shows an accepted change until the machine's own row arrives. Never written to the document. */
+const showMachineAgentRowAtom = atom(null, (get, set, row: MachineFlockRow) => {
+  const runtime = get(activeWorkspaceRuntimeAtom);
+  const shown = projectMachineAgentRow(row);
+  if (!runtime || !shown) return;
+  const { machineId } = row.value as { machineId: MachineId };
+  set(setMachineFlockRowsForMachineAtom, {
+    workspaceId: runtime.workspaceId,
+    machineId,
+    rows: { [serializeMachineFlockKey(shown.key)]: shown },
+    mode: 'merge',
+  });
 });
 
-export type CreateAgentConfigInput = AgentConfigMeta;
-
-export const cmdCreateAgentConfigAtom = atom(
+const hideMachineAgentAtom = atom(
   null,
-  async (get, _set, config: CreateAgentConfigInput) => {
+  (get, set, { id, machineId }: Pick<AgentConfigMeta, 'id' | 'machineId'>) => {
     const runtime = get(activeWorkspaceRuntimeAtom);
-    if (!runtime) throw new Error('Runtime not ready');
-    if (!config.machineId) throw new Error('machineId is required to create an agent config');
-    const rows = await writeAgentConfigToMachineFlock(runtime, config);
-    // Replace rather than merge: merge cannot drop a key, so a retracted opt-out would
-    // linger in the cache until the next sync.
-    _set(setMachineFlockRowsForMachineAtom, {
-      workspaceId: runtime.workspaceId,
-      machineId: config.machineId,
-      rows,
-    });
-    return config.id;
+    if (!runtime) return;
+    const rows = {
+      ...get(machineFlockRowsByWorkspaceAtom)[String(runtime.workspaceId)]?.[String(machineId)],
+    };
+    delete rows[serializeMachineFlockKey(machineFlockKeys.agentConfig(id))];
+    delete rows[serializeMachineFlockKey(machineFlockKeys.providerSetup(id))];
+    set(setMachineFlockRowsForMachineAtom, { workspaceId: runtime.workspaceId, machineId, rows });
   }
 );
 
-export const cmdCreateProviderSetupAtom = atom(null, async (get, set, config: AgentConfigMeta) => {
-  const runtime = get(activeWorkspaceRuntimeAtom);
-  if (!runtime) throw new Error('Runtime not ready');
-  if (
-    config.cliType !== 'builtin' ||
-    !supportsBuiltinProviderSetup(config.agentType) ||
-    hasBuiltinRuntimeOverrideValues(config.runtimeOverrides)
-  ) {
-    throw new Error('Provider setup is not supported for this agent');
-  }
+const queuedSetup = (config: AgentConfigMeta): ProviderSetupTask => {
   const now = getServerNow();
-  const setup: ProviderSetupTask = {
+  return {
     v: 1,
     id: config.id,
     machineId: config.machineId,
@@ -423,14 +273,116 @@ export const cmdCreateProviderSetupAtom = atom(null, async (get, set, config: Ag
     createdAt: now,
     updatedAt: now,
   };
-  const rows = await writeProviderSetupToMachineFlock(runtime, setup);
-  set(setMachineFlockRowsForMachineAtom, {
-    workspaceId: runtime.workspaceId,
-    machineId: setup.machineId,
-    rows,
-    mode: 'merge',
-  });
-  return setup.id;
+};
+
+export type SubmitAgentConfigInput = {
+  config: AgentConfigMeta;
+  isNew: boolean;
+  /** Prepare the runtime before the new Agent becomes selectable. */
+  setup?: boolean;
+  /** Required to change an existing Agent; see `loadMachineAgentForEdit`. */
+  edit?: MachineAgentEdit;
+};
+
+/** Saves an editor's whole configuration on its machine and returns the new revision. */
+export const cmdSubmitAgentConfigAtom = atom(
+  null,
+  async (get, set, input: SubmitAgentConfigInput): Promise<number | undefined> => {
+    const { config, isNew, setup, edit } = input;
+    const runtime = get(activeWorkspaceRuntimeAtom);
+    if (!runtime) throw new Error('Runtime not ready');
+    if (!isNew && !edit)
+      throw new Error('An edit must start from the configuration on its machine');
+    assertManagedAgentAccountProfileConfig(config);
+    const revision = await saveMachineAgent(runtime, {
+      draft: {
+        ...config,
+        env: {
+          ...Object.fromEntries((edit?.keepEnv ?? []).map((name) => [name, null])),
+          ...config.env,
+        },
+      },
+      expectedRevision: edit?.revision ?? null,
+      setup,
+    });
+    if (setup && revision === undefined)
+      set(showMachineAgentRowAtom, {
+        key: machineFlockKeys.providerSetup(config.id),
+        value: queuedSetup(config),
+      });
+    else
+      set(showMachineAgentRowAtom, {
+        key: machineFlockKeys.agentConfig(config.id),
+        value: config,
+      });
+    return revision;
+  }
+);
+
+/** Changes a few fields of an Agent that is only known from its displayed row. */
+export const cmdPatchAgentConfigAtom = atom(
+  null,
+  async (
+    get,
+    set,
+    input: {
+      config: AgentConfigMeta;
+      patch: (current: Pick<AgentConfigMeta, 'sessionDefaults'>) => AgentConfigPatch;
+    }
+  ): Promise<void> => {
+    const { config, patch } = input;
+    const runtime = get(activeWorkspaceRuntimeAtom);
+    if (!runtime) throw new Error('Runtime not ready');
+    const saved = await patchMachineAgent(runtime, config, patch);
+    set(showMachineAgentRowAtom, {
+      key: machineFlockKeys.agentConfig(config.id),
+      value: { ...saved, env: {} } as unknown as AgentConfigMeta,
+    });
+  }
+);
+
+/** The owner's decision about an Agent that predates storage on the machine. */
+export const cmdReviewMachineAgentAtom = atom(
+  null,
+  async (
+    get,
+    set,
+    input: { config: AgentConfigMeta; revision: number; decision: 'keep' | 'remove' }
+  ): Promise<void> => {
+    const { config, revision, decision } = input;
+    const runtime = get(activeWorkspaceRuntimeAtom);
+    if (!runtime) throw new Error('Runtime not ready');
+    await controlMachineAgents(runtime, config.machineId, {
+      action: 'review',
+      operationId: crypto.randomUUID(),
+      id: config.id,
+      expectedRevision: revision,
+      decision,
+    });
+    if (decision === 'remove') set(hideMachineAgentAtom, config);
+    else
+      set(showMachineAgentRowAtom, {
+        key: machineFlockKeys.agentConfig(config.id),
+        value: config,
+      });
+  }
+);
+
+export const cmdCreateAgentConfigAtom = atom(null, async (_get, set, config: AgentConfigMeta) => {
+  await set(cmdSubmitAgentConfigAtom, { config, isNew: true });
+  return config.id;
+});
+
+export const cmdCreateProviderSetupAtom = atom(null, async (_get, set, config: AgentConfigMeta) => {
+  if (
+    config.cliType !== 'builtin' ||
+    !supportsBuiltinProviderSetup(config.agentType) ||
+    hasBuiltinRuntimeOverrideValues(config.runtimeOverrides)
+  ) {
+    throw new Error('Provider setup is not supported for this agent');
+  }
+  await set(cmdSubmitAgentConfigAtom, { config, isNew: true, setup: true });
+  return config.id;
 });
 
 export const cmdRetryProviderSetupAtom = atom(null, async (get, set, setupId: AgentConfigId) => {
@@ -438,19 +390,20 @@ export const cmdRetryProviderSetupAtom = atom(null, async (get, set, setupId: Ag
   if (!runtime) throw new Error('Runtime not ready');
   const setup = get(getAllProviderSetupsAtom).find((entry) => entry.id === setupId);
   if (!setup) return;
+  await controlMachineAgents(runtime, setup.machineId, {
+    action: 'setup-retry',
+    operationId: crypto.randomUUID(),
+    id: setupId,
+  });
   const { failureCode: _failureCode, ...retryableSetup } = setup;
-  const next: ProviderSetupTask = {
-    ...retryableSetup,
-    status: 'queued',
-    attempt: setup.attempt + 1,
-    updatedAt: getServerNow(),
-  };
-  const rows = await writeProviderSetupToMachineFlock(runtime, next);
-  set(setMachineFlockRowsForMachineAtom, {
-    workspaceId: runtime.workspaceId,
-    machineId: next.machineId,
-    rows,
-    mode: 'merge',
+  set(showMachineAgentRowAtom, {
+    key: machineFlockKeys.providerSetup(setupId),
+    value: {
+      ...retryableSetup,
+      status: 'queued',
+      attempt: setup.attempt + 1,
+      updatedAt: getServerNow(),
+    },
   });
 });
 
@@ -459,45 +412,30 @@ export const deleteProviderSetupAtom = atom(null, async (get, set, setupId: Agen
   if (!runtime) throw new Error('Runtime not ready');
   const setup = get(getAllProviderSetupsAtom).find((entry) => entry.id === setupId);
   if (!setup) return;
-  const optimisticRows =
-    get(machineFlockRowsByWorkspaceAtom)[String(runtime.workspaceId)]?.[String(setup.machineId)] ??
-    {};
-  const rows = await cancelProviderSetupInMachineFlock(runtime, setup, optimisticRows);
-  set(setMachineFlockRowsForMachineAtom, {
-    workspaceId: runtime.workspaceId,
-    machineId: setup.machineId,
-    rows,
+  await controlMachineAgents(runtime, setup.machineId, {
+    action: 'setup-cancel',
+    operationId: crypto.randomUUID(),
+    id: setupId,
   });
+  set(hideMachineAgentAtom, setup);
 });
 
-export const deleteAgentConfigAtom = atom(null, async (get, _set, configId: AgentConfigId) => {
+export const deleteAgentConfigAtom = atom(null, async (get, set, configId: AgentConfigId) => {
   const runtime = get(activeWorkspaceRuntimeAtom);
   if (!runtime) throw new Error('Runtime not ready');
   const config = get(getAllAgentConfigAtom).find((entry) => entry.id === configId);
-  if (config) {
-    const rows = await deleteAgentConfigFromMachineFlock(runtime, config);
-    _set(setMachineFlockRowsForMachineAtom, {
-      workspaceId: runtime.workspaceId,
-      machineId: config.machineId,
-      rows,
-    });
+  if (!config) return;
+  if (config.needsReview) {
+    const { revision } = await readMachineAgentView(runtime, config, 'pendingReview');
+    await set(cmdReviewMachineAgentAtom, { config, revision, decision: 'remove' });
+    return;
   }
-  await runtime.writer.deleteDoc(getAgentConfigRoomId(configId));
-});
-
-export const cmdUpdateAgentConfigAtom = atom(null, async (get, _set, config: AgentConfigMeta) => {
-  const runtime = get(activeWorkspaceRuntimeAtom);
-  if (!runtime) throw new Error('Runtime not ready');
-  const roomId = getAgentConfigRoomId(config.id);
-  const existing = await runtime.repo.getDocMeta(roomId);
-  const rows = await writeAgentConfigToMachineFlock(runtime, config);
-  _set(setMachineFlockRowsForMachineAtom, {
-    workspaceId: runtime.workspaceId,
-    machineId: config.machineId,
-    rows,
-    mode: 'merge',
+  const { revision } = await readMachineAgentView(runtime, config);
+  await controlMachineAgents(runtime, config.machineId, {
+    action: 'delete',
+    operationId: crypto.randomUUID(),
+    id: configId,
+    expectedRevision: revision,
   });
-  if (!isLoroRepoDocDeleted(existing)) {
-    await runtime.writer.deleteDoc(roomId);
-  }
+  set(hideMachineAgentAtom, config);
 });

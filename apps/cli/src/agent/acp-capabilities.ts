@@ -16,7 +16,7 @@ import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/c
 import { normalizeAgentProcessEnv } from '@/agent/setting';
 import type { ManagedRuntimeProgressCallback } from '@/agent/managed-agent-runtime';
 import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
-import type { CodexProfileExecution } from './codex-profile-runtime';
+import type { ManagedProfileExecution } from './managed-profile';
 import { startCodexCredentialBroker } from './codex-credential-broker';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -25,6 +25,7 @@ import { probeBuiltinAuthentication } from '@/agent/acp-authentication';
 import {
   normalizeAcpSessionCapabilities,
   normalizeConfigOptions,
+  readLodyModelConfigOptions,
   type AcpCapabilitiesResult,
 } from '@/agent/acp-capability-normalization';
 import type { AgentClient } from '@/agent/agent-client';
@@ -35,7 +36,7 @@ export type { AcpCapabilitiesResult } from '@/agent/acp-capability-normalization
 export type FetchAcpCapabilitiesOptions = {
   agentConfigId?: string;
   magpieGatewayUrl?: string;
-  codexProfile?: CodexProfileExecution;
+  managedProfile?: ManagedProfileExecution;
   verifyCodexCredential?: boolean;
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
   signal?: AbortSignal;
@@ -271,6 +272,7 @@ export async function fetchAcpCapabilities(
     runtimeOverrides,
     env: probeEnv,
     userExplicitEnv: env,
+    managedProfile: options.managedProfile,
     onManagedRuntimeProgress: options.onManagedRuntimeProgress,
     signal: options.signal,
     logger,
@@ -302,7 +304,7 @@ export async function fetchAcpCapabilities(
       sessionResponse: startedSessionResponse,
       capabilitySourceVersion,
     } = await startLocalAcpAgent({
-      codexProfile: options.codexProfile,
+      managedProfile: options.managedProfile,
       cliType,
       agentType,
       customAcp,
@@ -337,14 +339,11 @@ export async function fetchAcpCapabilities(
         ACP_PROBE_COMMANDS_WAIT_MS,
         options.signal
       );
-      if (
-        options.verifyCodexCredential &&
-        options.codexProfile?.profile.profile.mode === 'api-key'
-      ) {
-        const key = options.codexProfile.candidateKey;
+      if (options.verifyCodexCredential && options.managedProfile?.kind === 'codex-api-key') {
+        const key = options.managedProfile.candidateKey;
         if (!key) throw new Error('Codex credential verification requires a candidate key');
         const broker = await startCodexCredentialBroker({
-          baseUrl: options.codexProfile.profile.profile.baseUrl,
+          baseUrl: options.managedProfile.profile.profile.baseUrl,
           apiKey: key,
           signal: options.signal,
         });
@@ -418,16 +417,19 @@ export async function fetchAcpCapabilities(
         goalActions: client.getGoalCapability()?.actions.slice(),
         agent: { cliType, agentType },
       });
-      const modelConfigOptions = options.readModelOptions
-        ? await readEveryModelConfigOptions({
-            client,
-            acpSessionId,
-            snapshot: capabilities.configOptions,
-            onProgress: options.readModelOptions.onProgress,
-            logger,
-            signal: options.signal,
-          })
-        : undefined;
+      const advertisedModelConfigOptions = readLodyModelConfigOptions(sessionResponse);
+      const modelConfigOptions =
+        advertisedModelConfigOptions ??
+        (options.readModelOptions
+          ? await readEveryModelConfigOptions({
+              client,
+              acpSessionId,
+              snapshot: capabilities.configOptions,
+              onProgress: options.readModelOptions.onProgress,
+              logger,
+              signal: options.signal,
+            })
+          : undefined);
       // AgentClient already holds response commands, so this resolves at once for them.
       const availableCommands = (await advertisedCommands) ?? capabilities.availableCommands;
       options.signal?.throwIfAborted();

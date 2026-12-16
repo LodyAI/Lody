@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
 import { observePublicBrowserInteraction } from './public-browser-interaction.ts'
-import { mergePublicBrowserState } from './public-browser-state.ts'
+import { mergePublicBrowserState, shouldAllowPublicBrowserPopup } from './public-browser-state.ts'
 
 void test('keeps a requested URL authoritative until Chromium commits the navigation', () => {
   const previous = {
@@ -83,4 +83,44 @@ void test('native browser forwards only deliberate ownership signals and cleans 
     'keyboard',
     'pointerleave'
   ])
+})
+
+void test('popup policy allows public OAuth popups while blocking loopback/non-HTTP popups and keeping ordinary blank links in-panel', () => {
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'https://accounts.google.com/o/oauth2/auth',
+      disposition: 'new-window'
+    }),
+    true
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'about:blank',
+      disposition: 'foreground-tab',
+      features: 'width=500,height=650'
+    }),
+    true
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'https://github.com/settings',
+      disposition: 'foreground-tab',
+      features: ''
+    }),
+    false
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'http://127.0.0.1:3000/callback',
+      disposition: 'new-window'
+    }),
+    false
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'javascript:alert(1)',
+      disposition: 'new-window'
+    }),
+    false
+  )
 })

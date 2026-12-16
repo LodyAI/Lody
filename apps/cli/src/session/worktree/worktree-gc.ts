@@ -3,8 +3,9 @@ import fs from 'fs';
 import path from 'path';
 
 import {
-  STATUS_VIEW_SETTLE_INACTIVITY_MS,
+  STATUS_VIEW_IDLE_AFTER_MS,
   statusViewActivityAt,
+  statusViewIdle,
   statusViewTier,
   type RepoId,
   type SessionId,
@@ -42,39 +43,25 @@ export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number 
   const createdAtMs = Date.parse(meta.createdAt ?? '') || 0;
   const activityAt = lastMessageAt ?? createdAtMs;
 
-  const tier = statusViewTier(
-    {
-      activityAt,
-      isWorking,
-      isWaitingPermission,
-      snoozedUntil: finiteTimestamp(meta.snoozedUntil),
-      settledAt: finiteTimestamp(meta.settledAt),
-      focusRestoredAt: finiteTimestamp(meta.focusRestoredAt),
-    },
-    nowMs
-  );
-  if (tier !== 'settled') {
-    return null;
-  }
-
-  const effectiveMessageMs = statusViewActivityAt(
+  const tierInput = {
     activityAt,
-    finiteTimestamp(meta.snoozedUntil),
-    nowMs
-  );
-  const settledAt = finiteTimestamp(meta.settledAt);
-  if (settledAt !== null && settledAt > 0 && effectiveMessageMs <= settledAt) {
-    return settledAt;
+    isWorking,
+    isWaitingPermission,
+    snoozedUntil: finiteTimestamp(meta.snoozedUntil),
+    settledAt: finiteTimestamp(meta.settledAt),
+    focusRestoredAt: finiteTimestamp(meta.focusRestoredAt),
+  };
+  const tier = statusViewTier(tierInput, nowMs);
+  const effectiveMessageMs = statusViewActivityAt(activityAt, tierInput.snoozedUntil, nowMs);
+  if (tier === 'settled') {
+    return tierInput.settledAt;
   }
 
-  const effectiveActivityMs = Math.max(
-    effectiveMessageMs,
-    finiteTimestamp(meta.focusRestoredAt) ?? 0
-  );
-  if (effectiveActivityMs <= 0) {
+  if (!statusViewIdle(tierInput, nowMs)) {
     return null;
   }
-  return effectiveActivityMs + STATUS_VIEW_SETTLE_INACTIVITY_MS;
+  const effectiveActivityMs = Math.max(effectiveMessageMs, tierInput.focusRestoredAt ?? 0);
+  return effectiveActivityMs + STATUS_VIEW_IDLE_AFTER_MS;
 }
 
 /**

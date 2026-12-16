@@ -1143,8 +1143,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
       );
     };
 
-    // Seed a session in Meta so MCP session scope is valid, then wait for the receiver daemon
-    // itself to ingest that Meta update from fake-cloud before invoking /mcp-control.
     const sid = crypto.randomUUID();
     const room = `session-${sid}`;
     remoteMetaFlock.set(['e', room], true);
@@ -1202,7 +1200,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
       return result;
     };
 
-    // 1. Independent TS peer creates a Today page first (2026-12-14) -> Rust list/read/search reads it back.
     const tsDate = '2026-12-14';
     const tsDocId = `today-${encodeURIComponent(userId)}-${tsDate}`;
     const tsStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${tsDate}`)}`;
@@ -1267,7 +1264,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
     assert.equal(searched.hits.length, 1);
     assert.equal(searched.hits[0].text, 'Seed from TS peer');
 
-    // 2. Rust creates a nested outline page (2026-12-15) -> independent TS peer reads back exact tree.
     const rustDate = '2026-12-15';
     const rustDocId = `today-${encodeURIComponent(userId)}-${rustDate}`;
     const rustStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${rustDate}`)}`;
@@ -1321,7 +1317,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
     assert.equal(initialTree[1].text, 'Ship');
     assert.equal(initialTree[1].todo, 'todo');
 
-    // 3. edit with expectText conflict fails, valid edit succeeds and syncs to TS peer.
     const conflictEdit = await callTodayRaw('lody_today_edit', 'edit', {
       date: rustDate,
       ref: shipId,
@@ -1343,7 +1338,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
       10_000
     );
 
-    // 4. todo mutations (done, clear) sync to TS peer.
     await callToday('lody_today_edit', 'todo', {
       date: rustDate,
       refs: [step1Id],
@@ -1363,7 +1357,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
       10_000
     );
 
-    // 5. move: reorder Ship v1 before Plan, then move Plan after Ship v1 (same-parent move).
     await callToday('lody_today_edit', 'move', {
       date: rustDate,
       refs: [shipId],
@@ -1392,7 +1385,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
       10_000
     );
 
-    // 6. rm: non-recursive rejected on parent with children; recursive deletes subtree and syncs to TS peer.
     const rmBlocked = await callTodayRaw('lody_today_edit', 'rm', {
       date: rustDate,
       refs: [planId],
@@ -1414,7 +1406,6 @@ test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS pe
       10_000
     );
 
-    // 7. Outage -> pending -> recovery -> synced
     blockTodayWrites = true;
     const pendingEdit = await callToday('lody_today_edit', 'edit', {
       date: rustDate,

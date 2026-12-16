@@ -2,7 +2,7 @@ import type {
   ConversationSearchResult,
   ConversationSearchStatus,
 } from '@lody/shared/native-workspace-meta-ipc';
-import { getIpcServices } from './electron-ipc-client';
+import { getIpcServices, hasNativeWorkspaceMetaBridge } from './electron-ipc-client';
 
 export type {
   ConversationSearchGroup,
@@ -19,7 +19,7 @@ export type {
  * never expose the native engine IPC bridge.
  */
 export function isConversationSearchAvailable(): boolean {
-  if (typeof window === 'undefined' || window.ipc?.nativeWorkspaceMeta !== true) {
+  if (!hasNativeWorkspaceMetaBridge()) {
     return false;
   }
   const api = getIpcServices()?.nativeWorkspaceMeta;

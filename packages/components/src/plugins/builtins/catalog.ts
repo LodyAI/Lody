@@ -1,4 +1,5 @@
 import worktrees from './worktrees';
+import instabox from './instabox';
 import inlineAttachments from './inline-attachments';
 import pulse from './pulse';
 import { aquaManifest, aquaAssets } from './aqua';
@@ -6,8 +7,7 @@ import type { ClientCatalogInstallation } from '../client-host-provider';
 
 export const BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY =
   'lody:plugin-host:builtin-enablement:v1';
-export const BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY =
-  'lody:plugin-host:disabled-builtins:v1';
+export const BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY = 'lody:plugin-host:disabled-builtins:v1';
 
 /**
  * Opt-in built-ins stay disabled (`false`) by default even when the user
@@ -18,6 +18,7 @@ export const BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY =
 const BUILTIN_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = Object.freeze({
   'inline-attachments': false,
   pulse: false,
+  instabox: false,
 });
 
 function defaultBuiltinEnabled(pluginId: string): boolean {
@@ -145,6 +146,70 @@ export function builtinClientCatalog(
     return entry;
   }
   return [
+    builtin(
+      {
+        id: 'instabox',
+        version: '0.1.0',
+        title: 'InstaBox sandboxes',
+        description:
+          'Runs Sessions in an InstaBox cloud sandbox: creates the box, wakes it on demand and lets it suspend when idle.',
+        author: '@wibus',
+        stage: 'internal',
+        config: {
+          apiKey: {
+            type: 'secret',
+            label: 'InstaBox API key',
+            description: 'A key (ibk_...) with the machines:read and machines:write scopes.',
+            required: true,
+          },
+          registrationToken: {
+            type: 'secret',
+            label: 'Machine pairing token',
+            description:
+              'One-time lody_pair_ token from Add machine, used the first time a sandbox boots.',
+          },
+          templateId: {
+            type: 'string',
+            scope: 'machine',
+            label: 'Template',
+            default: 'agent-browser',
+          },
+          autoSuspendSeconds: {
+            type: 'number',
+            scope: 'machine',
+            label: 'Suspend when idle (seconds)',
+            default: 1800,
+            min: 300,
+            max: 1800,
+            step: 60,
+          },
+          deleteAfterHours: {
+            type: 'number',
+            scope: 'machine',
+            label: 'Delete the sandbox after (hours)',
+            default: 12,
+            min: 1,
+            max: 24,
+            step: 1,
+          },
+          bootstrapCommand: {
+            type: 'string',
+            scope: 'machine',
+            label: 'Bootstrap command',
+            description:
+              'Runs once in a new sandbox. Empty installs the Lody daemon with the pairing token above.',
+          },
+          daemonStartCommand: {
+            type: 'string',
+            scope: 'machine',
+            label: 'Daemon start command',
+            description:
+              'Runs after a wake that could not preserve the paused programs. Empty starts lody daemon in the background.',
+          },
+        },
+      },
+      { definition: instabox }
+    ),
     builtin(
       {
         id: 'worktrees',

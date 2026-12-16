@@ -6,7 +6,7 @@ import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import { leaseE2eeIdentity } from '@lody/shared/node/e2ee-identity';
 import { clearCachedCliE2eeKeyring, makeCliE2eeCustody, type MachineKeyring } from './custody';
-import { cliE2eeIdentityDirectory } from './retained-binding';
+import { CLI_E2EE_REMOTE_ACTIVATION_FILE, cliE2eeIdentityDirectory } from './retained-binding';
 import {
   acquirePairingMutex,
   MachinePairingJournalError,
@@ -265,7 +265,12 @@ export async function eraseRemovedWorkspace(options: {
           for (const name of ['custody', 'runtime'])
             await rm(join(directory, name), { recursive: true, force: true });
           clearCachedCliE2eeKeyring(join(directory, 'custody'));
-          for (const name of ['remote-bootstrap.json', 'activation.json', 'binding.json'])
+          for (const name of [
+            CLI_E2EE_REMOTE_ACTIVATION_FILE,
+            'remote-bootstrap.json',
+            'activation.json',
+            'binding.json',
+          ])
             await rm(join(directory, name), { recursive: true, force: true });
         });
         const journalResult = yield* Effect.result(openMachinePairingJournalLocked(directory));

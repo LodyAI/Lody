@@ -129,11 +129,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 ## Local projects
 
 - Project rows follow visibility: shared projects navigate and offer New chat;
-  only removal is owner-only.
+  removal is restricted to the machine owner or a shared workspace cloud machine.
 - Adding folders is workspace-scoped: say "Add folder"; the picker chooses the
   machine. Settings > Projects lists every addable machine, including empty ones,
   and passes `initialMachineId`. `useAddLocalProjectMachines` owns the addable set
-  and `canAddProjects`; do not rederive them per surface. Onboarding alone uses
+  and `ownership`; do not rederive them per surface. Onboarding alone uses
   the this-machine desktop picker.
 - Local directory registration and standalone display are independent. Missing
   `standaloneVisible` means visible. Standalone lists filter hidden registrations;

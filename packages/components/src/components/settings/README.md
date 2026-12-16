@@ -12,9 +12,10 @@ group with no visible entry is not drawn. Settings opens on Preferences.
 
 A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
 is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page
-(Keyboard shortcuts from Preferences, GitHub connection from Projects, Shared
-links and Import & export from workspace General). While it is open the nav
-highlights the parent, the desktop pane title names the parent as a way back,
+(Keyboard shortcuts from Preferences, Shared links and Import & export from
+workspace General). Git integrations (`github`) is a top-level entry under
+Workspace covering both GitHub and machine-scoped GitLab hosts. While a sub-page
+is open the nav highlights the parent, the desktop pane title names the parent as a way back,
 and mobile Back returns to the parent page. The row is absent wherever the
 sub-page could not open. Appearance is no longer a tab: its rows live in
 Preferences, and `/settings/appearance` and `lody://settings/appearance` open
@@ -23,7 +24,7 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
-Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; the GitHub sub-page seeds repository search from a `github:<owner/repo>` project key. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; Git integrations accepts `github:<owner/repo>` to search GitHub or `gitlab:<instanceId>` to open project switches on the targeted machine. An empty GitLab instance ID selects the first connected instance. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
 
 ## Loading settings
 
@@ -88,6 +89,32 @@ remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
 
+## Refreshing provider models
+
+Each Provider row's refresh button, and the composer's Agent list for the
+selected Provider, request the model list and each model's options. A sign-in
+request or an explicitly empty model selector is a failed refresh, even when
+the machine answered. A provider without a model selector can still succeed.
+On failure, show when the previous list was cached for this machine, provider
+and runtime. Check the saved model choices directly, including registry and
+custom providers. An empty model selector overrides any legacy model array.
+The timestamp can predate a successful check that returned unchanged data.
+It describes the previous list even if the refresh replaced it with an empty one.
+
+## Built-in runtime status
+
+The Provider list shows the launchable version by the name and the download
+target alongside the update action. The machine marks each managed row with
+`usesManagedRuntime` because its published copy omits all executable paths.
+Older rows without that marker leave version checks to the editor, which reads
+the owner's configuration. The list never wakes a sleeping cloud machine.
+
+Rows and the editor share one status read per workspace runtime, machine and
+harness. Only a machine advertising `managedRuntimeUpdates` receives
+`includeRuntimeUpdate`. Observation pauses while hidden and stops with the last
+subscriber. Explicit installs recheck status even after a timeout.
+See [runtime selection](../../../../../apps/cli/src/agent/README.md#managed-runtimes).
+
 ## Provider sign-in
 
 Built-in providers share the browser handoff and waiting states. Codex displays a
@@ -95,6 +122,21 @@ device code for the browser. Claude Code can accept a code returned by the
 browser if the automatic handoff fails. Antigravity signs in with Google and
 waits for the code or final browser URL to be pasted back into the panel.
 **Submitted** confirms receipt of that result, not a completed sign-in.
+
+Authorization panels also expose a **Copy link** action (including
+**Authorize and copy link** when URL consent is pending, accepting consent without
+launching the browser) alongside opening the browser, and suppress automatic browser
+launch for isolated account profiles (`accountProfile` or `codexAuth`) so users can
+sign in with a separate browser profile or private window; both actions perform their
+popup-window preparation or clipboard copy synchronously before awaiting consent RPCs.
+Account-mode defaults, ToS notices, and `runtimeOverrides` clearing on isolated mode live in
+[`agent-account-mode.ts`](agent-account-mode.ts): on creation, the
+first builtin provider for an agent type defaults to the machine default home,
+subsequent providers default to a new isolated account profile (or `ChatGPT` for
+Codex), and all isolated profiles permit in-place re-authentication in edit mode.
+Antigravity and Kimi Code stay on machine-default auth per vendor Terms of Service
+and surface explicit notices in Settings via exhaustive agent matching; supported isolated
+profiles display a lightweight ToS compliance reminder.
 
 ## Lody Agent setup
 
@@ -193,11 +235,12 @@ the capability probe sets them on its session, so the advertised `currentValue` 
 the default; `readAgentStartDefaults` lets them win over the device's last-used run
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
 unset from them, which covers CLI and MCP sessions. A write re-probes each written
-machine. Device-level settings such as the subagent model are editable only when
-supported by the selected machine. The Plugins page toggles the selected
-machine's `mcpDefault` row in device scope (or workspace `enabledByDefault` in
-profile scope), and lists Sorbet's built-in plugins, which Sorbet configures per
-conversation.
+machine; one that some machines refuse names every device it missed, with the store's
+reason, and retries only those devices. Device-level settings such as the subagent
+model are editable only when supported by the selected machine. The Plugins page
+toggles the selected machine's `mcpDefault` row in device scope (or workspace
+`enabledByDefault` in profile scope), and lists Sorbet's built-in plugins, which
+Sorbet configures per conversation.
 
 ## MCP server rows
 
@@ -241,6 +284,19 @@ ring grid changes inside that frame. Whole-view opacity fades handle the handoff
 calendar cells render together without individual reveal animations. The
 [transition decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-usage-range-transition.md)
 records the misplaced-chart reproduction and browser coverage.
+
+## Adding machines
+
+Settings → Machines (header and empty state) and the new-chat machine menu both
+open Add machine through `useMachinePairingEntry`. `MachinePairingHost`, mounted
+once in `AuthenticatedWorkspaceContent`, owns the request for each account and
+workspace: it subscribes to its status, renders the Connect machine dialog, and
+shows the connected toast once when the dialog is closed. A registered, expired
+or cancelled request is never reopened, so Add machine then mints a fresh
+one-time command. A landing selects a paired machine only if it was open when
+that request registered (`usePairedMachineAutoSelect`). Entries stay visible but
+disabled with the reason in local-only builds and in encrypted workspaces whose
+device cannot pair a remote machine.
 
 ## Machine connection marks
 

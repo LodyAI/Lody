@@ -10,7 +10,7 @@ import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
 } from '@/components/shared/acp-selector-options';
-import { type MachineId } from '@lody/shared';
+import { normalizePermissionModeId, type MachineId } from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 
@@ -27,12 +27,12 @@ const styles = stylex.create({
  */
 export const getModeIcon = (modeId: string | null): ReactNode => {
   const glyph = stylex.props(composerSurface.glyph14);
-  switch (modeId) {
+  switch (modeId ? normalizePermissionModeId(modeId) : modeId) {
     case 'plan':
       return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
-    case 'acceptEdits':
+    case 'accept-edits':
       return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
-    case 'dontAsk':
+    case 'dont-ask':
       return <ShieldOff {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
     case 'read-only':
       return <Eye {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;

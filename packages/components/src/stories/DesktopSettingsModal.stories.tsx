@@ -34,7 +34,10 @@ import {
 import { PLATFORM_CAPABILITIES, type CloudApi } from '@lody/platform';
 import { PlatformContext, usePlatform } from '@lody/platform/react';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import {
+  workspaceContentModeAtom,
+  type WorkspaceContentMode,
+} from '@/atoms/workspace-content-mode';
 import {
   lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
@@ -57,7 +60,29 @@ import type {
  * Agent Roles uses a read-only catalog fixture; Machines uses an isolated runtime
  * fixture with the real page. Other runtime-heavy tabs need a live workspace.
  */
-function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNode }) {
+function OpenModalAt({
+  tab,
+  encrypted = false,
+  children,
+}: {
+  tab: SettingsTabId;
+  encrypted?: boolean;
+  children: ReactNode;
+}) {
+  const descriptor: NonNullable<WorkspaceContentMode['descriptor']> = encrypted
+    ? {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        genesisHash: 'ab'.repeat(32),
+        cryptoOrgId: 'ab'.repeat(32),
+        activation: 'control-only',
+      }
+    : {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      };
   useHydrateAtoms([
     [settingsDialogOpenAtom, true],
     [settingsActiveTabAtom, tab],
@@ -70,11 +95,7 @@ function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNod
         accountId: 'settings-story-user',
         workspaceId: 'settings-story-workspace',
         workspaceSlug: 'lody',
-        descriptor: {
-          workspaceId: 'settings-story-workspace',
-          contentMode: 'plaintext',
-          contentModeVersion: 1,
-        },
+        descriptor,
       },
     ],
   ] as const);
@@ -588,6 +609,7 @@ function SettingsModalStory({
   solo = false,
   noneShared = false,
   machinesListOnly = false,
+  encrypted = false,
 }: {
   tab: SettingsTabId;
   roles?: readonly AgentRole[];
@@ -598,6 +620,7 @@ function SettingsModalStory({
   noneShared?: boolean;
   /** Start on the Machines fleet list instead of opening a specific machine detail. */
   machinesListOnly?: boolean;
+  encrypted?: boolean;
 }) {
   return (
     <SettingsStoryProviders
@@ -618,7 +641,7 @@ function SettingsModalStory({
         ) : (
           <CloudPreviewPlatform>
             <Provider>
-              <OpenModalAt tab={tab}>
+              <OpenModalAt tab={tab} encrypted={encrypted}>
                 {tab === 'agent-roles' ? (
                   <RolesCatalogFixture roles={roles}>
                     <DesktopSettingsModal />
@@ -727,6 +750,11 @@ export const PromptsEmptyTab: Story = {
 /** Workspace › General: name and icon, Sharing & export rows, danger zone. */
 export const WorkspaceGeneralTab: Story = {
   render: () => <SettingsModalStory tab="workspace" />,
+};
+
+/** An encrypted workspace adds Encryption to the Workspace group. */
+export const EncryptedWorkspaceGeneralTab: Story = {
+  render: () => <SettingsModalStory tab="workspace" encrypted />,
 };
 
 /** Workspace › Members: the member list, invitations and the invite action. */

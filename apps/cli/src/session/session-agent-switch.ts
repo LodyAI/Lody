@@ -67,6 +67,8 @@ export class AgentSwitchCommitError extends Data.TaggedError('AgentSwitchCommitE
 export type SwitchLaunchOverlay = {
   readonly agentConfigId?: AgentConfigId;
   readonly codexAuth?: SessionConfig['codexAuth'];
+  readonly accountProfile?: SessionConfig['accountProfile'];
+  readonly profileSharedAssets?: SessionConfig['profileSharedAssets'];
   readonly env?: Record<string, string>;
   readonly customAcp?: SessionConfig['customAcp'];
   readonly runtimeOverrides?: SessionConfig['runtimeOverrides'];
@@ -110,7 +112,6 @@ export function isActiveHandoverPlan(plan: TurnHandoverPlan): plan is ActiveHand
 export type TurnHandoverPreparePorts = {
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
-  readonly workspaceId: SessionConfig['workspaceId'];
   readonly workspaceDocument: Parameters<
     typeof resolveSessionLaunchSnapshot
   >[0]['workspaceDocument'] & {
@@ -240,7 +241,14 @@ export function shouldRetireMountedSessionForAgentIdentity(args: {
 export function applySwitchLaunchOverlay(
   target: Pick<
     SessionConfig,
-    'agentConfigId' | 'codexAuth' | 'env' | 'customAcp' | 'runtimeOverrides' | 'magpieGatewayUrl'
+    | 'agentConfigId'
+    | 'codexAuth'
+    | 'accountProfile'
+    | 'profileSharedAssets'
+    | 'env'
+    | 'customAcp'
+    | 'runtimeOverrides'
+    | 'magpieGatewayUrl'
   >,
   overlay: SwitchLaunchOverlay,
   fallback?: Pick<
@@ -256,6 +264,8 @@ export function applySwitchLaunchOverlay(
     target.agentConfigId = overlay.agentConfigId;
   }
   target.codexAuth = overlay.codexAuth;
+  target.accountProfile = overlay.accountProfile;
+  target.profileSharedAssets = overlay.profileSharedAssets;
   target.env = overlay.env;
   target.customAcp = overlay.customAcp ?? fallback?.customAcp ?? undefined;
   target.runtimeOverrides = overlay.runtimeOverrides ?? fallback?.runtimeOverrides ?? undefined;
@@ -428,6 +438,8 @@ function validateSwitchTargetConfig(args: {
     launchOverlay: {
       agentConfigId: targetAgentConfigId,
       codexAuth: resolvedLaunch?.codexAuth,
+      accountProfile: resolvedLaunch?.accountProfile,
+      profileSharedAssets: resolvedLaunch?.profileSharedAssets,
       env: resolvedLaunch?.env,
       customAcp: resolvedLaunch?.customAcp,
       runtimeOverrides: resolvedLaunch?.runtimeOverrides,
@@ -531,7 +543,6 @@ export const prepareTurnHandover = Effect.fnUntraced(function* (args: {
       Promise.all([
         resolveSessionLaunchSnapshot({
           workspaceDocument: ports.workspaceDocument,
-          workspaceId: ports.workspaceId,
           machineId: ports.machineId,
           sessionId: ports.sessionId,
           sessionMeta: meta,

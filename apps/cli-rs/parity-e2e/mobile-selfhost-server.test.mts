@@ -991,9 +991,7 @@ for (const mode of ['direct', 'portless', 'flags'] as const) {
         if (daemonPid) {
           try {
             process.kill(daemonPid, 'SIGKILL');
-          } catch {
-            /* empty */
-          }
+          } catch {}
         }
       }
     }
@@ -1407,7 +1405,6 @@ test(
       { available: true }
     );
 
-    // Multi-workspace E2EE + e2eeMembers + e2eeJoinMailbox full cryptographic roundtrip
     const ownerPrepared = await Effect.runPromise(ownerNode.custody.prepareDevice());
     const ownerMembershipId = expectOkResult(Bytes.membershipId(randomBytes(16)));
     const ownerAcctId = expectOkResult(accountUserId(owner.user.id));
@@ -1549,7 +1546,6 @@ test(
     );
     assert.equal(readReq.requestId, submitted.requestId);
 
-    // Owner declares initial capabilities at position 1, then admits Member on the ledger and claims
     const capCmd = expectOkResult(
       prepareLedgerCommand(view1, expectOkResult(Bytes.deviceId(ownerDev.deviceId)), {
         _tag: 'DeclareCapabilities',
@@ -1619,7 +1615,6 @@ test(
     );
     assert.equal(guestWorkspaces.length, 0);
 
-    // Test reject + revoke + retire lifecycle on a second invitation
     const rejectToken = randomBytes(16).toString('hex');
     const rejectOffer = await Effect.runPromise(
       signMemberOffer(
@@ -1704,7 +1699,6 @@ test(
       { status: 'unavailable' }
     );
 
-    // Full e2eeJoinMailbox:* roundtrip (begin -> status -> readRequest -> publish -> claim + cancel)
     const joinPrepared = await Effect.runPromise(ownerJoinNode.custody.prepareDevice());
     const joinSessionBytes = randomBytes(16);
     const joinSessionHex = Buffer.from(joinSessionBytes).toString('hex');
@@ -1858,7 +1852,6 @@ test(
       await getJson(siteUrl + '/api/auth/convex/token', ownerTok)
     ).json()) as { token: string };
 
-    // 1. CLI device authorization + deviceAuth:validateCliToken (both TS direct & Convex formats)
     const devCodeRes = await postJson(siteUrl + '/api/auth/device/code', {
       client_id: 'lody-cli',
     });
@@ -1917,7 +1910,6 @@ test(
     assert.equal(convexValidate.valid, true);
     assert.equal(convexValidate.userId, testAccount.userId);
 
-    // 2. e2eeAccountPairing:listPending parity & accountSecurityEvents:list
     const pairingSecret = randomBytes(16);
     const pairingKeys = expectOkResult(derivePairingKeys(pairingSecret));
     const expiresAt = Date.now() + 180_000;
@@ -1980,7 +1972,6 @@ test(
     }>('query', 'accountSecurityEvents:list', { limit: 10 }, ownerJwt);
     assert.ok(secPage.events.some((e) => e.kind === 'vault_replacement_reserved'));
 
-    // 3. Wire canary detection across newly added routes & fast POST /__reset (<200ms)
     const canarySecret = `CANARY_MULTI_${randomBytes(6).toString('hex')}`;
     const regCanary = await postJson(convexUrl + '/__audit/canaries', {
       label: 'userPrompt',
@@ -2147,7 +2138,6 @@ test(
       })
     ).json()) as { token: string };
 
-    // Wait for Rust daemon to connect and announce machine presence over /ds/ws
     const presenceWs = new WebSocket(`${server.wsOrigin}/ds/ws`, DS_WS_SUBPROTOCOL_V1_1, {
       ca: caPem,
       headers: { authorization: `Bearer ${streamsToken}` },

@@ -60,6 +60,8 @@ type SessionVisibilityOptions = {
   readSharedSessions?: ReadonlyMap<string, SessionReadGrants>;
   sessionsById?: ReadonlyMap<string, SessionMachineRecord>;
   ownedMachineIds?: ReadonlySet<MachineId>;
+  /** Machines whose local projects are all open by machine policy (verified shared Cloud Machines). */
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>;
   /** The workspace being shown; scopes import fences to the import that set them. */
   workspaceId?: string | null;
 };
@@ -84,11 +86,13 @@ export function isLocalProjectSession(
 export function isSessionMachineAvailable(
   session: SessionMachineRecord | null | undefined,
   visibleMachineIds: ReadonlySet<MachineId>,
-  visibleLocalProjectKeys: ReadonlySet<string>
+  visibleLocalProjectKeys: ReadonlySet<string>,
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): boolean {
   if (!session?.machineId || !visibleMachineIds.has(session.machineId as MachineId)) return false;
   return (
     !isLocalProjectSession(session) ||
+    Boolean(openLocalProjectMachineIds?.has(session.machineId as MachineId)) ||
     visibleLocalProjectKeys.has(
       getLocalProjectVisibilityKey(session.machineId, session.project.localProjectId)
     )
@@ -99,7 +103,8 @@ export function isSessionMachineAvailable(
 export function availableLocalHistoryMachineIds(
   sessions: readonly (SessionMachineRecord & { id: string })[],
   visibleMachineIds: ReadonlySet<MachineId>,
-  visibleLocalProjectKeys: ReadonlySet<string>
+  visibleLocalProjectKeys: ReadonlySet<string>,
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): MachineId[] {
   return [
     ...new Set(
@@ -107,7 +112,12 @@ export function availableLocalHistoryMachineIds(
         .filter(
           (session) =>
             isLocalProjectSession(session) &&
-            isSessionMachineAvailable(session, visibleMachineIds, visibleLocalProjectKeys)
+            isSessionMachineAvailable(
+              session,
+              visibleMachineIds,
+              visibleLocalProjectKeys,
+              openLocalProjectMachineIds
+            )
         )
         .map((session) => session.machineId as MachineId)
     ),
@@ -119,7 +129,8 @@ export function isSessionEditableToUser(
   visibleMachineIds: ReadonlySet<MachineId>,
   visibleLocalProjectKeys: ReadonlySet<string>,
   _currentUserId?: string | null,
-  ownedMachineIds?: ReadonlySet<MachineId>
+  ownedMachineIds?: ReadonlySet<MachineId>,
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): boolean {
   if (typeof session.machineId !== 'string') {
     return false;
@@ -127,6 +138,7 @@ export function isSessionEditableToUser(
   if (ownedMachineIds?.has(session.machineId as MachineId)) return true;
   if (!visibleMachineIds.has(session.machineId as MachineId)) return false;
   if (isLocalProjectSession(session)) {
+    if (openLocalProjectMachineIds?.has(session.machineId as MachineId)) return true;
     return visibleLocalProjectKeys.has(
       getLocalProjectVisibilityKey(
         session.machineId as MachineId,
@@ -143,7 +155,8 @@ export function isSessionVisibleToUser(
   visibleMachineIds: ReadonlySet<MachineId>,
   visibleLocalProjectKeys: ReadonlySet<string>,
   currentUserId?: string | null,
-  ownedMachineIds?: ReadonlySet<MachineId>
+  ownedMachineIds?: ReadonlySet<MachineId>,
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): boolean {
   return (
     (!!currentUserId && session.userId === currentUserId) ||
@@ -152,7 +165,8 @@ export function isSessionVisibleToUser(
       visibleMachineIds,
       visibleLocalProjectKeys,
       currentUserId,
-      ownedMachineIds
+      ownedMachineIds,
+      openLocalProjectMachineIds
     )
   );
 }
@@ -180,7 +194,8 @@ export function resolveSessionVisibilityState(
       visibleMachineIds,
       visibleLocalProjectKeys,
       options.currentUserId,
-      options.ownedMachineIds
+      options.ownedMachineIds,
+      options.openLocalProjectMachineIds
     )
   ) {
     return 'visible';
@@ -189,9 +204,11 @@ export function resolveSessionVisibilityState(
     return 'hidden';
   }
 
-  const visibilityLoading = isLocalProjectSession(session)
-    ? options.machineVisibilityLoading || options.localProjectVisibilityLoading
-    : options.machineVisibilityLoading;
+  const visibilityLoading =
+    isLocalProjectSession(session) &&
+    !options.openLocalProjectMachineIds?.has(session.machineId as MachineId)
+      ? options.machineVisibilityLoading || options.localProjectVisibilityLoading
+      : options.machineVisibilityLoading;
   return visibilityLoading ? 'loading' : 'hidden';
 }
 
@@ -211,7 +228,8 @@ export function filterSessionsByVisibility<T extends SessionMachineRecord>(
   ownedMachineIds?: ReadonlySet<MachineId>,
   readSharedSessions?: ReadonlyMap<string, SessionReadGrants>,
   sessionsById?: ReadonlyMap<string, SessionMachineRecord>,
-  workspaceId?: string | null
+  workspaceId?: string | null,
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): T[] {
   if (sessions.length === 0) return [];
   if (
@@ -230,6 +248,7 @@ export function filterSessionsByVisibility<T extends SessionMachineRecord>(
         currentUserId,
         workspaceHistoryReadable,
         ownedMachineIds,
+        openLocalProjectMachineIds,
         readSharedSessions,
         sessionsById,
         workspaceId,

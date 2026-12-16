@@ -140,8 +140,7 @@ the reasoning behind those rules.
 - `chat-failed-error-report.ts` owns raw error extraction; `view.tsx`'s
   `AgentNoticeBanner` renders warnings and failures, and
   `build-chat-stream-items.ts` folds them onto the emitting turn. Invariants live
-  in [agent-notices.md](agent-notices.md). `chat-failed-detail-dialog.tsx` is the
-  retired modal, no longer reached from the conversation.
+  in [agent-notices.md](agent-notices.md).
   `terminal-component.tsx` / `terminal-preview.ts` own terminal output;
   `tool-call-detail.tsx` is an expanded tool step's sheet.
   `tool-call-command.ts` formats its command and suppresses text echoes whose
@@ -478,7 +477,12 @@ Markdown from rendered content; it does not promise byte-identical source syntax
 Clicking Quote inserts directly at the composer's last used caret and returns focus
 there. Questions are typed in the main composer. Its height follows the committed
 editor layout; after reaching the row limit, internal scrolling keeps the caret
-visible. `Chat/MessageQuotes` includes caret/growth and scrollable-draft stories.
+visible. Clicking a sent quote chip reverse-matches earlier turns via
+`message-quote-navigation.ts`, expands folded work or collapsed user text when
+needed, scrolls to the original passage and highlights it transiently (via CSS
+Custom Highlight API with a block-level fallback), opening a read-only Markdown
+snapshot dialog/drawer only when the origin is absent. `Chat/MessageQuotes`
+includes caret/growth and scrollable-draft stories.
 
 The [decision note](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-conversation-text-selection.md)
 records lifecycle, alternatives, and platform verification limits.

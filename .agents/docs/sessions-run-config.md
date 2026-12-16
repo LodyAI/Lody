@@ -245,7 +245,22 @@ this page is the full text of the rules summarised there.
   generations; remote Turns and navigation preserve unsent edits. Returning to the
   same target restores its draft. Confirmed deletion and account teardown invalidate
   stale callbacks. See [private run-config drafts](../../specs/session-run-config-drafts.md).
-  Landing and new-session drafts retain their component-local selection lifetime.
+  `useAcpSessionConfigSelectionState` chooses edit storage through a
+  discriminated `storage` union (`'local' | 'landing-draft' | 'session-draft'`),
+  and every storage mode shares one pure edit reducer (`applyAcpSessionConfigEditTable`
+  in `lib/acp-session-config-selection.ts`) for per-model option migration.
+  Chat Landing's unsent run-config edits and discriminated Role draft live in
+  `chatLandingRunConfigDraftsAtom` (mutated solely via
+  `updateChatLandingRunConfigDraftAtom`) keyed by `chatLandingDraftKey` and per
+  `${machineId}:${agentId}` target so desktop route unmounts preserve explicit
+  model, reasoning effort, mode, and option selections through first send;
+  reads fence purely without mutating the store so transient remount frames
+  (`targetKey === null` or unhydrated Role catalogs) never wipe stored edits.
+  Accepted sends, embedded-landing unmounts, and account teardown clear them;
+  keep this store separate from `sessionRunConfigDraftsAtom`, whose entries
+  `doc-meta.ts` probes as persisted session docs. Child-tab drafts persist
+  resolved selections on `DraftSessionTab` and merge flat overrides over
+  per-model agent defaults through `overlayFlatAcpSessionConfigPreferences`.
   Every accepted manual send (landing, child-tab draft or existing Session)
   records its run config through `learnAgentStartDefaults` as that Provider's
   device-local start values and as a Recently used entry, because a person who

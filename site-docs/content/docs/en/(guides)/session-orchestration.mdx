@@ -104,6 +104,8 @@ integration checks before its changes are ready to merge.
   working, failed, unread) into the parent row's indicator. Finished sub-conversations can be marked
   as settled by you or by the coordinating Agent (`settle`), or archived from the session list.
 
+`lody_session_chat` queues messages by default. `deliveryMode: "steer"` asks the Agent to change course and may fall back to the queue. With permission to stop another session you own, use `deliveryMode: "interrupt"` on a message or batch item. Lody queues the message first and targets only the turn it observed. Earlier messages keep their place. `interrupt_requested` acknowledges the request. The turn may still be finishing. `queued` gives no stop confirmation.
+
 ## Limits
 
 Session control is deliberately bounded: an Agent can inspect only Lody-owned conversation data and

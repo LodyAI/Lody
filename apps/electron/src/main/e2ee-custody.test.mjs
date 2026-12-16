@@ -805,7 +805,7 @@ void test('another OS process reopens encrypted identity and epoch data without 
       )
       const prefix = Buffer.from('lody-e2ee/local-epoch-key/v1\0')
       body.set(created.genesis.toBytes(), prefix.length)
-      body.set(publicKey, prefix.length + 32)
+      body.set(retainedDeviceId.toBytes(), prefix.length + 32)
       const encrypted = yield* Effect.promise(() => owner.installed.protect(body))
       yield* Effect.promise(() =>
         writeFile(join(directory, 'epoch.blob'), encrypted, { mode: 0o600 })

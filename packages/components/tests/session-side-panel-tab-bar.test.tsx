@@ -8,7 +8,6 @@ import {
   type SessionSidePanelTabItem,
 } from '../src/components/sessions/session-side-panel-tab-bar';
 import type { SidePanelTabSplit } from '../src/components/sessions/side-panel';
-import { PopupWindowShell } from '../src/lib/popup-window-portal';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -131,78 +130,5 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     await act(async () => root?.render(null));
     await settleLayout();
     for (const id of layoutIds) expect(projectionRoot.sharedNodes.has(id)).toBe(false);
-  });
-});
-
-describe('PopupWindowShell stylesheet mirroring', () => {
-  let root: Root | undefined;
-  let container: HTMLDivElement | undefined;
-
-  afterEach(async () => {
-    if (root) {
-      await act(async () => root?.unmount());
-    }
-    container?.remove();
-    root = undefined;
-    container = undefined;
-  });
-
-  it('mirrors body-linked production stylesheets and head styles into detached popup documents', async () => {
-    const bodyLink = document.createElement('link');
-    bodyLink.rel = 'stylesheet';
-    bodyLink.href = 'file:///app/assets/index.css';
-    document.body.appendChild(bodyLink);
-
-    const headStyle = document.createElement('style');
-    headStyle.textContent = '.drag-header { -webkit-app-region: drag; }';
-    document.head.appendChild(headStyle);
-
-    const popupDocument = document.implementation.createHTMLDocument('detached');
-    const fakePopup = { document: popupDocument, closed: false } as unknown as Window;
-
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    try {
-      await act(async () =>
-        root?.render(
-          createElement(
-            PopupWindowShell,
-            { target: { host: 'browser', popup: fakePopup }, title: 'PR #3789' },
-            createElement('div', null, 'body')
-          )
-        )
-      );
-
-      expect(popupDocument.title).toBe('PR #3789');
-      const mirroredLinks = Array.from(
-        popupDocument.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
-      );
-      expect(mirroredLinks.some((link) => link.getAttribute('href') === bodyLink.href)).toBe(true);
-      const mirroredStyles = Array.from(popupDocument.head.querySelectorAll('style')).map(
-        (style) => style.textContent
-      );
-      expect(mirroredStyles).toContain('.drag-header { -webkit-app-region: drag; }');
-
-      // Late style additions in head/body propagate through the shared observer,
-      // while unrelated body portals do not disturb mirrored stylesheets.
-      const unrelatedPortal = document.createElement('div');
-      document.body.appendChild(unrelatedPortal);
-      const lateStyle = document.createElement('style');
-      lateStyle.textContent = '.late-chunk { color: red; }';
-      document.head.appendChild(lateStyle);
-      await act(async () => {
-        await Promise.resolve();
-      });
-      const updatedStyles = Array.from(popupDocument.head.querySelectorAll('style')).map(
-        (style) => style.textContent
-      );
-      expect(updatedStyles).toContain('.late-chunk { color: red; }');
-      unrelatedPortal.remove();
-      lateStyle.remove();
-    } finally {
-      bodyLink.remove();
-      headStyle.remove();
-    }
   });
 });

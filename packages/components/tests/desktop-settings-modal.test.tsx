@@ -93,13 +93,14 @@ describe('desktop settings navigation', () => {
 
     expect(navGroups()).toEqual([
       { heading: null, items: ['account', 'preferences'] },
-      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects'] },
+      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
       { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
       { heading: null, items: ['about'] },
     ]);
     const label = (id: string) =>
       container!.querySelector<HTMLElement>(`[data-settings-tab-id="${id}"]`)?.textContent;
+    expect(label('github')).toBe('Git integrations');
     expect(label('agents')).toBe('AI Providers');
     expect(label('agent-roles')).toBe('Roles');
     expect(label('people')).toBe('Members');

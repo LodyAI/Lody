@@ -155,11 +155,17 @@ export class KeyDistributor extends Context.Service<
     prepareDelivery?(
       recipient: string
     ): Effect.Effect<{ readonly id: string; readonly frame: Uint8Array }, DistributionFailure>;
-    /** Discover one page of current eligible devices (1–100, default 100) and durably schedule missing deliveries. */
+    /**
+     * Discover one page of current eligible devices (1–100, default 100) and durably schedule missing deliveries.
+     * By default every device this sender has not served at its mailbox revision is scheduled.
+     * `missingOnly` schedules only those whose mailbox slot reports `NeedsEnvelope`, so a device
+     * another sender already served gets nothing. The hint only narrows ledger-verified targets.
+     */
     reconcileCurrentEpoch(
       limit?: number,
       cursor?: string | null,
-      recipients?: readonly string[]
+      recipients?: readonly string[],
+      missingOnly?: boolean
     ): Effect.Effect<
       {
         readonly scheduled: number;
@@ -285,9 +291,14 @@ export class KeyDistributor extends Context.Service<
             ? ('Revoked' as const)
             : null;
 
-      const schedule = Effect.fnUntraced(function* (epoch: number, target: string) {
-        const remote = yield* hint(epoch, target),
-          latest = yield* current();
+      const schedule = Effect.fnUntraced(function* (
+        epoch: number,
+        target: string,
+        missingOnly: boolean
+      ) {
+        const remote = yield* hint(epoch, target);
+        if (missingOnly && remote.status !== 'NeedsEnvelope') return false;
+        const latest = yield* current();
         if (
           latest.inspectState().epoch.number !== epoch ||
           !senderEligible(latest, self) ||
@@ -324,7 +335,8 @@ export class KeyDistributor extends Context.Service<
       const reconcile = Effect.fnUntraced(function* (
         limit: number,
         cursor: string | null,
-        recipients?: readonly string[]
+        recipients?: readonly string[],
+        missingOnly = false
       ) {
         if (
           !boundedPage(limit, cursor) ||
@@ -367,7 +379,7 @@ export class KeyDistributor extends Context.Service<
         // still checked in target order, and storage damage fails the whole page.
         const attempts = yield* Effect.forEach(
           selected,
-          (target) => Effect.result(schedule(epoch, target)),
+          (target) => Effect.result(schedule(epoch, target, missingOnly)),
           { concurrency: RECIPIENT_CONCURRENCY }
         );
         for (const [index, attempted] of attempts.entries()) {
@@ -505,8 +517,13 @@ export class KeyDistributor extends Context.Service<
         }),
 
         reconcileCurrentEpoch: Effect.fn('@lody/e2ee-core/KeyDistributor.reconcileCurrentEpoch')(
-          function* (limit = 100, cursor = null, recipients?: readonly string[]) {
-            return yield* gate.run(reconcile(limit, cursor, recipients));
+          function* (
+            limit = 100,
+            cursor = null,
+            recipients?: readonly string[],
+            missingOnly?: boolean
+          ) {
+            return yield* gate.run(reconcile(limit, cursor, recipients, missingOnly));
           }
         ),
         resumePendingDeliveries: Effect.fn(

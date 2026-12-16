@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from 'react';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 
 export const ACTIVE_TAB_MIN_WIDTH = 180;
 

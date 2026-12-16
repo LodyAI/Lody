@@ -17,9 +17,11 @@ import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockRowsByMachineIdsState } from '@/hooks/use-machine-flock-rows';
 import { useWorkspaceMcpCatalogActions } from '@/hooks/use-workspace-mcp-catalog';
+import { workspaceSecurityContextFromRuntime } from '@/lib/machine-access';
 import {
   putMachineMcpDefault,
   resolveMachineMcpDefaultManagement,
+  type MachineMcpDefaultAccess,
   type MachineMcpDefaultManagement,
 } from '@/lib/workspace-catalog-write';
 
@@ -61,14 +63,7 @@ export function useMachineMcpDefault(
     if (!localLoadedMachineIds.has(normalizedId)) return { status: 'loading', retry };
     const rows = rowsByMachineId.get(normalizedId) ?? {};
     return { status: 'ready', preference: getMachineFlockMcpDefault(rows), retry };
-  }, [
-    localFailedMachineIds,
-    localLoadedMachineIds,
-    normalizedId,
-    retry,
-    rowsByMachineId,
-    runtime,
-  ]);
+  }, [localFailedMachineIds, localLoadedMachineIds, normalizedId, retry, rowsByMachineId, runtime]);
 }
 
 export type ScopedMcpDefaults = {
@@ -110,24 +105,29 @@ export function useScopedMcpDefaults(
   const machineDefault = useMachineMcpDefault(machineId);
   const [saving, setSaving] = useState(false);
 
-  const access = useMemo(
+  const security = workspaceSecurityContextFromRuntime(runtime);
+  const access = useMemo<MachineMcpDefaultAccess | null>(
     () =>
       machineId
         ? {
             currentUserId: user?.id ?? null,
             machineOwnerUserId: machine?.ownerUserId ?? null,
+            workspaceMode: security.mode,
             isLocalMachine: machineId === localMachineId,
           }
         : null,
-    [localMachineId, machine?.ownerUserId, machineId, user?.id]
+    [localMachineId, machine?.ownerUserId, machineId, security.mode, user?.id]
   );
 
   const management = useMemo<MachineMcpDefaultManagement | { readonly kind: 'manage' }>(
     () =>
       machineId && access
-        ? resolveMachineMcpDefaultManagement({ machineId }, access)
+        ? resolveMachineMcpDefaultManagement(
+            { workspaceId: runtime?.workspaceId ?? null, machineId },
+            access
+          )
         : { kind: 'manage' },
-    [access, machineId]
+    [access, machineId, runtime?.workspaceId]
   );
 
   const status: 'loading' | 'failed' | 'ready' =

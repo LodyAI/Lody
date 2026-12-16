@@ -20,12 +20,14 @@ import { writeHeapSnapshot } from 'node:v8'
 import icon from '../../resources/icon.png?asset'
 import macIcon from '../../build/icon-mac.padded.png?asset'
 import aquaIcon from '../../resources/app-icons/aqua.png?asset'
+import trayIcon from '../../build/icon-win-transparent.png?asset'
 import { createElectronAppIconService } from './services/app-icon-service'
 import { handleDeepLink, initializeAuthDeepLinks } from './deep-link'
 import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { registerIpcServices } from './ipc/register-services'
+import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
   openMainWindow,
@@ -57,6 +59,7 @@ import { cancelRequestedRelaunch, relaunchIfRequested } from './relaunch-intent'
 import { applyPendingDesktopLocalReset } from './services/local-reset-service'
 import { TerminalRelay } from './services/terminal-relay'
 import { LoroDataPlaneRelay } from './services/loro-data-plane-relay'
+import { AppServerRuntime } from './services/app-server-runtime'
 import { NotificationService } from './services/notification-service'
 import { AuthService } from './services/auth-service'
 import { authClient } from './auth'
@@ -79,6 +82,7 @@ import {
   installElectronMainErrorReporting
 } from './posthog-error-reporting'
 import { IPC_PUSH_CHANNELS, IPC_SEND_CHANNELS } from '@lody/shared/electron-ipc'
+import { BrowserCookieImportService } from './services/browser-cookie-import-service'
 import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
@@ -115,6 +119,10 @@ export function startApplication(
   selfhost: Selfhost | null
 ): void {
   initNativeEngineSwitch()
+  const appServerCutover = initAppServerCutoverSwitch()
+  if (appServerCutover.enabled) {
+    Object.assign(process.env, appServerCutoverDaemonEnv(appServerCutover))
+  }
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,
@@ -295,14 +303,19 @@ export function startApplication(
         forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1'
       })
     })
+    const appServerRuntime = new AppServerRuntime({
+      authService,
+      getCutoverSwitch: () => appServerCutover
+    })
     const notificationService = new NotificationService(() => getMainWindow())
     const windowsTrayService = new WindowsTrayService({
-      iconPath: icon,
+      iconPath: trayIcon,
       productName: PRODUCT_NAME,
       openOrFocusMainWindow: () => openOrFocusMainWindow({ icon })
     })
     const windowBadgeService = new WindowBadgeService()
     const publicBrowserService = new PublicBrowserService()
+    const browserCookieImportService = new BrowserCookieImportService()
     bindWindowBadgeToBrowserWindows(windowBadgeService)
 
     if (!isLocalPlatform() && !safeStorage.isEncryptionAvailable()) {
@@ -349,8 +362,10 @@ export function startApplication(
       notificationService,
       terminalRelay,
       publicBrowserService,
+      browserCookieImportService,
       storageGuard,
       loroDataPlaneRelay,
+      appServerRuntime,
       windowBadgeService,
       globalShortcutsService,
       getMainWindow,
@@ -403,7 +418,24 @@ export function startApplication(
       hideWindowOnAutoLaunch
     })
     setWindowsTrayAvailable(windowsTrayService.start())
-    cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+    if (appServerCutover.enabled) {
+      void appServerRuntime
+        .start()
+        .then((started) => {
+          if (started && appServerRuntime.isHostControlActive) {
+            void appServerRuntime
+              .setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+              .catch(() => {})
+            return
+          }
+          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+        })
+        .catch(() => {
+          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+        })
+    } else {
+      cliService.autoStart(getMainWindow()?.webContents ?? undefined)
+    }
     appUpdaterService.start()
 
     let quitRecoveryOnly = false
@@ -436,6 +468,7 @@ export function startApplication(
           applicationRuntime.closeLegacy(),
           drainMainProcessQuitResources(
             [
+              appServerRuntime.createShutdownResource(),
               { name: 'e2ee', close: () => closeDesktopE2eeAccount({ quit: true }) },
               { name: 'error-reporting', close: flushElectronMainErrorReporting },
               { name: 'devbar', close: stopDevbarDevframeService }
@@ -506,7 +539,18 @@ export function startApplication(
         setWindowsTrayAvailable(windowsTrayService.start())
         appUpdaterService.start()
         resumeDesktopE2eeAccount()
-        cliService.autoStart(undefined)
+        if (appServerCutover.enabled) {
+          void appServerRuntime
+            .start()
+            .then((started) => {
+              if (!started || !appServerRuntime.isHostControlActive) {
+                cliService.autoStart(undefined)
+              }
+            })
+            .catch(() => cliService.autoStart(undefined))
+        } else {
+          cliService.autoStart(undefined)
+        }
         openOrFocusMainWindow({ icon })
         return true
       },

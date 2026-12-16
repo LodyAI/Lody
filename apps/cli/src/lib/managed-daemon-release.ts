@@ -48,6 +48,17 @@ export function getSeaContext(): SeaContext | null {
 export function getCliNodeExecutable(): string {
   return getSeaContext()?.nodePath ?? process.execPath;
 }
+/**
+ * Packaged/dev Electron runs the embedded CLI through the Electron binary,
+ * which needs `ELECTRON_RUN_AS_NODE=1` when invoked from session shells that
+ * strip it. SEA uses a standalone Node binary instead.
+ */
+export function cliNodeExecutableRequiresElectronRunAsNode(): boolean {
+  return (
+    getSeaContext() === null &&
+    Boolean(process.versions.electron || process.env.ELECTRON_RUN_AS_NODE)
+  );
+}
 export function managedDaemonRoot(): string {
   return path.join(getLodyDataDir(), 'daemon-managed');
 }

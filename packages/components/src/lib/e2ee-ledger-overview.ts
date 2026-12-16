@@ -22,8 +22,14 @@ export interface LedgerMemberOverview extends LedgerMemberLabel {
 
 /** One history row: who did what to whom, all from verified record fields. */
 export type LedgerEventSummary =
-  | { type: 'genesis'; actor: LedgerMemberLabel }
-  | { type: 'admitMember'; actor: LedgerMemberLabel | null; member: LedgerMemberLabel }
+  | { type: 'genesis'; actor: LedgerMemberLabel; device: string }
+  | {
+      type: 'admitMember';
+      actor: LedgerMemberLabel | null;
+      member: LedgerMemberLabel;
+      /** The new member's first device. */
+      device: string;
+    }
   | { type: 'setRole'; actor: LedgerMemberLabel | null; member: LedgerMemberLabel; role: Role }
   | { type: 'admitDevice'; actor: LedgerMemberLabel | null; device: string; kind: DeviceKind }
   | {
@@ -129,7 +135,7 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
       const membership = bytesToHex(body.membershipId.toBytes());
       admit(membership);
       deviceMember.set(signer, membership);
-      return { type: 'genesis', actor: label(membership) };
+      return { type: 'genesis', actor: label(membership), device: signer };
     }
     const actor = actorOf(body.signer);
     const op = body.operation;
@@ -137,8 +143,9 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
       case 'admitMember': {
         const membership = bytesToHex(op.membershipId.toBytes());
         admit(membership);
-        deviceMember.set(bytesToHex(deviceIdOf(op.request.keyBundle)), membership);
-        return { type: 'admitMember', actor, member: label(membership) };
+        const device = bytesToHex(deviceIdOf(op.request.keyBundle));
+        deviceMember.set(device, membership);
+        return { type: 'admitMember', actor, member: label(membership), device };
       }
       case 'setRole':
         return {
@@ -240,5 +247,5 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
   };
 }
 
-/** First 8 hex digits: enough to tell keys and IDs apart at a glance. */
-export const shortId = (hex: string) => hex.slice(0, 8);
+/** First 8 hex digits: enough to tell IDs apart at a glance. Devices and members alike. */
+export { shortE2eeDeviceId as shortId } from '@lody/shared/e2ee-device-notes';

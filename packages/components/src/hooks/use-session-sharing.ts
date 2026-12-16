@@ -6,6 +6,7 @@ import type { SessionMeta, WorkspaceId } from '@lody/shared';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleLocalProjects } from './use-visible-local-projects';
 import { useVisibleMachineMetas } from './use-visible-machine-metas';
+import { useVisibleMachineIdSet } from './use-visible-session-metas';
 import {
   getSessionSharingProjectKey,
   resolveSessionSharingState,
@@ -35,6 +36,7 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
   const teamSharingAvailable = useAppCapability('teamSharing');
   const access = useSessionAccess(scope);
   const machineIndex = useVisibleMachineMetas({ includeMachineFlock: false, ...scope });
+  const { openLocalProjectMachineIds } = useVisibleMachineIdSet(scope);
   const projectIndex = useVisibleLocalProjects({
     includeMemberOnly: true,
     includeMachineFlock: options.includeLocalProjectDetails ?? false,
@@ -105,6 +107,7 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
         currentUserId,
         machineAccessByMachineId: accessByMachineId,
         localProjectAccessByKey: accessByProjectKey,
+        openLocalProjectMachineIds,
         machineName: machine?.name,
         projectName: project?.name,
         isLoading,
@@ -153,6 +156,7 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
       currentUserId,
       accessByMachineId,
       accessByProjectKey,
+      openLocalProjectMachineIds,
       isLoading,
       access.views,
       sessionsById,

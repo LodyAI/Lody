@@ -23,6 +23,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - Project config from setup, `set_config_option` responses, and `config_option_update`.
   Present `configOptions` (including `[]`) replaces the snapshot; only omission falls back
   to the requested value, updating both replacement startup state and `currentValue`.
+  Stamp inbound `session/update` notifications before queueing; config RPC commits advance
+  the watermark to fence delayed updates, and pending updates suppress skips.
 - Convert Core `_meta.lody.goal` epoch seconds to durable milliseconds here, and normalize
   `limited` to the durable `blocked` status.
 - Keep both built-in `lody` MCP transports. INVARIANT: MCP tools must not run inside the
@@ -47,10 +49,14 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - `acp-runner.ts`: spawn + initialize + `newSession`/`loadSession` go through
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
   that gate.
-- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`. [Codex profiles](../../../../specs/codex-account-profiles.md)
-  forbid upstream keys in shared/child env. Process records delay deletion, never
-  restrict same-profile concurrency.
-  Catalog scans skip unreadable profiles with one warning per file; selected-account validation stays strict.
+- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`, and isolated profiles use
+  `managed-profile.ts` ([contract](README.md#managed-account-profiles),
+  [Codex](../../../../specs/codex-account-profiles.md),
+  [agents](../../../../specs/agent-account-profiles.md)). Forbid upstream keys, allow
+  in-place re-auth, keep leaf homes real directories, canonicalize `CLAUDE_CONFIG_DIR`,
+  isolate MiniMax (`MINIMAX_DATA_DIR`, NUL guard), exclude Antigravity/Kimi per ToS,
+  keep liveness-guarded two-file leases (never restrict concurrency), and fail closed on
+  logout or missing bound refs. Catalog scans skip unreadable profiles once; selected validation stays strict.
 - `deepseek-harness-runtime.ts` is not managed: no download/prefetch/override/auth.
   Keep npx argv for recovery. Windows uses npm JS without cmd.exe;
   npm, forwarder, DSH and Job children stay windowless, preserving stdio/env/containment.

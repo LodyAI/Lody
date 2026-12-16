@@ -223,14 +223,20 @@ renderer 持有的明文比现在少，但它不能随意指定房间来读。
 
 ### 7. Roost
 
-Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对方。
+Roost 历史继续作为独立于 Loro 文档的会话历史后端，与 native Loro 房间并行存在；两种历史格式互不迁移。native 的 Loro 和 Flock 房间承载 Meta、目录与 Session 控制面文档，而 Roost 会话历史保持在 `{workspaceId}:sh:{sessionId}` 流上。
 
-**两者各自承载的内容：**
+**线格式与加密边界：**
 
-- 明文和加密 Roost 历史均通过工作区 Loro Streams（`{workspaceId}:sh:{sessionId}`）的 explicit 模式直接同步：明文走 `lody` bucket，加密工作区走 `lody-ec` bucket 并使用 `LSCE v2`（`roost-update`，purpose code `10`，仅 update batch、禁止快照），同时保持独立的 Roost 内部作者签名键，并由执行机器对用户 turn（`entry.e2eeIntent`）与工具权限回复（`outcome.e2eeIntent`，kind `4`，绑定实际渲染提示与回复结果）均执行签名 `e2eeIntent` 验签授权；在工作区统一 epoch 密钥下，Roost 与 Loro 共用同一已接受的共享工作区内容边界（见[会话访问](session-access.zh.md#已接受的信任边界及后续阶段)），针对未共享机器成员的密码学强隔离落在执行与权限验签上；
-- 加密 Roost 历史 RPC（`session/history-read` / `session/history-write`）已移除；
-- native 的 Streams 房间承载 Meta、目录和 Session 的控制面文档；
-- Lody 在这里暂不使用引擎自带的 RoostStream 房间（加密 Roost 当前走 JS Streams 桥接，线格式与未来 native 引擎接管保持一致）。
+- 明文和加密 Roost 历史均通过工作区 Loro Streams（`{workspaceId}:sh:{sessionId}`）的 explicit 模式直接同步，遵循[Roost Streams 格式规范](roost-streams-format.zh.md)锁定的 `encodeItems` 批次编码与加密契约：明文走 `lody` bucket，加密工作区走 `lody-ec` bucket 并使用 `LSCE v2`（`roost-update`，purpose code `10`，51 字节 `envelope_aad`，仅 update batch、禁止快照），同时保持独立的 Roost 内部作者签名键，并由执行机器对用户 turn（`entry.e2eeIntent`，kind `1`）与工具权限回复（`outcome.e2eeIntent`，kind `4`，绑定实际渲染提示与回复结果）均执行签名 `e2eeIntent` 验签授权；
+- 在工作区统一 epoch 密钥下，Roost 与 Loro 共用同一已接受的共享工作区内容边界（见[会话访问](session-access.zh.md#已接受的信任边界及后续阶段)），针对未共享机器成员的密码学强隔离落在执行与权限验签上，而非按会话分流加密；
+- 加密 Roost 历史 RPC（`session/history-read` / `session/history-write`）已移除。
+
+**native 引擎接管与各端互通：**
+
+- 在原生引擎开关（`LODY_NATIVE_WORKSPACE_META` / `LODY_NATIVE_E2EE`）下，当宿主宣告 `roost_v04` + `roost_sync` 能力时，daemon/CLI（`apps/cli`）与 Electron 桌面端（`apps/electron` 经主进程 IPC 与 `@lody/shared/node/native-roost-{client,session}`）均通过原生引擎的 `RoostStream`（`roost_stream`）房间同步上述同一组 `{workspaceId}:sh:{sessionId}` 流与 `encodeItems` + `LSCE v2` 线格式；
+- **加解密与作者身份：** 桌面端与 daemon 的加密 Roost 房间复用宿主内引擎 keyring（第 5 节）；`e2eeIntent`（kind `1` / kind `4`）的签名与验签仍留在 Electron 主进程和 daemon（`@lody/e2ee-core`），桌面端按账号隔离的 Ed25519 Roost 作者种子以原子 `0o600` 文件留在主进程内，绝不暴露给 renderer；
+- **开启接管与回滚路径：** 开启开关时，daemon 接管旧版 Roost 流，桌面端则通过主进程在 Loro Session `mq` 去重前重放未确认的旧版浏览器 Roost IndexedDB（`lody-roost-replica-v2:*`）离线积压（第 4 节；见[设计文档](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions)）。旧版桌面端与 CLI 的 JS Roost 过渡路径（浏览器 `RoostHistoryReplica` 与 `@loro-dev/roost-node`）保留在关闭开关的回滚路径后，直到阶段 3 默认开启并完成观察期后移除；
+- **Web 与手机互通：** Web 与手机 webview 继续使用 JS `RoostHistoryReplica`（第 8 节），基于完全一致的线格式与原生桌面端和 daemon 互通。
 
 **授权语义一致：** 会话读权限与后端无关。明文和加密 Roost 均使用同一套[会话读准入](session-access.zh.md)，不增加按后端区分的授权。
 
@@ -304,6 +310,7 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
   - 第 9 节：owner 于 2026-12-05 在协调会话中的决定（三类数据、接法和 Shortcuts 的可见性），owner 于 2026-12-06 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#原生引擎-prompt-shortcutscode-collab-与-today)）。
 - **已检查**：
   - native 实现栈：draft PR #2902–#2942（顶层 `native-desktop-acceptance-fixes` @ `840f6d05`），以及设计文档 `.agents/docs/native-workspace-meta.md`。
+  - 第 7 节 native Roost 接入（里程碑 8）：PR #4022、#4024、#4099、#4110、#4079、#4130，[Roost Streams 格式规范](roost-streams-format.zh.md)，以及 [Desktop native Roost sessions](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions)。
   - loro-dev/loro-repo `main` @ `ad97aa3`：
     - `rust/packages/client`：remote、auth、status 类型；
     - `rust/npm/engine`：`ContentKeyring`；

@@ -34,7 +34,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   settings overlay. Rationale:
   [share inventory jump](../../../../../.agents/notes/implemented/feature/2026-09-15-share-inventory-session-jump.md).
 
-- Desktop Settings > Projects stacks every source (each machine, then GitHub
+- Desktop Settings > Projects lists enabled GitLab projects under their machine.
+  GitLab switches are device preferences scoped by user, workspace and machine.
+  The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
   a nested project window (header, page tabs) — never inline the editor beside the list.
   Mobile keeps the previous stacked list. Local-project deletion reuses
@@ -49,6 +51,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   content width. Never size columns from viewport breakpoints: the panel
   clips controls. Desktop Settings nav follows panel width; keep categories/drafts,
   reveal the selection and wrap actions.
+- Every Add machine entry shares one pairing request per account and workspace
+  ([how](README.md#adding-machines)). Closing a surface never cancels it; only
+  pending or claimed requests resume.
 - Agent configuration lives in `agent-config-dialog.tsx` plus `env-vars-textarea.tsx`.
   DeepSeek Harness official vs custom endpoint is dialog form state only: persist
   `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` (official always writes
@@ -71,11 +76,10 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   `--lody-font-ligatures` for conversation, code, and tool output.
 - Quota UI requires Core `rateLimits`; refresh also requires `query: true`.
   Keep cached values while the shared Provider RPC refreshes.
-- Provider rows show identity, read-only remaining quota, a direct flat forecast
-  action, and a persistent Provider `…` menu. The forecast action opens its dialog
-  in one step; no quota-details interstitial or forecast probability belongs in
-  the overview. Listing rows does not fetch forecasts:
-  [../codex-reset/AGENTS.md](../codex-reset/AGENTS.md).
+- Provider rows show identity, managed runtime version and progress, read-only remaining quota, a persistent
+  models-and-modes refresh button, and a persistent Provider `…` menu without Refresh. No quota-details interstitial belongs in the overview;
+  remaining windows stay visible directly in the row.
+  Only show runtime updates for published configurations marked `usesManagedRuntime` by the machine.
 - The usage share card is a fixed-format report, not a second `ChatShareCard`:
   fixed aspects, period = page range, headline = range total.
   Derive numbers through `usage-share-stats.ts` (stamp the metric on stats,
@@ -97,9 +101,13 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
 - Provider automation binds `agent-provider-add` to the actual resolved machine
   and `agent-config-dialog` to its captured machine through `data-machine-id`.
   Preserve these identities when selection falls back or a dialog remains open.
-  Add actions and the dialog itself must honor the provider list's workspace RPC
-  restriction before mounting probes or persisting a draft. Signed file RPC
-  availability does not grant provider management; same-machine IPC remains available.
+  Add actions and the dialog itself must honor `useAgentManagementReason` before
+  mounting probes or persisting a draft. It requires an owned, online machine
+  with `machineAgentConfig`, or the workspace's own cloud machine in an ordinary workspace.
+  An encrypted workspace also needs the encrypted channel or same-machine IPC; never enable
+  the general `rpc` feature there. Edits start from the machine's copy and
+  go through `machine-agent-control.ts`, never the shared document
+  ([Spec](../../../../../specs/machine-owned-agent-config.md)).
 - A settings record that names another configurable entity (machine, project, provider config, MCP server, Role, memory) opens that entity's own settings through `useOpenSettings().openSettings(tab, { machineId, projectKey, machineOwnerUserId, action })`, carrying the machine and item it names. Never land on a generic tab when the target accepts that context, never nest the control inside another interactive row, and leave an editor that holds a draft only through its discard confirmation.
 
 ## Agent Roles

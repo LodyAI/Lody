@@ -41,6 +41,8 @@ import {
   writeFile
 } from './e2ee-account-runtime-test-helpers.mjs'
 import { evidenceKeyBundle, possessionDigestOf } from '@lody/e2ee-core/protocol'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 
 void test('passive account inspection never reopens an absent or closed owner', async () => {
   let leases = 0,
@@ -2242,4 +2244,146 @@ void test('prepareDispatch confirms access loss after its reader closes through 
       await assert.rejects(ipc.status('workspace'))
     })
   }
+})
+
+void test('single-workspace owner close leaves sibling encrypted workspaces attached, while account switch and sign-out detach them', async (t) => {
+  const nativeWorkspaces = await import('./native-encrypted-workspaces.ts')
+  const directory = await mkdtemp(join(tmpdir(), 'desktop-native-detach-scope-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const lost = []
+  const closed = []
+  const off = nativeWorkspaces.onNativeAccessLost((workspaceId) => lost.push(workspaceId))
+  t.after(() => off())
+  const { api, notifyIdentity, publishIdentity } = await account({
+    directory,
+    identityStorage,
+    nativeWorkspaces,
+    custody: (path) =>
+      Effect.succeed({
+        directory: path
+      }),
+    bootstrap: () => Effect.succeed({}),
+    host: () => Effect.succeed({ beginCloseWorkspace: () => Effect.succeed(Effect.void) })
+  })
+  t.after(() => api.closeDesktopE2eeAccount())
+  await api.withDesktopE2eeAccount(() => Effect.void, 'ws-a')
+  await api.withDesktopE2eeAccount(() => Effect.void, 'ws-b')
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-a',
+    'acc1',
+    Promise.resolve({ close: () => closed.push('ws-a') })
+  )
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-b',
+    'acc1',
+    Promise.resolve({ close: () => closed.push('ws-b') })
+  )
+  await api.resetDesktopE2eeIdentity({ workspaceId: 'ws-b', resetId: randomUUID() })
+  await Promise.resolve()
+  assert.deepEqual(lost, ['ws-b'])
+  assert.deepEqual(closed, ['ws-b'])
+  assert.ok(nativeWorkspaces.attachedNativeWorkspace('ws-a', 'acc1'))
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-b', 'acc1'), undefined)
+
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-unopened',
+    'acc1',
+    Promise.resolve({ close: () => closed.push('ws-unopened') })
+  )
+  await api.resetDesktopE2eeIdentity({ workspaceId: 'ws-unopened', resetId: randomUUID() })
+  await Promise.resolve()
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-unopened', 'acc1'), undefined)
+  assert.deepEqual(closed, ['ws-b', 'ws-unopened'])
+
+  const epochBeforeSameUserRefresh = nativeWorkspaces.nativeWorkspaceEpoch('ws-a')
+  notifyIdentity()
+  assert.equal(nativeWorkspaces.nativeWorkspaceEpoch('ws-a'), epochBeforeSameUserRefresh)
+
+  publishIdentity('acc2')
+  await Promise.resolve()
+  assert.deepEqual([...new Set(lost)], ['ws-b', 'ws-unopened', 'ws-a'])
+  assert.deepEqual(closed, ['ws-b', 'ws-unopened', 'ws-a'])
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-a', 'acc1'), undefined)
+
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-c',
+    'acc2',
+    Promise.resolve({ close: () => closed.push('ws-c') })
+  )
+  await api.closeDesktopE2eeAccount()
+  await Promise.resolve()
+  assert.deepEqual([...new Set(lost)], ['ws-b', 'ws-unopened', 'ws-a', 'ws-c'])
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-c', 'acc2'), undefined)
+  assert.deepEqual(closed, ['ws-b', 'ws-unopened', 'ws-a', 'ws-c'])
+})
+
+void test('E2eeIpc.close emits single-sender workspace close while sibling readers remain and detaches when the last reader leaves', async (t) => {
+  const nativeWorkspaces = await import('./native-encrypted-workspaces.ts')
+  const senderClosed = []
+  const detached = []
+  const offSender = nativeWorkspaces.onNativeSenderWorkspaceClosed((senderId, workspaceId) =>
+    senderClosed.push(`${senderId}:${workspaceId}`)
+  )
+  const offLost = nativeWorkspaces.onNativeAccessLost((workspaceId) => detached.push(workspaceId))
+  t.after(() => {
+    offSender()
+    offLost()
+  })
+  const senderA = Object.assign(new EventEmitter(), {
+    id: 101,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  const senderB = Object.assign(new EventEmitter(), {
+    id: 102,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  let activeSender = senderA
+  const { api, directory } = await nativeAccountFixture(
+    t,
+    identityStorage,
+    undefined,
+    nativeWorkspaces
+  )
+  await createAccountWorkspace(api, 'ws-multi')
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    electron: { app: { getPath: () => directory }, BrowserWindow: {}, dialog: {} },
+    'electron-ipc-decorator': {
+      IpcMethod: () => (_target, _name, descriptor) => descriptor,
+      getIpcContext: () => ({ event: { sender: activeSender } })
+    },
+    '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+    '../../platform': { isLocalPlatform: () => false },
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: {
+          getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }),
+          subscribeCachedSessionIdentity: () => () => {}
+        }
+      })
+    },
+    '../../services/e2ee-bootstrap.mjs': {},
+    '../../services/e2ee-account-runtime': {
+      ...api,
+      desktopE2eeCloudClient: async () => ({ accountId: 'acc1', client: {} })
+    },
+    '../../services/native-encrypted-workspaces': nativeWorkspaces,
+    '../assert-sender': { assertProductWindowSender: () => {} }
+  })
+  const ipc = new E2eeIpc()
+  activeSender = senderA
+  await ipc.open('ws-multi')
+  activeSender = senderB
+  await ipc.open('ws-multi')
+
+  activeSender = senderA
+  await ipc.close('ws-multi')
+  assert.deepEqual(senderClosed, ['101:ws-multi'])
+  assert.deepEqual(detached, [])
+
+  activeSender = senderB
+  await ipc.close('ws-multi')
+  assert.deepEqual(senderClosed, ['101:ws-multi'])
+  assert.deepEqual([...new Set(detached)], ['ws-multi'])
 })

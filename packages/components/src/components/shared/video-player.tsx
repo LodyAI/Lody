@@ -26,6 +26,7 @@ import { colors, media } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { control, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
+import { useMediaSource } from './use-media-source';
 import { SessionFileNoticeCard } from '../sessions/session-file-error-state';
 
 export const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -265,7 +266,6 @@ export function VideoPlayer({
 }: VideoPlayerProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
@@ -284,22 +284,7 @@ export function VideoPlayer({
   const fullscreenSupported =
     typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
 
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return undefined;
-    // Restore after React StrictMode replays setup/cleanup on the same element.
-    video.setAttribute('src', src);
-    const pauseWhenHidden = () => {
-      if (document.hidden) video.pause();
-    };
-    document.addEventListener('visibilitychange', pauseWhenHidden);
-    return () => {
-      document.removeEventListener('visibilitychange', pauseWhenHidden);
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    };
-  }, [errorKind, src]);
+  const videoRef = useMediaSource<HTMLVideoElement>(errorKind ? null : src);
 
   useEffect(() => {
     if (!active) {

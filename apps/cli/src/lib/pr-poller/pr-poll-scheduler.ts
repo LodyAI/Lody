@@ -6,19 +6,25 @@ import {
   planPullRequestLinkCheck,
   collectViewedSessionIdsFromPresence,
   getServerNow,
+  remoteReposEqual,
   type LodyPresenceStateMap,
+  type RemoteRepoRef,
   type SessionId,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
-import { buildPrPollBatchQuery, type PrPollBatchQuery } from './graphql-batch-builder';
-import type {
-  GitHubGraphQlClient,
-  ParsedPrPollBatch,
-  PrObservation,
-  PrPollQueryOutcome,
-} from './github-graphql-client';
+import type { GitHostService } from '@/lib/git-hosts';
+import type { GitHubGraphQlClient } from './github-graphql-client';
+import {
+  createGitHubPollProvider,
+  createGitLabPollProvider,
+  type ParsedPrPollBatch,
+  type PrObservation,
+  type PrPollProvider,
+  type PrPollQueryOutcome,
+  type ResolvedPollCredential,
+} from './pr-poll-provider';
 import type { PrPollerConfig } from './pr-poller-config';
 import {
   applyProviderSafetyFloor,
@@ -35,6 +41,7 @@ import {
   computeNextWakeAtMs,
   pickNextBatch,
   planDueBatches,
+  pollRepoIdentity,
   prPollTargetKey,
   type PrPollBatchPlan,
   type SchedulableTarget,
@@ -46,7 +53,9 @@ import {
   projectMemberRepositoryContext,
   discoveryOwnerKey,
   type AliveSessionMeta,
+  type PrPollDiscoveryTarget,
   type PrPollSessionEntry,
+  type PrPollStatusTarget,
 } from './pr-poll-targets';
 import {
   planAssociation,
@@ -145,7 +154,14 @@ export type PrPollSchedulerDeps = {
   logger: Logger;
   client: Pick<GitHubGraphQlClient, 'executeBatch'> &
     Partial<Pick<GitHubGraphQlClient, 'executeWorkflows'>>;
+  /** Optional machine-local Git host service for GitLab (self-hosted and gitlab.com) polling. */
+  gitHostService?: GitHostService;
   nowMs?: () => number;
+};
+
+type IncludedBatchQuery = {
+  includedPrNumbers: ReadonlySet<number>;
+  includedBranches: ReadonlySet<string>;
 };
 
 export class PrPollScheduler {
@@ -178,9 +194,15 @@ export class PrPollScheduler {
   private wakeTimer: NodeJS.Timeout | null = null;
   private wakeAtMs: number | null = null;
   private started = false;
+  private readonly githubProvider: PrPollProvider;
+  private readonly gitlabProvider: PrPollProvider | null;
 
   constructor(private readonly deps: PrPollSchedulerDeps) {
     this.nowMs = deps.nowMs ?? getServerNow;
+    this.githubProvider = createGitHubPollProvider(deps.client);
+    this.gitlabProvider = deps.gitHostService
+      ? createGitLabPollProvider(deps.gitHostService)
+      : null;
   }
 
   start(): void {
@@ -472,8 +494,30 @@ export class PrPollScheduler {
   private projectRuntimeEntries(runtime: WorkspaceRuntime): void {
     runtime.entries = enumeratePrPollTargets(
       Array.from(runtime.sessionMetas.values()),
-      this.ownerFingerprints(runtime.handle.workspaceId)
+      this.ownerFingerprints(runtime.handle.workspaceId),
+      undefined,
+      this.deps.gitHostService?.listDescriptors() ?? []
     );
+  }
+
+  /** Re-project targets and schedule a wake (e.g. after Git host instance or PAT updates). */
+  wakeNow(): void {
+    if (!this.started) return;
+    this.enqueue(async () => {
+      if (!this.started) return;
+      this.knownRepoScopes.clear();
+      for (const key of Array.from(this.lastAttemptAtMs.keys())) {
+        if (key.includes('gitlab|')) {
+          this.lastAttemptAtMs.delete(key);
+        }
+      }
+      for (const runtime of this.workspaces.values()) {
+        if (runtime.ready) {
+          this.projectRuntimeEntries(runtime);
+        }
+      }
+      this.scheduleWake();
+    });
   }
 
   private refreshRuntimeFingerprintProjection(runtime: WorkspaceRuntime): void {
@@ -513,6 +557,7 @@ export class PrPollScheduler {
   /** Facts → schedulable targets: one pure pass over all ready workspaces. */
   private buildTargets(nowMs: number): SchedulableTarget[] {
     const { config } = this.deps;
+    const knownInstances = this.deps.gitHostService?.listDescriptors() ?? [];
     const targets: SchedulableTarget[] = [];
     for (const runtime of this.workspaces.values()) {
       if (!runtime.ready) {
@@ -536,12 +581,15 @@ export class PrPollScheduler {
         const workflowDemand = workflowOwners?.has(entry.ownerSessionId) ?? false;
         const ownerMeta = runtime.sessionMetas.get(entry.ownerSessionId)?.meta;
         const statusTargets =
-          ownerMeta && workflowDemand ? collectStatusTargets(ownerMeta, true) : entry.statusTargets;
+          ownerMeta && workflowDemand
+            ? collectStatusTargets(ownerMeta, true, knownInstances)
+            : entry.statusTargets;
         for (const statusTarget of statusTargets) {
           targets.push(
             this.makeTarget(runtime, entry, {
               kind: 'status',
               repoFullName: statusTarget.repoFullName,
+              remoteRepo: statusTarget.remoteRepo,
               lane,
               // A link the provider could not read retries at the slow discovery cadence.
               desiredIntervalMs:
@@ -566,6 +614,7 @@ export class PrPollScheduler {
             this.makeTarget(runtime, entry, {
               kind: 'discovery',
               repoFullName: discoveryTarget.repoFullName,
+              remoteRepo: discoveryTarget.remoteRepo,
               lane,
               desiredIntervalMs: lane === 'high' ? config.highIntervalMs : lowIntervalMs,
               qualifier: discoveryTarget.memberId
@@ -583,10 +632,16 @@ export class PrPollScheduler {
   private makeTarget(
     runtime: WorkspaceRuntime,
     entry: PrPollSessionEntry,
-    args: Pick<
-      SchedulableTarget,
-      'kind' | 'repoFullName' | 'lane' | 'desiredIntervalMs' | 'status' | 'discovery'
-    > & { qualifier: string }
+    args: (
+      | { kind: 'status'; status: PrPollStatusTarget }
+      | { kind: 'discovery'; discovery: PrPollDiscoveryTarget }
+    ) & {
+      repoFullName: string;
+      remoteRepo: RemoteRepoRef;
+      lane: SchedulableTarget['lane'];
+      desiredIntervalMs: number;
+      qualifier: string;
+    }
   ): SchedulableTarget {
     const { qualifier, ...target } = args;
     const key = prPollTargetKey(
@@ -594,7 +649,8 @@ export class PrPollScheduler {
       entry.ownerSessionId,
       args.repoFullName,
       args.kind,
-      qualifier
+      qualifier,
+      args.remoteRepo
     );
     return {
       ...target,
@@ -755,7 +811,7 @@ export class PrPollScheduler {
   ): Promise<void> {
     const byOwner = new Map<SessionId, string[]>();
     for (const target of targets) {
-      const url = target.status?.pendingLink ? target.status.url : null;
+      const url = target.kind === 'status' && target.status.pendingLink ? target.status.url : null;
       if (!url || (urls && !urls.has(url))) continue;
       byOwner.set(target.ownerSessionId, [...(byOwner.get(target.ownerSessionId) ?? []), url]);
     }
@@ -842,23 +898,31 @@ export class PrPollScheduler {
 
   // -------------------------------------------------------------- one batch
 
-  /** Returns true when a GitHub request was actually dispatched. */
+  /** Returns true when a provider request was actually dispatched. */
   private async pollBatch(batch: PrPollBatchPlan, deferredHints: number[]): Promise<boolean> {
     const { config, logger } = this.deps;
     const runtime = this.workspaces.get(batch.workspaceId);
     if (!runtime) {
       return false;
     }
+    const provider =
+      batch.remoteRepo.provider === 'gitlab' ? this.gitlabProvider : this.githubProvider;
     const nowMs = this.nowMs();
-    const credential = await runtime.handle.resolveCredential(
-      batch.repoFullName,
-      batch.nativeCredentials
-    );
+    const repoId = pollRepoIdentity(batch.repoFullName, batch.remoteRepo);
+
+    if (!provider) {
+      this.markAttempt(batch.targets, nowMs);
+      deferredHints.push(nowMs + CREDENTIAL_RETRY_MS);
+      await this.recordUnreadableLinks(runtime, batch.targets);
+      return false;
+    }
+
+    const credential = await provider.resolveCredential(batch, runtime.handle);
     if (!credential) {
       if (nowMs - runtime.lastCredentialLogAtMs >= CREDENTIAL_LOG_THROTTLE_MS) {
         runtime.lastCredentialLogAtMs = nowMs;
         logger.debug(
-          `[pr-poller] No GitHub credential for ${batch.repoFullName} (workspace ${batch.workspaceId}); retrying in ${CREDENTIAL_RETRY_MS / 1000}s`
+          `[pr-poller] No ${provider.label} credential for ${repoId} (workspace ${batch.workspaceId}); retrying in ${CREDENTIAL_RETRY_MS / 1000}s`
         );
       }
       this.markAttempt(batch.targets, nowMs);
@@ -868,39 +932,35 @@ export class PrPollScheduler {
     }
     this.rememberRepoScope(batch, credential.credentialScope, nowMs);
 
-    const gate = this.preflightScope(credential, batch.repoFullName, deferredHints);
+    const gate = this.preflightScope(credential, repoId, deferredHints);
     if (!gate) {
       this.counters.skips += 1;
       return false;
     }
 
-    const statusTargets = batch.targets.flatMap((target) => (target.status ? [target.status] : []));
-    const discoveryTargets = batch.targets.flatMap((target) =>
-      target.discovery ? [{ branch: target.discovery.branch }] : []
-    );
-    const query = buildPrPollBatchQuery({
-      repoFullName: batch.repoFullName,
-      statusTargets: statusTargets.map((target) => ({ prNumber: target.prNumber })),
-      discoveryTargets,
-      maxAliases: config.maxAliasesPerQuery,
-    });
-    if (!query) {
-      logger.debug(`[pr-poller] Malformed repo full name "${batch.repoFullName}"; skipping batch`);
+    const prepared = provider.prepareBatch(batch, config.maxAliasesPerQuery);
+    if (!prepared) {
+      logger.debug(`[pr-poller] Malformed or empty batch for "${repoId}"; skipping batch`);
       this.markAttempt(batch.targets, nowMs);
       return false;
     }
-    if (query.truncatedStatusCount + query.truncatedDiscoveryCount > 0) {
+    if (prepared.truncatedCount > 0) {
       logger.debug(
-        `[pr-poller] Alias budget reached for ${batch.repoFullName}; truncated targets stay due for the next batch`
+        `[pr-poller] Alias budget reached for ${repoId}; truncated targets stay due for the next batch`
       );
     }
+
+    const includedQuery: IncludedBatchQuery = {
+      includedPrNumbers: prepared.includedPrNumbers,
+      includedBranches: prepared.includedBranches,
+    };
 
     // Only targets whose aliases actually entered the query are "attempted";
     // truncated ones keep their dueness and form the next batch (no silent
     // starvation of the tail).
-    this.markAttempt(this.includedTargets(batch, query), nowMs);
+    this.markAttempt(this.includedTargets(batch, includedQuery), nowMs);
     let activeCredential = credential;
-    let outcome = await this.deps.client.executeBatch(query, credential.token);
+    let outcome = await prepared.execute(credential.token);
     this.counters.calls += 1;
     let outcomeScope = gate.scope;
     let outcomeCooldownKey = gate.cooldownKey;
@@ -909,20 +969,17 @@ export class PrPollScheduler {
       // replacement credential may belong to a DIFFERENT scope: it must pass
       // that scope's own freeze/bucket/cooldown gates, and quota must be
       // charged to the scope that actually made the call.
-      runtime.handle.invalidateCredential(batch.repoFullName, credential);
-      const retried = await runtime.handle.resolveCredential(
-        batch.repoFullName,
-        batch.nativeCredentials
-      );
+      provider.invalidateCredential(batch, runtime.handle, credential);
+      const retried = await provider.resolveCredential(batch, runtime.handle);
       if (retried) {
         this.rememberRepoScope(batch, retried.credentialScope, this.nowMs());
-        const retryGate = this.preflightScope(retried, batch.repoFullName, deferredHints);
+        const retryGate = this.preflightScope(retried, repoId, deferredHints);
         if (!retryGate) {
           this.counters.skips += 1;
           return true;
         }
         activeCredential = retried;
-        outcome = await this.deps.client.executeBatch(query, retried.token);
+        outcome = await prepared.execute(retried.token);
         this.counters.calls += 1;
         outcomeScope = retryGate.scope;
         outcomeCooldownKey = retryGate.cooldownKey;
@@ -931,13 +988,14 @@ export class PrPollScheduler {
     await this.handleOutcome(
       runtime,
       batch,
-      query,
+      includedQuery,
       outcomeScope,
       outcomeCooldownKey,
       outcome,
       deferredHints
     );
     if (
+      batch.remoteRepo.provider === 'github' &&
       outcome.kind === 'success' &&
       this.deps.client.executeWorkflows &&
       runtime.handle.recordWorkflowObservations
@@ -969,12 +1027,13 @@ export class PrPollScheduler {
           activeCredential.token
         );
         this.counters.calls += 1;
-        if (workflows.kind === 'token-invalid')
-          runtime.handle.invalidateCredential(batch.repoFullName, activeCredential);
+        if (workflows.kind === 'token-invalid') {
+          provider.invalidateCredential(batch, runtime.handle, activeCredential);
+        }
         await this.handleOutcome(
           runtime,
           { ...batch, targets: [] },
-          query,
+          includedQuery,
           workflowsGate.scope,
           workflowsGate.cooldownKey,
           workflows,
@@ -1008,15 +1067,11 @@ export class PrPollScheduler {
     return true;
   }
 
-  private includedTargets(batch: PrPollBatchPlan, query: PrPollBatchQuery): SchedulableTarget[] {
-    const includedPrNumbers = new Set(query.statusAliases.map((alias) => alias.prNumber));
-    const includedBranches = new Set(query.discoveryAliases.map((alias) => alias.branch));
+  private includedTargets(batch: PrPollBatchPlan, query: IncludedBatchQuery): SchedulableTarget[] {
     return batch.targets.filter((target) =>
-      target.status
-        ? includedPrNumbers.has(target.status.prNumber)
-        : target.discovery
-          ? includedBranches.has(target.discovery.branch)
-          : false
+      target.kind === 'status'
+        ? query.includedPrNumbers.has(target.status.prNumber)
+        : query.includedBranches.has(target.discovery.branch)
     );
   }
 
@@ -1032,26 +1087,26 @@ export class PrPollScheduler {
    * refill is a time function and is not written through (spend/freeze are).
    */
   private preflightScope(
-    credential: ResolvedGitHubCredential,
-    repoFullName: string,
+    credential: Pick<ResolvedGitHubCredential | ResolvedPollCredential, 'credentialScope'>,
+    repoIdentity: string,
     deferredHints: number[]
   ): { scope: string; cooldownKey: string } | null {
     const nowMs = this.nowMs();
     const scope = credential.credentialScope;
-    const gate = this.scopeGate(scope, repoFullName, nowMs);
+    const gate = this.scopeGate(scope, repoIdentity, nowMs);
     this.state.scopes[scope] = gate.quota;
     if (gate.gated) {
-      this.logScopeGate(scope, repoFullName, gate, nowMs);
+      this.logScopeGate(scope, repoIdentity, gate, nowMs);
       deferredHints.push(gate.availableAtMs);
       return null;
     }
-    return { scope, cooldownKey: `${scope}:${repoFullName}` };
+    return { scope, cooldownKey: `${scope}:${repoIdentity}` };
   }
 
-  private scopeGate(scope: string, repoFullName: string, nowMs: number): PrPollScopeGate {
+  private scopeGate(scope: string, repoIdentity: string, nowMs: number): PrPollScopeGate {
     return evaluateScopeGate({
       quota: this.state.scopes[scope],
-      repoCooldown: this.state.repoCooldowns[`${scope}:${repoFullName}`],
+      repoCooldown: this.state.repoCooldowns[`${scope}:${repoIdentity}`],
       nowMs,
       config: this.deps.config,
     });
@@ -1060,9 +1115,10 @@ export class PrPollScheduler {
   private repoScopeKey(
     workspaceId: string,
     repoFullName: string,
-    nativeCredentials = false
+    nativeCredentials = false,
+    remoteRepo?: RemoteRepoRef
   ): string {
-    return `${workspaceId}|${repoFullName}|${nativeCredentials}`;
+    return `${workspaceId}|${pollRepoIdentity(repoFullName, remoteRepo)}|${nativeCredentials}`;
   }
 
   /**
@@ -1076,18 +1132,29 @@ export class PrPollScheduler {
     batch: PrPollBatchPlan,
     nowMs: number
   ): { scope: string; gate: PrPollScopeGate } | null {
+    const repoId = pollRepoIdentity(batch.repoFullName, batch.remoteRepo);
     const known = this.knownRepoScopes.get(
-      this.repoScopeKey(batch.workspaceId, batch.repoFullName, batch.nativeCredentials)
+      this.repoScopeKey(
+        batch.workspaceId,
+        batch.repoFullName,
+        batch.nativeCredentials,
+        batch.remoteRepo
+      )
     );
     if (!known || nowMs - known.observedAtMs >= SCOPE_MAPPING_TTL_MS) {
       return null;
     }
-    return { scope: known.scope, gate: this.scopeGate(known.scope, batch.repoFullName, nowMs) };
+    return { scope: known.scope, gate: this.scopeGate(known.scope, repoId, nowMs) };
   }
 
   private rememberRepoScope(batch: PrPollBatchPlan, scope: string, nowMs: number): void {
     this.knownRepoScopes.set(
-      this.repoScopeKey(batch.workspaceId, batch.repoFullName, batch.nativeCredentials),
+      this.repoScopeKey(
+        batch.workspaceId,
+        batch.repoFullName,
+        batch.nativeCredentials,
+        batch.remoteRepo
+      ),
       {
         scope,
         observedAtMs: nowMs,
@@ -1138,7 +1205,7 @@ export class PrPollScheduler {
   private async handleOutcome(
     runtime: WorkspaceRuntime,
     batch: PrPollBatchPlan,
-    query: PrPollBatchQuery,
+    query: IncludedBatchQuery,
     scope: string,
     cooldownKey: string,
     outcome: PrPollQueryOutcome,
@@ -1240,7 +1307,7 @@ export class PrPollScheduler {
    */
   private markRefreshedTargets(
     batch: PrPollBatchPlan,
-    query: PrPollBatchQuery,
+    query: IncludedBatchQuery,
     parsed: ParsedPrPollBatch,
     ownerResults: ReadonlyMap<SessionId, OwnerEffectResult>,
     nowMs: number
@@ -1248,31 +1315,30 @@ export class PrPollScheduler {
     let fingerprintChanged = false;
     for (const target of this.includedTargets(batch, query)) {
       const effects = ownerResults.get(target.ownerSessionId);
-      if (target.status) {
+      if (target.kind === 'status') {
         const prNumber = target.status.prNumber;
         const entry = parsed.pullRequests.find((candidate) => candidate.prNumber === prNumber);
         if (!entry?.ok || !effects?.statusOk) {
           continue;
         }
-      } else if (target.discovery) {
+      } else {
         const branch = target.discovery.branch;
         const entry = parsed.discoveries.find((candidate) => candidate.branch === branch);
         if (!entry?.ok || !effects?.discoveryOk) {
           continue;
         }
-        const fingerprintKey = `${target.workspaceId}:${discoveryOwnerKey(target.ownerSessionId, target.discovery?.memberId)}`;
+        const fingerprintKey = `${target.workspaceId}:${discoveryOwnerKey(target.ownerSessionId, target.discovery.memberId)}`;
         const fingerprint = computeDiscoveryFingerprint(
           target.repoFullName,
           branch,
-          target.discovery.activityAtMs ?? null
+          target.discovery.activityAtMs ?? null,
+          target.remoteRepo
         );
         if (this.state.discoveryFingerprints[fingerprintKey] !== fingerprint) {
           this.state.discoveryFingerprints[fingerprintKey] = fingerprint;
           this.deps.stateStore.upsertDiscoveryFingerprint(fingerprintKey, fingerprint);
           fingerprintChanged = true;
         }
-      } else {
-        continue;
       }
       this.state.targets[target.key] = { lastSuccessAtMs: nowMs };
       this.deps.stateStore.upsertTarget(target.key, { lastSuccessAtMs: nowMs });
@@ -1305,27 +1371,28 @@ export class PrPollScheduler {
       let queriedBranch: string | null = null;
       let memberId: string | undefined;
       for (const target of targets) {
-        if (target.status?.pendingLink) {
-          const result = results.pullRequests.find(
-            (candidate) => candidate.prNumber === target.status?.prNumber
-          );
-          // The provider's own URL becomes the association entry; a confirmed
-          // null is unreadable and never becomes an association.
-          if (result?.pr) linked.push(result.pr);
-          else if (result?.ok) unreadableLinks.push(target.status.url);
-        } else if (target.status) {
-          const result = results.pullRequests.find(
-            (candidate) => candidate.prNumber === target.status?.prNumber && candidate.pr
-          );
-          if (result?.pr) {
-            // Key the observation by the meta-side URL (upsert identity).
-            observations.push({ ...result.pr, url: target.status.url });
+        if (target.kind === 'status') {
+          if (target.status.pendingLink) {
+            const result = results.pullRequests.find(
+              (candidate) => candidate.prNumber === target.status.prNumber
+            );
+            // The provider's own URL becomes the association entry; a confirmed
+            // null is unreadable and never becomes an association.
+            if (result?.pr) linked.push(result.pr);
+            else if (result?.ok) unreadableLinks.push(target.status.url);
+          } else {
+            const result = results.pullRequests.find(
+              (candidate) => candidate.prNumber === target.status.prNumber && candidate.pr
+            );
+            if (result?.pr) {
+              // Key the observation by the meta-side URL (upsert identity).
+              observations.push({ ...result.pr, url: target.status.url });
+            }
           }
-        }
-        const branch = target.discovery?.branch;
-        if (branch) {
+        } else {
+          const branch = target.discovery.branch;
           queriedBranch = branch;
-          memberId = target.discovery?.memberId;
+          memberId = target.discovery.memberId;
           const discovery = results.discoveries.find((candidate) => candidate.branch === branch);
           for (const pr of discovery?.prs ?? []) {
             discovered.push(pr);
@@ -1340,6 +1407,7 @@ export class PrPollScheduler {
           linked,
           queriedBranch,
           memberId,
+          remoteRepo: batch.remoteRepo,
         })
       );
       if (unreadableLinks.length > 0)
@@ -1359,10 +1427,23 @@ export class PrPollScheduler {
       linked?: PrObservation[];
       queriedBranch: string | null;
       memberId?: string;
+      remoteRepo: RemoteRepoRef;
     }
   ): Promise<OwnerEffectResult> {
     const { logger } = this.deps;
     const failed: OwnerEffectResult = { statusOk: false, discoveryOk: false };
+    const knownInstances = this.deps.gitHostService?.listDescriptors() ?? [];
+    // Hosted GitHub webhook linkage applies strictly to GitHub, never GitLab.
+    const githubRepo = args.remoteRepo.provider === 'github' ? args.remoteRepo : null;
+    const associatePullRequest = githubRepo ? runtime.handle.associatePullRequest : null;
+    const matchesContext = (context: {
+      repoFullName: string | null;
+      remoteRepo: RemoteRepoRef | null;
+      branch: string | null;
+    }) =>
+      (context.remoteRepo
+        ? remoteReposEqual(context.remoteRepo, args.remoteRepo)
+        : context.repoFullName === repoFullName) && context.branch === args.queriedBranch;
     try {
       // Fresh meta is the write predicate — never a cache. Missing/tombstoned
       // meta means the session was deleted mid-poll, and an archived or
@@ -1373,36 +1454,41 @@ export class PrPollScheduler {
       if (!freshMeta || freshMeta.isArchived || freshMeta.machineId !== runtime.handle.machineId) {
         return failed;
       }
-      // Context revalidation: results were fetched for `(repoFullName,
+      // Context revalidation: results were fetched for `(remoteRepo,
       // queriedBranch)`. A repo/branch switch while the request was in flight
       // invalidates the DISCOVERY results (they belong to the old context);
       // status observations stay valid (URL-keyed, branch-independent).
-      const freshContext = projectMemberRepositoryContext(freshMeta, args.memberId, repoFullName);
-      const contextUnchanged =
-        args.queriedBranch === null ||
-        (freshContext.repoFullName === repoFullName && freshContext.branch === args.queriedBranch);
+      const freshContext = projectMemberRepositoryContext(
+        freshMeta,
+        args.memberId,
+        repoFullName,
+        args.remoteRepo
+      );
+      const contextUnchanged = args.queriedBranch === null || matchesContext(freshContext);
       const discovered = contextUnchanged ? args.discovered : [];
       let discoveryOk = contextUnchanged;
 
       const newlyAssociated: PrObservation[] = [];
       const associationPlan = planAssociation({
         meta: freshMeta,
-        ...(freshMeta.projectRun ? { repoFullName } : {}),
+        ...(freshMeta.projectRun ? { repoFullName, remoteRepo: args.remoteRepo } : {}),
+        knownInstances,
         observations: args.observations,
         discovered,
         runtimeBranch: freshContext.branch,
-        confirmedAssociationUrls: runtime.handle.associatePullRequest
+        confirmedAssociationUrls: associatePullRequest
           ? (runtime.confirmedAssociations.get(ownerSessionId) ?? new Set())
           : undefined,
       });
       if (associationPlan) {
         const observation = discovered.find((pr) => pr.url === associationPlan.url);
         let associated =
-          !runtime.handle.associatePullRequest ||
+          !associatePullRequest ||
           (runtime.confirmedAssociations.get(ownerSessionId)?.has(associationPlan.url) ?? false);
         try {
-          if (!associated && runtime.handle.associatePullRequest)
-            associated = await runtime.handle.associatePullRequest({
+          if (!associated && associatePullRequest && githubRepo)
+            associated = await associatePullRequest({
+              repo: githubRepo,
               repoFullName,
               prNumber: associationPlan.prNumber,
               prUrl: associationPlan.url,
@@ -1450,13 +1536,10 @@ export class PrPollScheduler {
           const publicationContext = projectMemberRepositoryContext(
             freshMeta,
             args.memberId,
-            repoFullName
+            repoFullName,
+            args.remoteRepo
           );
-          if (
-            publicationContext.repoFullName !== repoFullName ||
-            publicationContext.branch !== args.queriedBranch
-          )
-            return failed;
+          if (!matchesContext(publicationContext)) return failed;
           newlyAssociated.push(observation);
         }
       }
@@ -1477,7 +1560,7 @@ export class PrPollScheduler {
           `[pr-poller] Linked PR #${observation.number} (${observation.status}) for session ${ownerSessionId}`
         );
       }
-      if (runtime.handle.associatePullRequest) {
+      if (associatePullRequest && githubRepo) {
         const linkedOpen = [...(args.linked ?? []), ...args.observations].filter(
           (pr) =>
             (pr.status === 'open' || pr.status === 'draft') &&
@@ -1487,7 +1570,8 @@ export class PrPollScheduler {
         for (const pr of linkedOpen) {
           let associated = false;
           try {
-            associated = await runtime.handle.associatePullRequest({
+            associated = await associatePullRequest({
+              repo: githubRepo,
               repoFullName,
               prNumber: pr.number,
               prUrl: pr.url,
@@ -1527,7 +1611,8 @@ export class PrPollScheduler {
       );
       const plan = planPullRequestMetaWrite({
         meta: freshMeta,
-        ...(freshMeta.projectRun ? { repoFullName } : {}),
+        ...(freshMeta.projectRun ? { repoFullName, remoteRepo: args.remoteRepo } : {}),
+        knownInstances,
         observations: [...args.observations, ...discovered],
         newlyAssociated,
         runtimeBranch: freshContext.branch,

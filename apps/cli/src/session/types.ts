@@ -20,7 +20,9 @@ import type { SessionStartStage } from './session-start-stage';
  */
 export interface SessionConfig {
   codexAuth?: import('@lody/shared').CodexAuthProfile;
-  codexProfile?: import('../agent/codex-profile-store').ResolvedCodexProfile;
+  accountProfile?: import('@lody/shared').AgentAccountProfile;
+  profileSharedAssets?: boolean;
+  managedProfile?: import('../agent/managed-profile').ResolvedManagedProfile;
   workspaceId: WorkspaceId;
   requesterUserId: string;
   machineId: string;
@@ -72,6 +74,11 @@ export interface SessionConfig {
   repoId?: RepoId;
   /** GitHub repository URL for cloning */
   githubRepoUrl?: string;
+  /** Per-call GitLab HTTPS clone URL and scoped `GIT_CONFIG_*` entries, kept ephemeral in memory. */
+  gitlabTransport?: {
+    cloneUrl: string;
+    configEntries: ReadonlyArray<readonly [string, string]>;
+  };
   /** GitHub worktree setup config passed from workspace-scoped repo settings. */
   worktreeSetup?: WorktreeSetupScriptConfig;
   /** GitHub worktree cleanup config passed from workspace-scoped repo settings. */

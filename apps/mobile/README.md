@@ -4,10 +4,19 @@ Lody’s new native mobile clients for iOS and Android, developed here alongside
 Lody’s desktop app and CLI. Follow agent conversations, create and send tasks,
 respond to permission requests, and inspect projects and code changes from your phone.
 
+On machines with `sessionAgentSwitch` v1, the composer’s Agent row lets you
+choose another provider on that computer for the next message. Tap the yellow
+exclamation mark to see the context warning or undo the selection before sending.
+
 Conversation rows summarize activity in their internal Tabs, so running work,
 permission requests, failures, and unread replies remain visible from the list.
 Tabs stay inside their conversation; independently opened child conversations
 retain their own status.
+
+In Archived, choose Select in the Chats view menu or long-press a row and choose
+Select to start with that conversation checked. iOS also supports two-finger
+selection. Select All skips collapsed rows. Deleting the selection includes each
+conversation’s direct Tabs and requires confirmation.
 
 In Chats’ project grouping, scrolling reveals a project icon index over the
 full-width list. Tap or slide through its icons to jump between visible groups;
@@ -172,6 +181,11 @@ cd ..
 ```
 
 See the [Android README](android/README.md) for device setup and runtime ownership.
+
+Android Nightly includes [Firebase Crashlytics](android/README.md#nightly-crash-reporting).
+It sends full reports on restart only after checking the same account's usage-sharing
+preference. The [report ownership decision](../../.agents/notes/implemented/architecture/2026-12-13-android-crash-reports.md)
+explains the limits of the device-wide queue and why local Diagnostics remains separate.
 
 ## Conversation images
 

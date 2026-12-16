@@ -444,7 +444,6 @@ async function createRig(journey: string, seed: string): Promise<Rig> {
     db.prepare('INSERT INTO records VALUES(?,?)').run(records.length - 1, rec);
   };
 
-  // Declare baseline client capability so machine joins succeed
   const declare = await Effect.runPromise(
     signLedgerRecord(
       ok(

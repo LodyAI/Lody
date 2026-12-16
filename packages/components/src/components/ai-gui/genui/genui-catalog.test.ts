@@ -196,6 +196,27 @@ describe('Mock', () => {
 });
 
 describe('GenuiSurface JSX ergonomics and skill contract', () => {
+  const skillDocs = import.meta.glob<string>(
+    '../../../../../../apps/cli/src/mcp/skills/genui/**/*.md',
+    { query: '?raw', import: 'default', eager: true }
+  );
+
+  it('keeps the §5 catalog index in sync with GENUI_CATALOG', () => {
+    const skill = Object.entries(skillDocs).find(([file]) => file.endsWith('/genui/SKILL.md'))?.[1];
+    expect(skill).toBeDefined();
+    const index = /## 5\.[\s\S]*?(?=\n## |$)/.exec(skill ?? '')?.[0] ?? '';
+    expect(index).toContain('| Tag |');
+    const tokens = new Set([...index.matchAll(/`([^`]+)`/g)].map((match) => match[1]));
+    const pascal = new Set([...tokens].filter((token) => /^[A-Z][A-Za-z]*$/.test(token)));
+    for (const tag of Object.keys(GENUI_CATALOG)) {
+      const documented = /^[A-Z][A-Za-z]*$/.test(tag) ? pascal.has(tag) : tokens.has(tag);
+      expect(documented, `§5 index omits <${tag}>`).toBe(true);
+    }
+    for (const token of pascal) {
+      expect(GENUI_CATALOG[token], `§5 index lists unknown tag <${token}>`).toBeDefined();
+    }
+  });
+
   it('renders inline whitespace, boolean short-circuits, and mapped JSX elements', () => {
     const code = `{@state const [n, setN] = useState(3)}
 {@state const [items, setItems] = useState(['api', 'web'])}
@@ -216,11 +237,6 @@ describe('GenuiSurface JSX ergonomics and skill contract', () => {
   });
 
   it('compiles and renders every ```genui example in the bundled genui skill without diagnostics', () => {
-    const skillDocs = import.meta.glob<string>(
-      '../../../../../../apps/cli/src/mcp/skills/genui/**/*.md',
-      { query: '?raw', import: 'default', eager: true }
-    );
-
     function checkStaticTags(node: UiNode, file: string) {
       if (node.kind !== 'element') return;
       if (node.tag !== '#fragment') {

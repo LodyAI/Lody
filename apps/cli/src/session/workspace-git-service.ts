@@ -4,8 +4,10 @@ import {
   SessionProjectRunSchema,
   resolveSessionFilePath,
   getSessionRoomId,
+  isDefaultGitHubRemoteRepo,
   isLoroRepoDocDeleted,
 } from '@lody/shared';
+import { getDefaultGitHostService } from '@/lib/git-hosts';
 import { isWorkspaceDirty, hasUnpushedCommits } from '@/lib/git/git-diff-stats';
 import { toShared } from '@/platform/process-options';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
@@ -217,11 +219,21 @@ export class WorkspaceGitService {
         if (!resolved || resolved.relativePath !== member.path)
           throw new Error('Member path escaped its project group');
         const git = (args: string[]) => exec('git', args, cwd, false);
-        const repository =
-          member.src.kind === 'github'
-            ? member.src.repoFullName
-            : await localProjectsLegacy.getLocalProjectGitHubRepoAtRootPath(cwd).catch(() => null);
-        if (repository) member.repoFullName = repository;
+        if (member.src.kind === 'github') {
+          member.repoFullName = member.src.repoFullName;
+        } else {
+          const probed = await localProjectsLegacy
+            .getLocalProjectRemoteRepoAtRootPath(cwd, {
+              gitHostInstances: getDefaultGitHostService().listDescriptors(),
+            })
+            .catch(() => null);
+          if (probed?.remoteRepo) {
+            member.remoteRepo = probed.remoteRepo;
+            if (isDefaultGitHubRemoteRepo(probed.remoteRepo)) {
+              member.repoFullName = probed.remoteRepo.repoPath;
+            }
+          }
+        }
         const branch = await resolveGitBranch(exec, cwd);
         if (branch.kind === 'branch') member.branch = branch.branch;
         const [dirty, unpushed] = await Promise.all([
@@ -276,20 +288,33 @@ export class WorkspaceGitService {
             await ownerDoc.setBranchName(resolution.branch);
           }
           const project = (await ownerDoc.getMetaState())?.project;
-          if (observeLocalRepository && project?.kind === 'local' && !project.githubRepoFullName) {
-            const repoFullName =
-              await localProjectsLegacy.getLocalProjectGitHubRepoAtRootPath(workdir);
+          if (
+            observeLocalRepository &&
+            project?.kind === 'local' &&
+            !project.remoteRepo &&
+            !project.githubRepoFullName
+          ) {
+            const probed = await localProjectsLegacy.getLocalProjectRemoteRepoAtRootPath(workdir, {
+              gitHostInstances: getDefaultGitHostService().listDescriptors(),
+            });
             const current = (await ownerDoc.getMetaState())?.project;
             if (
-              repoFullName &&
+              probed.remoteRepo &&
               current?.kind === 'local' &&
               current.localProjectId === project.localProjectId &&
+              !current.remoteRepo &&
               !current.githubRepoFullName
             ) {
               // Branch was published first. A newly discovered repository can never
               // start PR discovery against the previous checkout's branch.
               signal?.throwIfAborted();
-              await ownerDoc.setProject({ ...current, githubRepoFullName: repoFullName });
+              await ownerDoc.setProject({
+                ...current,
+                remoteRepo: probed.remoteRepo,
+                ...(isDefaultGitHubRemoteRepo(probed.remoteRepo)
+                  ? { githubRepoFullName: probed.remoteRepo.repoPath }
+                  : {}),
+              });
             }
           }
           return resolution.branch;

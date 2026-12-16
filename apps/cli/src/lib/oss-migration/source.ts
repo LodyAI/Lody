@@ -31,6 +31,7 @@ import {
 } from './model';
 
 import { atomicJson } from '../fs-atomic';
+import { isAgentRow, readSourceAgentRows } from './agents';
 export { atomicJson };
 export async function readJson(file: string): Promise<unknown> {
   return JSON.parse(await fs.readFile(file, 'utf8'));
@@ -65,6 +66,7 @@ export async function freezeSource(
   directory: string
 ): Promise<Manifest> {
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const ownAgentRows = readSourceAgentRows(input);
   const safeWorkspaceId = safeId.parse(input.sourceWorkspaceId);
   const sourceDb = path.join(input.sourcePath, 'loro-repo', safeWorkspaceId, 'repo.sqlite3');
   const nativeMarker = path.join(
@@ -190,6 +192,7 @@ export async function freezeSource(
         if (row.value === undefined) continue;
         const parsed = rowSchema.parse(row);
         const family = parsed.key[0];
+        if (ownAgentRows && isAgentRow(parsed)) continue; // Only a displayed copy.
         if (
           suffix.startsWith('mf:') &&
           !['localProject', 'agentConfig', 'agentConfigIndex', 'sessionLaunchConfig'].includes(
@@ -216,6 +219,11 @@ export async function freezeSource(
       if (rows.length)
         manifest.flocks.push({ id: `${input.targetWorkspaceId}:${targetSuffix}`, rows });
     }
+    if (ownAgentRows?.length)
+      manifest.flocks.push({
+        id: `${input.targetWorkspaceId}:mf:${input.targetMachineId}`,
+        rows: ownAgentRows,
+      });
     const result = manifestSchema.parse(manifest);
     await atomicJson(path.join(directory, 'manifest.json'), result);
     return result;

@@ -106,12 +106,10 @@ export function Segmented<T extends string>({
       aria-label={label}
       aria-disabled={disabled || undefined}
     >
-      <SelectionIndicator
-        box={disabled ? null : box}
-        animate={animate}
-        variant="thumb"
-        radius={6}
-      />
+      {/* A control that cannot be changed still shows what it holds: hiding
+          the thumb on `disabled` blinked the selection away for the length of
+          every save that disabled this control. */}
+      <SelectionIndicator box={box} animate={animate} variant="thumb" radius={6} />
       {options.map((option) => {
         const active = option.id === value;
         return (
@@ -138,6 +136,26 @@ export function Segmented<T extends string>({
 }
 
 /**
+ * The measured box the indicator is drawn at, and whether it got there by
+ * travelling.
+ *
+ * `travels` is decided while measuring, against the box that was drawn before
+ * it: a first placement, or one after the box was hidden, sets instantly
+ * instead of flying in from the corner. Deciding it here — rather than from the
+ * selection in a later effect — is what keeps a selection change animated:
+ * that effect ran before the re-render carrying the new box and marked the
+ * change settled, so Framer was handed `duration: 0` for the one box it was
+ * supposed to travel to.
+ */
+interface PlacedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  travels: boolean;
+}
+
+/**
  * A group's selection indicator.
  *
  * The indicator belongs to the *container*, not to the selected item: one
@@ -149,18 +167,13 @@ export function Segmented<T extends string>({
 export function useSlidingSelection(active: string | null) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const itemsRef = useRef(new Map<string, HTMLElement>());
-  const [box, setBox] = useState<{ x: number; y: number; width: number; height: number } | null>(
-    null
-  );
-  const settledActiveRef = useRef<string | null>(null);
-  const shouldAnimate =
-    box !== null && settledActiveRef.current !== null && settledActiveRef.current !== active;
+  const [placed, setPlaced] = useState<PlacedBox | null>(null);
 
   const measure = useCallback(() => {
     const container = containerRef.current;
     const item = active ? itemsRef.current.get(active) : null;
     if (!container || !item) {
-      setBox((previous) => (previous === null ? previous : null));
+      setPlaced((previous) => (previous === null ? previous : null));
       return;
     }
     const outer = container.getBoundingClientRect();
@@ -171,20 +184,19 @@ export function useSlidingSelection(active: string | null) {
       width: Math.round(inner.width * 2) / 2,
       height: Math.round(inner.height * 2) / 2,
     };
-    setBox((previous) =>
+    setPlaced((previous) =>
       previous &&
       previous.x === next.x &&
       previous.y === next.y &&
       previous.width === next.width &&
       previous.height === next.height
         ? previous
-        : next
+        : { ...next, travels: previous !== null }
     );
   }, [active]);
 
   useLayoutEffect(() => {
     measure();
-    if (active) settledActiveRef.current = active;
     const observer = new ResizeObserver(measure);
     if (containerRef.current) observer.observe(containerRef.current);
     for (const item of itemsRef.current.values()) observer.observe(item);
@@ -203,7 +215,7 @@ export function useSlidingSelection(active: string | null) {
     []
   );
 
-  return { containerRef, register, box, animate: shouldAnimate };
+  return { containerRef, register, box: placed, animate: placed?.travels ?? false };
 }
 
 export function SelectionIndicator({

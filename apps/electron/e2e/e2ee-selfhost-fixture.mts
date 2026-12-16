@@ -185,7 +185,6 @@ export async function createDesktop() {
         reactErrors.push(m.text())
     })
     page = await app.firstWindow()
-    // Install the socket route before the authenticated renderer opens its connection.
     await page.reload()
     await page.waitForFunction(() => !!Reflect.get(window, 'ipc'))
     expect(
@@ -502,8 +501,6 @@ export async function createDesktop() {
       getToken: async () => token
     })
     const requests = e2eeRpcRequestStream(workspaceId, machineId)
-    // The Rust gateway routes responses to the verified ledger device ID.
-    // Electron still checks the signer, request digest and every response page.
     const replies = e2eeRpcResponseStream(workspaceId, deviceId)
     await client.ensureJsonStream(requests, 86400)
     await client.ensureJsonStream(replies, 86400)

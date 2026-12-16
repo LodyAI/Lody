@@ -1,3 +1,5 @@
+import { isDomElement } from '@lody/ui/dom-realm';
+import { useOwnerDocument } from '@/lib/popup-window-context';
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -308,6 +310,7 @@ export function SessionFileXlsxRenderer({
   });
   const copyingRef = useRef<AbortController | null>(null);
   const [isCopying, setIsCopying] = useState(false);
+  const ownerWindow = useOwnerDocument()?.defaultView ?? undefined;
   const [copyStatus, setCopyStatus] = useState('');
   useEffect(() => {
     setCopyStatus('');
@@ -324,7 +327,10 @@ export function SessionFileXlsxRenderer({
     setIsCopying(true);
     setCopyStatus('');
     // Start the clipboard write during the gesture; its data can arrive from the worker later.
-    void writeSpreadsheetClipboard(readXlsxSelectionClipboard(controller, request.signal))
+    void writeSpreadsheetClipboard(
+      readXlsxSelectionClipboard(controller, request.signal),
+      ownerWindow
+    )
       .then(() => {
         if (!request.signal.aborted) {
           setCopyStatus(t('sessions.fileViewer.spreadsheet.copied', 'Selection copied'));
@@ -346,7 +352,7 @@ export function SessionFileXlsxRenderer({
       });
   };
   const isGridCopyTarget = (target: EventTarget | null) =>
-    target instanceof Element &&
+    isDomElement(target) &&
     target.closest('[role="grid"]') !== null &&
     target.closest('input, textarea, [contenteditable="true"]') === null;
   const unavailable = (

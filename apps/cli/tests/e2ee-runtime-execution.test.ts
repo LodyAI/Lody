@@ -2728,7 +2728,7 @@ describe('machine execution authorization freshness', () => {
           );
           // Encrypted workspaces use rpc-secret v2 only.
           const createRecipient = async () => {
-            const created = await createRpcSecretRecipient(2);
+            const created = await createRpcSecretRecipient();
             return {
               publicKey: RpcSecretPublicKeyV2Schema.parse(created.publicKey),
               decrypt: (envelope: unknown, context: string) =>
@@ -3066,7 +3066,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
         const { createRpcSecretRecipient } = yield* Effect.promise(
           () => import('@lody/loro-streams-rpc')
         );
-        const recipient = yield* Effect.promise(() => createRpcSecretRecipient(2));
+        const recipient = yield* Effect.promise(() => createRpcSecretRecipient());
         const started = deferred<void>();
         const stopped = deferred<void>();
         let cancelled = false;
@@ -6876,9 +6876,9 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const asst2BeforeAdopt = await backend.readTurn('asst-2');
       expect(
         (
-          (asst2BeforeAdopt.state === 'ready'
-            ? asst2BeforeAdopt.turn.items?.[0]
-            : undefined) as { permissionRequest?: { outcome?: unknown } } | undefined
+          (asst2BeforeAdopt.state === 'ready' ? asst2BeforeAdopt.turn.items?.[0] : undefined) as
+            | { permissionRequest?: { outcome?: unknown } }
+            | undefined
         )?.permissionRequest?.outcome
       ).toBeUndefined();
 
@@ -6891,9 +6891,9 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const asst2AfterAdopt = await backend.readTurn('asst-2');
       expect(
         (
-          (asst2AfterAdopt.state === 'ready'
-            ? asst2AfterAdopt.turn.items?.[0]
-            : undefined) as { permissionRequest?: { outcome?: unknown } } | undefined
+          (asst2AfterAdopt.state === 'ready' ? asst2AfterAdopt.turn.items?.[0] : undefined) as
+            | { permissionRequest?: { outcome?: unknown } }
+            | undefined
         )?.permissionRequest?.outcome
       ).toEqual({ outcome: 'selected', optionId: 'allow_once' });
 

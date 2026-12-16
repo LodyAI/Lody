@@ -4,7 +4,7 @@ import type {
   CodeCollabV2RpcContentEnvelope,
   LocalProjectId,
   MachineId,
-  RpcSecretEnvelope,
+  RpcSecretEnvelopeV2,
   SessionId,
   WorkspaceId,
 } from '@lody/shared';
@@ -1254,6 +1254,57 @@ describe('LoroStreamsMachineRpcClient', () => {
     client.stop();
   });
 
+  it.each([true, false])(
+    'negotiates runtime status without changing legacy binary reads (updates %s)',
+    async (updates) => {
+      const fake = createFakeStreamClient();
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId: 'workspace-1',
+        machineId: 'machine-1',
+        streamClient: fake.streamClient,
+      });
+      try {
+        const params = {
+          agentType: 'claude',
+          ...(updates && { includeRuntimeUpdate: true as const }),
+        };
+        const response = client.requestMachineAcpBinaryStatus(params);
+        await fake.waitForAppendedCount(1);
+        const request = fake.appended[0]?.value as { id: string; params: unknown };
+        expect(request.params).toStrictEqual(params);
+        const result = {
+          type: 'machine/acp-binary-status_response',
+          machineId: 'machine-1',
+          agentType: 'claude',
+          success: true,
+          status: 'installed',
+          version: '1.2.0',
+          ...(updates && {
+            runtimeUpdate: { targetVersion: '1.3.0', phase: 'verifying', percent: 100 },
+          }),
+        };
+        fake.pushBatch({
+          messages: [
+            {
+              jsonrpc: '2.0',
+              id: request.id,
+              method: 'machine/acp-binary-status',
+              rpcVersion: '1',
+              machineId: 'machine-1',
+              result,
+            },
+          ],
+          nextOffset: '2',
+          cursor: 'cursor-2',
+          upToDate: true,
+        });
+        await expect(response).resolves.toEqual(result);
+      } finally {
+        client.stop();
+      }
+    }
+  );
+
   it('emits ACP binary progress without resolving the refresh request early', async () => {
     const fake = createFakeStreamClient();
     const client = new LoroStreamsMachineRpcClient({
@@ -1535,7 +1586,12 @@ describe('LoroStreamsMachineRpcClient', () => {
         configId,
       })
     );
-    expect(request.params).toEqual({ requestId: 'auth-1', action: 'start', configId });
+    expect(request.params).toEqual({
+      requestId: 'auth-1',
+      action: 'start',
+      configId,
+      rpcSecretVersion: 2,
+    });
 
     fake.pushBatch({
       messages: [
@@ -1661,7 +1717,7 @@ describe('LoroStreamsMachineRpcClient', () => {
 
     const request = fake.appended[1]?.value as {
       id: string;
-      params?: { authorizationCodeEnvelope?: RpcSecretEnvelope };
+      params?: { authorizationCodeEnvelope?: RpcSecretEnvelopeV2 };
     };
     expect(JSON.stringify(request)).not.toContain('browser-returned-code');
     expect(request.params).toEqual(
@@ -1670,8 +1726,8 @@ describe('LoroStreamsMachineRpcClient', () => {
         action: 'submit-code',
         authenticationRequestId: 'auth-claude',
         authorizationCodeEnvelope: expect.objectContaining({
-          type: 'rpc-secret-envelope-v1',
-          algorithm: 'ECDH-P256-AES-256-GCM',
+          type: 'rpc-secret-envelope-v2',
+          algorithm: 'XWING-HPKE-CHACHA20POLY1305',
         }),
       })
     );
@@ -1807,7 +1863,7 @@ describe('LoroStreamsMachineRpcClient', () => {
     await fake.waitForAppendedCount(2);
     const inputRequest = fake.appended[1]?.value as {
       id: string;
-      params?: { authenticationInputEnvelope?: RpcSecretEnvelope };
+      params?: { authenticationInputEnvelope?: RpcSecretEnvelopeV2 };
     };
     expect(JSON.stringify(inputRequest)).not.toContain('secret-code');
     await expect(

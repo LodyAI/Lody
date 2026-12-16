@@ -1,6 +1,17 @@
 import { createHash } from 'node:crypto';
 import type { RateLimitsSnapshot } from 'acp-extension-core';
-import type { SessionId, SessionTurnInputConfig, SessionContextWindowUsage } from '@lody/shared';
+import type {
+  AcpCommandSummary,
+  SessionId,
+  SessionTurnInputConfig,
+  SessionContextWindowUsage,
+} from '@lody/shared';
+
+/** A same-named skill takes precedence when the client expands slash commands. */
+export function supportsNativeCompact(commands: readonly AcpCommandSummary[] | undefined): boolean {
+  const matches = commands?.filter(({ name }) => name === 'compact' || name === '/compact');
+  return !!matches?.length && matches.every(({ kind }) => kind !== 'skill');
+}
 
 export type ProviderBinding = { bindingId: string; fingerprint: string };
 
@@ -13,6 +24,8 @@ export function providerBindingFingerprint(config: {
   customAcp?: unknown;
   runtimeOverrides?: unknown;
   codexAuth?: unknown;
+  accountProfile?: unknown;
+  profileSharedAssets?: boolean;
   magpieGatewayUrl?: string;
 }): string {
   const ordered = (value: unknown): unknown =>
@@ -36,6 +49,8 @@ export function providerBindingFingerprint(config: {
           customAcp: config.customAcp,
           runtimeOverrides: config.runtimeOverrides,
           codexAuth: config.codexAuth,
+          accountProfile: config.accountProfile,
+          profileSharedAssets: config.profileSharedAssets === true ? true : undefined,
           magpieGatewayUrl: config.magpieGatewayUrl,
         })
       )

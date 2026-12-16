@@ -43,7 +43,7 @@ import {
   type SessionMeta,
 } from '../src';
 import { normalizePersistedRateLimit } from '../src/acp/lody-rate-limit-migration';
-import { isLegacyPiProvider, migratePiProvider } from '../src/pi-provider-migration';
+import { isLegacyPiProvider } from '../src/pi-provider-migration';
 
 class FakeMachineFlock implements MachineFlockWritableFlock {
   readonly rows = new Map<string, { key: MachineFlockKey; value: unknown }>();
@@ -831,34 +831,22 @@ describe('rate limit entry keys and legacy persistence migrations', () => {
     ]);
   });
 
-  it('migrates legacy Pi providers while preserving unknown fields and skipping changed rows', () => {
+  it('recognizes only the registry Pi provider as legacy', () => {
     const legacy = {
       id: 'provider',
       machineId: 'machine',
       cliType: 'registry',
       agentType: 'pi-acp',
-      name: 'My Pi',
-      env: { API_KEY: 'synthetic-secret' },
-      prompt: 'Instructions',
-      titleGeneration: { enabled: false },
-      futureField: 'preserved',
     };
-
-    const upgraded = migratePiProvider(legacy);
-    expect(upgraded).toEqual({ ...legacy, cliType: 'builtin', agentType: 'pi' });
-    expect(legacy.cliType).toBe('registry');
-    expect(migratePiProvider(upgraded)).toBeUndefined();
-
+    expect(isLegacyPiProvider(legacy)).toBe(true);
     for (const value of [
       undefined,
       null,
       { ...legacy, agentType: 'codex-acp' },
       { ...legacy, cliType: 'custom' },
-      { ...legacy, agentType: 'pi' },
-    ]) {
+      { ...legacy, cliType: 'builtin', agentType: 'pi' },
+    ])
       expect(isLegacyPiProvider(value)).toBe(false);
-      expect(migratePiProvider(value)).toBeUndefined();
-    }
   });
 });
 

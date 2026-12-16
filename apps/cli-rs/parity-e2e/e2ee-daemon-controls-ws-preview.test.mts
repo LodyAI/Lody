@@ -635,7 +635,6 @@ test(
         `expected webPreview: true in /state, got: ${stateRes.raw}`
       );
 
-      // Setup project + scripted ACP with event log trace
       const projDirParent = join(rig.sandbox.root, 'projects');
       mkdirSync(projDirParent, { recursive: true });
       const repoDir = createGitFixtureRepo(projDirParent);
@@ -714,7 +713,6 @@ test(
           'traced scripted-acp agentConfig synced'
         );
 
-        // Seed controller session (for MCP lody_session_chat deliveryMode=queue) & target session
         const ctrlSid = `sess_ctrl_${rig.rng.hex(6)}`;
         const { roomId: ctrlRoomId, sessionRoom: ctrlSessionRoom } =
           await seedLoroSessionMetaAndOpen({
@@ -807,9 +805,6 @@ test(
 
         const foreignRig = await buildForeignWorkspaceCryptoFixture(rig.sandbox);
 
-        // ===================================================================
-        // D2: Encrypted Session Controls (Negative Gates -> Steer -> Cancel -> Queue+Withdraw)
-        // ===================================================================
         const holdDir1 = join(rig.sandbox.root, 'hold-d2-1');
         mkdirSync(holdDir1, { recursive: true });
         const turn1Id = `t-hold-1-${rig.rng.hex(4)}`;
@@ -830,7 +825,6 @@ test(
         });
         assert.equal(runningStatus.payload?.state, 'running');
 
-        // D2(d): Fail-closed negative security gates across cancel / steer / withdraw-input
         const fakeQueuedTurnId = `t-nonexistent-${rig.rng.hex(4)}`;
         const invalidVectors: Array<{
           label: string;
@@ -910,8 +904,6 @@ test(
           rejectedRequestIds.push(sent.requestId);
         }
 
-        // Causal barrier: send valid machine/ping after all invalid requests; proves stream cursor
-        // advanced past all rejected frames and daemon RPC supervisor remained alive.
         const barrierPing = await sendEncryptedRpcEx({
           rig,
           machineId: rig.ownerMachineId,
@@ -943,7 +935,6 @@ test(
         });
         assert.equal(stillRunning.payload?.state, 'running');
 
-        // D2(a): Valid signed ExecutionIntentV2 session/cancel stops held Turn 1 cleanly
         const cancelRes = await sendEncryptedRpcEx({
           rig,
           machineId: rig.ownerMachineId,
@@ -998,7 +989,6 @@ test(
           'targetSid returns to idle after cancel'
         );
 
-        // D2(b): Valid signed ExecutionIntentV2 session/steer while Turn 2 is held
         const holdDirSteer = join(rig.sandbox.root, 'hold-d2-steer');
         mkdirSync(holdDirSteer, { recursive: true });
         const steerBaseTurnId = `t-hold-steer-${rig.rng.hex(4)}`;
@@ -1089,7 +1079,6 @@ test(
           'targetSid returns to idle after steered turn finishes'
         );
 
-        // D2(c): Queue + Withdraw (session/withdraw-input via ExecutionIntentV2)
         const holdDir2 = join(rig.sandbox.root, 'hold-d2-2');
         mkdirSync(holdDir2, { recursive: true });
         const turn2HoldId = `t-hold-2-${rig.rng.hex(4)}`;
@@ -1157,7 +1146,6 @@ test(
           'HOLD 2 finishes after release'
         );
 
-        // Run a normal follow-up turn to prove queue drained and skipped withdrawn turn
         const postWithdrawTurnId = `t-post-wd-${rig.rng.hex(4)}`;
         await submitDirectTurn(
           postWithdrawTurnId,
@@ -1195,9 +1183,6 @@ test(
           'subsequent turn after withdraw must execute normally'
         );
 
-        // ===================================================================
-        // D3(a): Encrypted Remote File RPC (code-collab/list-dir & open-text)
-        // ===================================================================
         const fixtureDir = join(repoDir, 'e2ee-fixture');
         mkdirSync(fixtureDir, { recursive: true });
         const fixtureContent = `secret-file:${fileCanary}\n`;
@@ -1252,9 +1237,6 @@ test(
         assert.equal(traversalBody?.result?.status, 'error');
         assert.equal(traversalBody?.result?.code, 'invalid_path');
 
-        // ===================================================================
-        // D3(b): Encrypted Web Preview Gate
-        // ===================================================================
         const previewPort = (previewServer.address() as { port: number }).port;
         const previewTarget = { protocol: 'http', host: '127.0.0.1', port: previewPort };
 
@@ -1328,9 +1310,6 @@ test(
           `unexpected preview HTML: ${previewHtmlRes.body}`
         );
 
-        // Admit a second authorized personal device (peerDev) to ledger, verify preview gate passes,
-        // then test unregistered intruder + spoofed requestedByUserId + local-only rejection,
-        // then revoke peerDev in ledger and verify peerDev fails closed!
         const peerCustody = await openIsolatedNodeCustody(
           join(rig.sandbox.root, 'peer-preview-custody'),
           rig.sandbox
@@ -1364,7 +1343,6 @@ test(
           peerCustody.retainDevice(rig.genesis, preparedPeer)
         );
 
-        // Wait until daemon's periodic ledger sync (1500ms) observes peerDev admission
         const peerPreviewOk = await journeyDeps.waitFor(
           async () => {
             const ping = await sendEncryptedRpcEx({
@@ -1378,7 +1356,6 @@ test(
               feature: true,
               waitForResponse: false,
             });
-            // Poll briefly for response if daemon already synced ledger
             try {
               const { token, gatewayBaseUrl } =
                 await journeyDeps.fetchOwnerContentStreamsToken(rig);
@@ -1449,7 +1426,6 @@ test(
           return r.ownerMachineId;
         }
 
-        // Unregistered intruder device fails closed
         const intruderCustody = await openIsolatedNodeCustody(
           join(rig.sandbox.root, 'intruder-preview-custody'),
           rig.sandbox
@@ -1470,7 +1446,6 @@ test(
           waitForResponse: false,
         });
 
-        // Spoofed requestedByUserId by peerDev fails closed
         const spoofRes = await sendEncryptedRpcEx({
           rig,
           machineId: rig.ownerMachineId,
@@ -1487,7 +1462,6 @@ test(
           `spoofed user must be denied: ${JSON.stringify(spoofRes)}`
         );
 
-        // Local-only preview methods rejected over encrypted RPC
         const localOnlyAcquireAttempt = await sendEncryptedRpcEx({
           rig,
           machineId: rig.ownerMachineId,
@@ -1499,7 +1473,6 @@ test(
           waitForResponse: false,
         });
 
-        // Revoke peerDev in ledger and wait for daemon to sync the revocation
         const revokePeerRec = await Effect.runPromise(
           signLedgerRecord(
             ok(
@@ -1516,7 +1489,6 @@ test(
           requestId: `revoke-peer-${rig.rng.hex(6)}`,
           recordHex: hex(revokePeerRec),
         });
-        // Wait until daemon accepts an owner ExecutionIntentV2 signed at the new ledger head
         await journeyDeps.waitFor(
           async () => {
             const ping = await sendEncryptedRpcEx({
@@ -1572,7 +1544,6 @@ test(
           waitForResponse: false,
         });
 
-        // Owner still passes preview-status & preview-revoke, acting as causal barrier too
         const ownerRevokeRes = await sendEncryptedRpcEx({
           rig,
           machineId: rig.ownerMachineId,
@@ -1605,9 +1576,6 @@ test(
           'revoked peer preview gate'
         );
 
-        // ===================================================================
-        // D3(c): Live WS & HTTP Fault Recovery (drop_ws x2 + 503 x2)
-        // ===================================================================
         rig.cloud.injectNextStreamsFault({ status: 'drop_ws', count: 2 });
         rig.cloud.injectNextStreamsFault({ status: 503, count: 2 });
 
@@ -1640,9 +1608,6 @@ test(
         );
         assert.equal(wsRecoverAcpEvents.length, 1, 'WS_RECOVER turn must execute exactly once');
 
-        // ===================================================================
-        // Strict Zero-Leak Audit
-        // ===================================================================
         const violationsRes = await fetch(`${rig.cloud.baseUrl}/__audit/violations`);
         assert.equal(violationsRes.status, 200);
         assert.deepEqual(await violationsRes.json(), []);
@@ -1657,18 +1622,13 @@ test(
           [],
           `Riverrun canary leaks: ${JSON.stringify(riverrunHits)}`
         );
-        const riverrunDbHits = await scanDirectoryForCanaries(
-          rig.sandbox.root,
-          // scan riverrun.sqlite + riverrun.sqlite-wal specifically by checking sandbox root minus local daemon/project dirs
-          {}
-        );
+        const riverrunDbHits = await scanDirectoryForCanaries(rig.sandbox.root, {});
         assert.deepEqual(riverrunDbHits, []);
         await journeyDeps.assertZeroLeaks(
           rig,
           [join(rig.sandbox.root, 'riverrun'), join(rig.sandbox.root, 'fake-cloud')],
           'D2-D3-E2EE-Audit'
         );
-        // Also scan riverrunSqlitePath and its -wal/-shm directly
         for (const suffix of ['', '-wal', '-shm']) {
           const dbFile = rig.sandbox.riverrunSqlitePath + suffix;
           if (!existsSync(dbFile)) continue;

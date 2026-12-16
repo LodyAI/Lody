@@ -57,6 +57,9 @@ vi.mock('../src/components/electron-session-completion-notifier', () => ({
 vi.mock('../src/components/electron-menu-handler', () => ({ ElectronMenuHandler: () => null }));
 vi.mock('../src/components/app-commands', () => ({ AppCommands: () => null }));
 vi.mock('../src/components/commands/command-palette', () => ({ CommandPalette: () => null }));
+vi.mock('../src/components/chat/use-machine-pairing-flow', () => ({
+  MachinePairingHost: () => null,
+}));
 
 vi.mock('../src/hooks/use-visible-session-metas', async (importOriginal) => {
   const { useAtomValue: useTestAtomValue } = await import('jotai');

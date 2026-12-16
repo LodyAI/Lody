@@ -1,9 +1,8 @@
 import {
   applyProviderSetupCancellationToFlock,
-  encodeCodexProfileConfig,
+  encodeAgentAccountProfileConfig,
   deleteMachineFlockRowFromFlock,
   getMachineFlockAgentConfigs,
-  getMachineFlockDocId,
   getMachineFlockProviderSetups,
   findBuiltinAgentOptOutToRetract,
   getMachineFlockProviderSetupCancellations,
@@ -24,11 +23,12 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
 
 import type { SessionExecutionService } from '@/session/session-execution-service';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { reconcileWorkspaceProfiles, resolveProfileForProvider } from '@/agent/managed-profile';
 
 type ProviderSetupExecution = Pick<
   SessionExecutionService,
@@ -90,6 +90,26 @@ const isMissingMiniMaxRuntimeError = (error: string | undefined): boolean => {
   );
 };
 
+/**
+ * System tools an agent may spawn while starting (sandbox/runtime deps).
+ * Missing from PATH deterministically, so retrying on the same machine
+ * cannot succeed: classify as runtime-unavailable, not verification-failed.
+ */
+// Bare 'rg' is excluded: it appears inside unrelated words ('target'); the spawn-ENOENT check above still catches `spawn rg ENOENT`.
+const SYSTEM_RUNTIME_DEPENDENCIES = ['bubblewrap', 'bwrap', 'socat', 'ripgrep'] as const;
+const isMissingSystemDependencyError = (error: string | undefined): boolean => {
+  const normalized = error?.toLowerCase() ?? '';
+  if (!normalized) return false;
+  if (/spawn [^\s]+ enoent/.test(normalized)) return true;
+  return SYSTEM_RUNTIME_DEPENDENCIES.some(
+    (tool) =>
+      normalized.includes(tool) &&
+      (normalized.includes('command not found') ||
+        normalized.includes('no such file or directory') ||
+        normalized.includes('not recognized as an internal') ||
+        normalized.includes('not found'))
+  );
+};
 /**
  * Owns the non-interactive half of built-in provider creation on the target
  * machine. Flock rows are the durable queue: syncing a row or restarting the
@@ -169,9 +189,9 @@ export class ProviderSetupManager {
       this.drainRequested = false;
       await this.reconcileCancellations();
       try {
-        await this.reconcileCodexProfiles();
+        await this.reconcileProfiles();
       } catch {
-        this.logger.warn('[provider-setup] Codex profile scan failed; continuing setup queue');
+        this.logger.warn('[provider-setup] Profile reconciliation failed; continuing setup queue');
       }
       const setups = (await this.readSetups())
         .filter((setup) => RESUMABLE_STATUSES.has(setup.status))
@@ -282,7 +302,9 @@ export class ProviderSetupManager {
         (verifying.config.agentType === 'bub' && isMissingBubRuntimeError(response.error)) ||
           (verifying.config.agentType === 'dimcode' &&
             isMissingDimcodeRuntimeError(response.error)) ||
-          (verifying.config.agentType === 'minimax' && isMissingMiniMaxRuntimeError(response.error))
+          (verifying.config.agentType === 'minimax' &&
+            isMissingMiniMaxRuntimeError(response.error)) ||
+          isMissingSystemDependencyError(response.error)
           ? 'runtime-unavailable'
           : 'verification-failed'
       );
@@ -293,9 +315,7 @@ export class ProviderSetupManager {
   }
 
   private async readSetups(): Promise<ProviderSetupTask[]> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     return Object.values(
       getMachineFlockProviderSetups(
         readMachineFlockRowsFromFlock(handle.flock, { families: ['providerSetup'] })
@@ -304,9 +324,7 @@ export class ProviderSetupManager {
   }
 
   private async reconcileCancellations(): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const cancellations = Object.values(
       getMachineFlockProviderSetupCancellations(
         readMachineFlockRowsFromFlock(handle.flock, {
@@ -328,33 +346,24 @@ export class ProviderSetupManager {
     this.sync.markMachineFlockDocDirty(this.machineId, { reason: 'provider-setup-cancel' });
   }
 
-  private async reconcileCodexProfiles(): Promise<void> {
-    const store = getCodexProfileStore();
-    const profiles = await store.list(this.workspaceId);
-    if (!profiles.length) return;
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
-    const rows = readMachineFlockRowsFromFlock(handle.flock, {
-      families: ['agentConfig', 'providerSetup'],
+  private async reconcileProfiles(): Promise<void> {
+    const { needsRetry } = await reconcileWorkspaceProfiles({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      logger: this.logger,
+      loadFlockSnapshot: async () => {
+        const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
+        const rows = readMachineFlockRowsFromFlock(handle.flock, {
+          families: ['agentConfig', 'providerSetup'],
+        });
+        return {
+          configs: getMachineFlockAgentConfigs(rows),
+          setups: getMachineFlockProviderSetups(rows),
+        };
+      },
     });
-    const configs = getMachineFlockAgentConfigs(rows);
-    const setups = getMachineFlockProviderSetups(rows);
-    for (const profile of profiles) {
-      if (profile.machineId !== this.machineId) continue;
-      const config =
-        configs[profile.configId as AgentConfigId] ??
-        setups[profile.configId as AgentConfigId]?.config;
-      try {
-        if (config?.codexAuth?.profileId === profile.profile.profileId)
-          await store.reconcileGenerations(profile);
-        else if (!(await store.remove(profile))) this.scheduleCleanupRetry();
-      } catch {
-        this.scheduleCleanupRetry();
-        this.logger.debug(
-          '[provider-setup] Codex credential cleanup is pending; it will retry on the next scan'
-        );
-      }
+    if (needsRetry) {
+      this.scheduleCleanupRetry();
     }
   }
 
@@ -368,9 +377,7 @@ export class ProviderSetupManager {
   }
 
   private async readSetup(setupId: AgentConfigId): Promise<ProviderSetupTask | undefined> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(setupId),
@@ -384,9 +391,7 @@ export class ProviderSetupManager {
   }
 
   private async readAgentConfig(setupId: AgentConfigId) {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     return getMachineFlockAgentConfigs(
       readMachineFlockRowsFromFlock(handle.flock, {
         prefixes: [machineFlockKeys.agentConfig(setupId)],
@@ -427,9 +432,7 @@ export class ProviderSetupManager {
   }
 
   private async writeSetup(setup: ProviderSetupTask): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const changed = writeMachineFlockRowToFlock(
       handle.flock,
       {
@@ -444,9 +447,7 @@ export class ProviderSetupManager {
   }
 
   private async deleteSetup(setupId: AgentConfigId): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const changed = deleteMachineFlockRowFromFlock(
       handle.flock,
       machineFlockKeys.providerSetup(setupId),
@@ -458,9 +459,7 @@ export class ProviderSetupManager {
   }
 
   private async publishVerifiedConfig(setupId: AgentConfigId, attempt: number): Promise<void> {
-    const handle = await this.repo.openFlockDoc(
-      getMachineFlockDocId(this.workspaceId, this.machineId)
-    );
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [
         machineFlockKeys.providerSetup(setupId),
@@ -490,12 +489,19 @@ export class ProviderSetupManager {
       await this.deleteSetup(setupId);
       return;
     }
-    if (setup.config.codexAuth)
-      await getCodexProfileStore().resolve(this.workspaceId, setup.config);
+    await resolveProfileForProvider(
+      { workspaceId: this.workspaceId, machineId: this.machineId },
+      setup.config,
+      { checkBoundWithoutProfile: false }
+    );
 
     const now = getServerNow();
     const flock = handle.flock as unknown as MachineFlockWritableFlock;
-    flock.set(machineFlockKeys.agentConfig(setupId), encodeCodexProfileConfig(setup.config), now);
+    flock.set(
+      machineFlockKeys.agentConfig(setupId),
+      encodeAgentAccountProfileConfig(setup.config),
+      now
+    );
     // Publishing is the user adding the provider explicitly, so the earlier same-type
     // removal intent has to be retracted too, or the list holds it while startup still
     // treats it as removed.

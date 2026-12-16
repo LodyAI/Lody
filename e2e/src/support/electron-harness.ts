@@ -760,6 +760,7 @@ declare global {
         agentConfigs: Array<{ id: string; name: string; machineId: string; cliType: string }>;
         localProjects: Array<{ id: string; name: string; rootPath: string; machineId: string }>;
       };
+      isAgentStoreReady?: () => Promise<boolean>;
       seedCustomAgent(input: {
         id?: string;
         name: string;

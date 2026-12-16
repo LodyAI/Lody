@@ -359,7 +359,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
       { mode: 'rpc' }
     );
 
-    // Start a held active session on Machine A so MCP calls run inside a real active Turn.
     const repoA = createGitFixtureRepo(daemonA.tmpRoot);
     const addProjA = await daemonA.projectControl({
       type: 'local-project/add',
@@ -443,7 +442,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
       20_000
     );
 
-    // Wait for Machine A to see Machine B's machine flock in fake-cloud.
     await waitUntil(
       () =>
         fakeCloud.requests.some((r) =>
@@ -502,7 +500,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
       }
     };
 
-    // 1. Cross-machine lody_session_create with PNG attachment (Machine A -> Machine B)
     const createPng = Buffer.concat([createTinyPngBuffer(), Buffer.from('CREATE-MARKER')]);
     fs.writeFileSync(path.join(callerWorkdir, 'create-shot.png'), createPng);
 
@@ -518,7 +515,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
     const targetSid = createRes.items[0].target.sessionId as string;
     const createTurnId = createRes.items[0].target.userTurnId as string;
 
-    // Wait for Machine B's mock ACP agent to finish the turn and assert exact image bytes received!
     const createPromptEntry = await waitUntil(
       () => {
         if (!fs.existsSync(promptLogB)) return null;
@@ -544,7 +540,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
       'Machine B ACP must receive exact PNG bytes uploaded by Machine A'
     );
 
-    // Independent receiver reads back the session stream and downloads exact PNG bytes from relay!
     const createHist = await waitUntil(
       async () => {
         const hist = await readStreamDoc(targetSid);
@@ -570,7 +565,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
     assert.equal(createDlRes.status, 200);
     assert.deepEqual(Buffer.from(await createDlRes.arrayBuffer()), createPng);
 
-    // 2. Cross-machine lody_session_chat with a second PNG attachment (Machine A -> Machine B)
     const chatPng = Buffer.concat([createTinyPngBuffer(), Buffer.from('CHAT-MARKER')]);
     fs.writeFileSync(path.join(callerWorkdir, 'chat-shot.png'), chatPng);
 
@@ -627,7 +621,6 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
     assert.equal(chatDlRes.status, 200);
     assert.deepEqual(Buffer.from(await chatDlRes.arrayBuffer()), chatPng);
 
-    // 3. lody_upload(kind="images") on Machine A -> independent receiver reads image_group + exact bytes
     const uploadPng = Buffer.concat([createTinyPngBuffer(), Buffer.from('UPLOAD-MARKER')]);
     fs.writeFileSync(path.join(callerWorkdir, 'agent-upload.png'), uploadPng);
     const uploadRes = await daemonA!.requestUds(
