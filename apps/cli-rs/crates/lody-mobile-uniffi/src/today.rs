@@ -16,6 +16,28 @@ use loro_repo_client::RepoClient;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 
+macro_rules! mirror_enum_from {
+    ($from:ty => $to:ty { $($variant:ident),+ $(,)? }) => {
+        impl From<$from> for $to {
+            fn from(value: $from) -> Self {
+                match value {
+                    $(<$from>::$variant => <$to>::$variant,)+
+                }
+            }
+        }
+    };
+}
+
+macro_rules! mirror_struct_from {
+    ($from:ty => $to:ty { $($field:ident),+ $(,)? }) => {
+        impl From<$from> for $to {
+            fn from(value: $from) -> Self {
+                Self { $($field: value.$field),+ }
+            }
+        }
+    };
+}
+
 /// To-do state of a Today outline row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileTodayTodoState {
@@ -23,23 +45,8 @@ pub enum MobileTodayTodoState {
     Done,
 }
 
-impl From<TodayTodoState> for MobileTodayTodoState {
-    fn from(value: TodayTodoState) -> Self {
-        match value {
-            TodayTodoState::Todo => Self::Todo,
-            TodayTodoState::Done => Self::Done,
-        }
-    }
-}
-
-impl From<MobileTodayTodoState> for TodayTodoState {
-    fn from(value: MobileTodayTodoState) -> Self {
-        match value {
-            MobileTodayTodoState::Todo => Self::Todo,
-            MobileTodayTodoState::Done => Self::Done,
-        }
-    }
-}
+mirror_enum_from!(TodayTodoState => MobileTodayTodoState { Todo, Done });
+mirror_enum_from!(MobileTodayTodoState => TodayTodoState { Todo, Done });
 
 /// Target state accepted by `setTodo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -49,15 +56,7 @@ pub enum MobileTodaySetTodoState {
     None,
 }
 
-impl From<MobileTodaySetTodoState> for TodaySetTodoState {
-    fn from(value: MobileTodaySetTodoState) -> Self {
-        match value {
-            MobileTodaySetTodoState::Todo => Self::Todo,
-            MobileTodaySetTodoState::Done => Self::Done,
-            MobileTodaySetTodoState::None => Self::None,
-        }
-    }
-}
+mirror_enum_from!(MobileTodaySetTodoState => TodaySetTodoState { Todo, Done, None });
 
 /// Synchronization status of an open Today page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -68,16 +67,7 @@ pub enum MobileTodaySyncState {
     Offline,
 }
 
-impl From<TodaySyncState> for MobileTodaySyncState {
-    fn from(value: TodaySyncState) -> Self {
-        match value {
-            TodaySyncState::Idle => Self::Idle,
-            TodaySyncState::Syncing => Self::Syncing,
-            TodaySyncState::Live => Self::Live,
-            TodaySyncState::Offline => Self::Offline,
-        }
-    }
-}
+mirror_enum_from!(TodaySyncState => MobileTodaySyncState { Idle, Syncing, Live, Offline });
 
 /// Paste insertion kind for `pasteText` / `pasteFragments`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -88,16 +78,7 @@ pub enum MobileTodayPasteKind {
     Text,
 }
 
-impl From<MobileTodayPasteKind> for TodayPasteKind {
-    fn from(value: MobileTodayPasteKind) -> Self {
-        match value {
-            MobileTodayPasteKind::PageStart => Self::PageStart,
-            MobileTodayPasteKind::PageEnd => Self::PageEnd,
-            MobileTodayPasteKind::After => Self::After,
-            MobileTodayPasteKind::Text => Self::Text,
-        }
-    }
-}
+mirror_enum_from!(MobileTodayPasteKind => TodayPasteKind { PageStart, PageEnd, After, Text });
 
 /// Inline mention mark at UTF-16 offset `start` on a `U+FFFC` character.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -329,15 +310,11 @@ pub struct MobileTodayListDatesResult {
     pub dates: Vec<String>,
 }
 
-impl From<TodayListDatesResult> for MobileTodayListDatesResult {
-    fn from(value: TodayListDatesResult) -> Self {
-        Self {
-            workspace_id: value.workspace_id,
-            user_id: value.user_id,
-            dates: value.dates,
-        }
-    }
-}
+mirror_struct_from!(TodayListDatesResult => MobileTodayListDatesResult {
+    workspace_id,
+    user_id,
+    dates,
+});
 
 /// Payload emitted inside [`MobileTodayEvent::TodayDatesChanged`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -347,15 +324,11 @@ pub struct MobileTodayDatesChangedEvent {
     pub dates: Vec<String>,
 }
 
-impl From<TodayDatesChangedEvent> for MobileTodayDatesChangedEvent {
-    fn from(value: TodayDatesChangedEvent) -> Self {
-        Self {
-            workspace_id: value.workspace_id,
-            user_id: value.user_id,
-            dates: value.dates,
-        }
-    }
-}
+mirror_struct_from!(TodayDatesChangedEvent => MobileTodayDatesChangedEvent {
+    workspace_id,
+    user_id,
+    dates,
+});
 
 /// All Today outline commands exported to mobile shells.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -643,15 +616,11 @@ pub struct MobileTodayExtractResult {
     pub markdown_with_ancestors: Option<String>,
 }
 
-impl From<TodayExtractResult> for MobileTodayExtractResult {
-    fn from(value: TodayExtractResult) -> Self {
-        Self {
-            fragments_json: value.fragments_json,
-            markdown: value.markdown,
-            markdown_with_ancestors: value.markdown_with_ancestors,
-        }
-    }
-}
+mirror_struct_from!(TodayExtractResult => MobileTodayExtractResult {
+    fragments_json,
+    markdown,
+    markdown_with_ancestors,
+});
 
 /// Result returned by `today_append_session`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -660,14 +629,10 @@ pub struct MobileTodayAppendSessionResult {
     pub snapshot_base64: Option<String>,
 }
 
-impl From<TodayAppendSessionResult> for MobileTodayAppendSessionResult {
-    fn from(value: TodayAppendSessionResult) -> Self {
-        Self {
-            node_id: value.node_id,
-            snapshot_base64: value.snapshot_base64,
-        }
-    }
-}
+mirror_struct_from!(TodayAppendSessionResult => MobileTodayAppendSessionResult {
+    node_id,
+    snapshot_base64,
+});
 
 /// The two incremental Today events pushed to [`MobileTodayEventListener`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]

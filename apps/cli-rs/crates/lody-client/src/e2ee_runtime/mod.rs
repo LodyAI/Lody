@@ -11,19 +11,16 @@
 //! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
 //! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
 
-mod binding;
-mod custody_state;
-mod legacy;
-mod machine_admission;
+mod custody;
+mod lifecycle;
+mod members;
+mod ops;
 mod pairing;
-mod pins;
+pub mod pins;
 mod projection;
 mod recovery;
-mod s5_members_and_recovery;
-mod s5_ops;
-mod s5_recovery;
 
-pub use binding::encode_key_bundle_cbor;
+pub use lifecycle::encode_key_bundle_cbor;
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
 use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort, E2eeStateV2};
@@ -31,24 +28,23 @@ use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 use crate::host_bridge::{ClientHostBridge, RemoteMachineRpcPort};
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
-use binding::WorkspaceEntry;
 use lody_core::LodyControlBackend;
 use lody_mobile_projection::{E2eeAutoPairRecord, E2eeStateEvent};
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::GroupId;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::UserId;
 use loro_e2ee::{
-    CoreLedgerVerifier, E2eeBackend, E2eeRuntimeConfig, E2eeStore, LedgerVerifier,
-    RepoClientKeyringSync, RepoClientNamespaceWiper,
+    CoreLedgerVerifier, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, E2eeStore, LedgerVerifier,
+    RepoClientKeyringSync, RepoClientNamespaceWiper, WipeReason,
 };
 use loro_repo_client::RepoClient;
 use parking_lot::RwLock;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 pub(super) const REPLY_SCHEMA_VERSION: u32 = 1;
@@ -56,6 +52,8 @@ pub(super) const DEFAULT_KEK_ID: &str = "e2ee-dek-v1";
 pub(super) const DEFAULT_WRITER_ID: &str = "default";
 pub(super) const DEFAULT_PAIRING_TTL_MS: u64 = 300_000;
 pub(super) const DEFAULT_OFFER_TTL_MS: u64 = 86_400_000;
+pub(super) const LEGACY_TS_PHASE: &str = "local-data-incompatible";
+pub(super) const LEGACY_TS_REASON: &str = "This device has local encryption data from the previous engine. Pair this device again or restore it from a Recovery Vault.";
 
 const ACCOUNT_ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ACCOUNT_ID_MAX_CHARS: usize = 49;
@@ -134,6 +132,60 @@ pub(super) type E2eeRuntimeEventSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>
 pub type BlindE2eeBackendFactory =
     Arc<dyn Fn(&WorkspaceId) -> Option<Arc<dyn E2eeBackend>> + Send + Sync>;
 
+#[derive(Default)]
+struct EncryptedWorkspaceSlot {
+    pub(self) runtime: Option<Arc<E2eeRuntime>>,
+    pub(self) unlocked: bool,
+    pub(self) content_remote_ready: bool,
+    pub(self) last_unlocked_epoch: Option<u32>,
+    pub(self) pending_pairing: Option<pairing::PendingPairingEntry>,
+    pub(self) revoked_reason: Option<WipeReason>,
+    pub(self) key_id: String,
+    pub(self) legacy_ts_marked: bool,
+}
+
+impl EncryptedWorkspaceSlot {
+    fn new() -> Self {
+        Self {
+            key_id: DEFAULT_KEK_ID.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+pub(in crate::e2ee_runtime) struct SlotSnapshotInfo {
+    pub(in crate::e2ee_runtime) runtime: Option<Arc<E2eeRuntime>>,
+    pub(in crate::e2ee_runtime) unlocked: bool,
+    pub(in crate::e2ee_runtime) revoked_reason: Option<WipeReason>,
+    pub(in crate::e2ee_runtime) key_id: String,
+    pub(in crate::e2ee_runtime) legacy_ts_marked: bool,
+    pub(in crate::e2ee_runtime) pending_pairing: Option<pairing::PendingPairingEntry>,
+}
+
+enum WorkspaceE2eeSlot {
+    Isolated { reason: String },
+    Plaintext { legacy_ts_marked: bool },
+    Encrypted(Box<EncryptedWorkspaceSlot>),
+}
+
+#[derive(Default)]
+struct E2eeEventSinks {
+    pub(self) v1: Option<E2eeEventSink>,
+    pub(self) v2: Option<E2eeEventSinkV2>,
+    pub(self) runtime_event: Option<E2eeRuntimeEventSink>,
+}
+
+#[derive(Default)]
+struct E2eePendingFlows {
+    pub(self) machine_offers: BTreeMap<String, pairing::PendingMachineOfferState>,
+    pub(self) link_secrets: BTreeMap<String, pairing::StoredLinkSecret>,
+    pub(self) auto_pairs: BTreeMap<String, E2eeAutoPairRecord>,
+    pub(self) pairing_codes: BTreeMap<String, Zeroizing<String>>,
+    pub(self) pairing_workspaces: BTreeMap<String, WorkspaceId>,
+    pub(self) member_joins: BTreeMap<String, custody::PersistedPendingJoin>,
+    pub(self) cached_vault_state: Option<custody::PersistedVaultState>,
+}
+
 /// Real E2EE 0.21 client engine implementing [`ClientE2eeEngine`] over [`loro_e2ee::E2eeRuntime`],
 /// consuming `E2eeRuntime::status_snapshot()` as its single source of truth.
 pub struct LoroE2eeRuntimeEngine {
@@ -149,24 +201,11 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) keyring_sync: Arc<RepoClientKeyringSync>,
     pub(super) wiper: Arc<RepoClientNamespaceWiper>,
     pub(super) verifier: Arc<dyn LedgerVerifier>,
-    pub(super) event_sink: RwLock<Option<E2eeEventSink>>,
-    pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
-    pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
-    pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
-    pub(super) pins: WorkspaceModePins,
-    content_remotes: RwLock<BTreeSet<WorkspaceId>>,
-    pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
-    pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
-    pub(super) pending_machine_offers:
-        AsyncMutex<BTreeMap<String, s5_ops::PendingMachineOfferState>>,
-    pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, s5_ops::StoredLinkSecret>>,
-    pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
-    pending_pairing_codes: AsyncMutex<BTreeMap<String, Zeroizing<String>>>,
-    pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
-    pending_member_joins: AsyncMutex<BTreeMap<String, custody_state::PersistedPendingJoin>>,
-    cached_vault_state: AsyncMutex<Option<custody_state::PersistedVaultState>>,
+    pins: WorkspaceModePins,
+    slots: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
+    pending: RwLock<E2eePendingFlows>,
+    sinks: RwLock<E2eeEventSinks>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
-    legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -206,23 +245,11 @@ impl LoroE2eeRuntimeEngine {
             keyring_sync,
             wiper,
             verifier: Arc::new(CoreLedgerVerifier::default()),
-            event_sink: RwLock::new(None),
-            event_sink_v2: RwLock::new(None),
-            runtime_event_sink: RwLock::new(None),
-            last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
-            content_remotes: RwLock::new(BTreeSet::new()),
-            unlocked_workspaces: RwLock::new(BTreeSet::new()),
-            workspaces: AsyncMutex::new(BTreeMap::new()),
-            pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
-            pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
-            pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_codes: AsyncMutex::new(BTreeMap::new()),
-            pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
-            pending_member_joins: AsyncMutex::new(BTreeMap::new()),
-            cached_vault_state: AsyncMutex::new(None),
+            slots: RwLock::new(BTreeMap::new()),
+            pending: RwLock::new(E2eePendingFlows::default()),
+            sinks: RwLock::new(E2eeEventSinks::default()),
             legacy_ts_data_dir: RwLock::new(None),
-            legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
         }
     }
 
@@ -282,8 +309,8 @@ impl LoroE2eeRuntimeEngine {
         &self,
         workspace_id: &WorkspaceId,
         expected_genesis_hex: Option<&str>,
-    ) -> PortResult<zeroize::Zeroizing<String>> {
-        binding::resolve_active_device_credential_hex(self, workspace_id, expected_genesis_hex)
+    ) -> PortResult<Zeroizing<String>> {
+        self.resolve_active_device_credential_hex_inner(workspace_id, expected_genesis_hex)
             .await
     }
 
@@ -320,19 +347,257 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         require_encrypted_store: bool,
     ) -> PortResult<()> {
-        self.pins
+        if let Err(err) = self
+            .pins
             .check_isolation(workspace_id, require_encrypted_store)
+        {
+            self.isolate_slot(workspace_id, err.message.clone());
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Commits a verified workspace security-mode pin using a sealed [`VerifiedPinProof`] (`R33`).
     pub(super) fn commit_verified_pin(&self, proof: VerifiedPinProof) -> PortResult<()> {
+        let ws = proof.workspace_id().clone();
+        let mode = proof.mode().clone();
         self.pins
-            .commit_verified_pin(self.control_backend.profile().server_id.as_str(), proof)
+            .commit_verified_pin(self.control_backend.profile().server_id.as_str(), proof)?;
+        self.sync_slot_with_mode(&ws, &mode);
+        Ok(())
+    }
+
+    pub(super) fn sync_slot_with_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) {
+        let mut slots = self.slots.write();
+        match (slots.get(workspace_id), mode) {
+            (Some(WorkspaceE2eeSlot::Isolated { .. }), _) => {}
+            (Some(WorkspaceE2eeSlot::Encrypted(_)), WorkspaceSecurityMode::Encrypted { .. }) => {}
+            (
+                Some(WorkspaceE2eeSlot::Plaintext { legacy_ts_marked }),
+                WorkspaceSecurityMode::Encrypted { .. },
+            ) => {
+                let mut slot = Box::new(EncryptedWorkspaceSlot::new());
+                slot.legacy_ts_marked = *legacy_ts_marked;
+                slots.insert(workspace_id.clone(), WorkspaceE2eeSlot::Encrypted(slot));
+            }
+            (None, WorkspaceSecurityMode::Encrypted { .. }) => {
+                slots.insert(
+                    workspace_id.clone(),
+                    WorkspaceE2eeSlot::Encrypted(Box::new(EncryptedWorkspaceSlot::new())),
+                );
+            }
+            (Some(WorkspaceE2eeSlot::Plaintext { .. }), WorkspaceSecurityMode::Plaintext) => {}
+            (Some(WorkspaceE2eeSlot::Encrypted(s)), WorkspaceSecurityMode::Plaintext) => {
+                let marked = s.legacy_ts_marked;
+                slots.insert(
+                    workspace_id.clone(),
+                    WorkspaceE2eeSlot::Plaintext {
+                        legacy_ts_marked: marked,
+                    },
+                );
+            }
+            (None, WorkspaceSecurityMode::Plaintext) => {
+                slots.insert(
+                    workspace_id.clone(),
+                    WorkspaceE2eeSlot::Plaintext {
+                        legacy_ts_marked: false,
+                    },
+                );
+            }
+            (_, WorkspaceSecurityMode::Unknown) => {}
+        }
+    }
+
+    pub(super) fn isolate_slot(&self, workspace_id: &WorkspaceId, reason: String) {
+        self.slots
+            .write()
+            .insert(workspace_id.clone(), WorkspaceE2eeSlot::Isolated { reason });
     }
 
     /// Returns `true` when `workspace_id` has an authenticated content remote ready.
     pub(super) fn has_content_remote(&self, workspace_id: &WorkspaceId) -> bool {
-        self.content_remotes.read().contains(workspace_id)
+        matches!(
+            self.slots.read().get(workspace_id),
+            Some(WorkspaceE2eeSlot::Encrypted(s)) if s.content_remote_ready
+        )
+    }
+
+    pub(super) fn is_workspace_unlocked(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            self.slots.read().get(workspace_id),
+            Some(WorkspaceE2eeSlot::Encrypted(s)) if s.unlocked
+        )
+    }
+
+    pub(super) fn unlocked_encrypted_workspaces(&self) -> Vec<WorkspaceId> {
+        self.slots
+            .read()
+            .iter()
+            .filter_map(|(ws, slot)| match slot {
+                WorkspaceE2eeSlot::Encrypted(s) if s.unlocked => Some(ws.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn slot_custody_status(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<(Option<WipeReason>, bool)> {
+        self.check_pin_isolation(workspace_id, true)?;
+        match self.slots.read().get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Isolated { reason }) => {
+                Err(PortError::new(PortErrorKind::Forbidden, reason.clone()))
+            }
+            Some(WorkspaceE2eeSlot::Plaintext { .. }) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee workspace is not in encrypted mode",
+            )),
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => Ok((s.revoked_reason, s.unlocked)),
+            None => Ok((None, false)),
+        }
+    }
+
+    pub(super) fn is_legacy_ts_marked(&self, workspace_id: &WorkspaceId) -> bool {
+        match self.slots.read().get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => s.legacy_ts_marked,
+            Some(WorkspaceE2eeSlot::Plaintext { legacy_ts_marked }) => *legacy_ts_marked,
+            Some(WorkspaceE2eeSlot::Isolated { .. }) | None => false,
+        }
+    }
+
+    pub(super) fn slot_runtime(&self, workspace_id: &WorkspaceId) -> Option<Arc<E2eeRuntime>> {
+        match self.slots.read().get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => s.runtime.clone(),
+            _ => None,
+        }
+    }
+
+    pub(in crate::e2ee_runtime) fn slot_snapshot_info(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<SlotSnapshotInfo> {
+        match self.slots.read().get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Isolated { reason }) => {
+                Err(PortError::new(PortErrorKind::Forbidden, reason.clone()))
+            }
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => Ok(SlotSnapshotInfo {
+                runtime: s.runtime.clone(),
+                unlocked: s.unlocked,
+                revoked_reason: s.revoked_reason,
+                key_id: s.key_id.clone(),
+                legacy_ts_marked: s.legacy_ts_marked,
+                pending_pairing: s.pending_pairing.clone(),
+            }),
+            Some(WorkspaceE2eeSlot::Plaintext { legacy_ts_marked }) => Ok(SlotSnapshotInfo {
+                runtime: None,
+                unlocked: false,
+                revoked_reason: None,
+                key_id: DEFAULT_KEK_ID.to_string(),
+                legacy_ts_marked: *legacy_ts_marked,
+                pending_pairing: None,
+            }),
+            None => Ok(SlotSnapshotInfo {
+                runtime: None,
+                unlocked: false,
+                revoked_reason: None,
+                key_id: DEFAULT_KEK_ID.to_string(),
+                legacy_ts_marked: false,
+                pending_pairing: None,
+            }),
+        }
+    }
+
+    fn with_encrypted_slot_mut<R>(
+        &self,
+        workspace_id: &WorkspaceId,
+        f: impl FnOnce(&mut EncryptedWorkspaceSlot) -> R,
+    ) -> PortResult<R> {
+        let mut slots = self.slots.write();
+        match slots.get_mut(workspace_id) {
+            Some(WorkspaceE2eeSlot::Isolated { reason }) => {
+                Err(PortError::new(PortErrorKind::Forbidden, reason.clone()))
+            }
+            Some(WorkspaceE2eeSlot::Plaintext { .. }) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee workspace is pinned as plaintext",
+            )),
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => Ok(f(s)),
+            None => {
+                let mut s = Box::new(EncryptedWorkspaceSlot::new());
+                let out = f(&mut s);
+                slots.insert(workspace_id.clone(), WorkspaceE2eeSlot::Encrypted(s));
+                Ok(out)
+            }
+        }
+    }
+
+    pub(super) fn set_slot_unlocked(&self, workspace_id: &WorkspaceId, unlocked: bool) {
+        let mut slots = self.slots.write();
+        match slots.get_mut(workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => s.unlocked = unlocked,
+            None if unlocked => {
+                let mut s = Box::new(EncryptedWorkspaceSlot::new());
+                s.unlocked = true;
+                slots.insert(workspace_id.clone(), WorkspaceE2eeSlot::Encrypted(s));
+            }
+            _ => {}
+        }
+    }
+
+    fn record_epoch_transition(
+        &self,
+        workspace_id: &WorkspaceId,
+        unlocked_now: bool,
+        active_epoch: Option<u32>,
+    ) -> (Option<u32>, bool) {
+        if !unlocked_now {
+            return (None, false);
+        }
+        let mut slots = self.slots.write();
+        let entry = slots.entry(workspace_id.clone()).or_insert_with(|| {
+            WorkspaceE2eeSlot::Encrypted(Box::new(EncryptedWorkspaceSlot::new()))
+        });
+        if let WorkspaceE2eeSlot::Encrypted(s) = entry {
+            let prev = s.last_unlocked_epoch;
+            let changed = prev != active_epoch;
+            s.last_unlocked_epoch = active_epoch;
+            (prev, changed)
+        } else {
+            (None, false)
+        }
+    }
+
+    pub(super) fn emit_state(&self, state: E2eeState) {
+        let sink = self.sinks.read().v1.clone();
+        if let Some(sink) = sink {
+            sink(state);
+        }
+    }
+
+    pub(super) fn emit_projection(
+        &self,
+        v1: Option<E2eeState>,
+        v2: Option<E2eeStateV2>,
+        event: &E2eeStateEvent,
+    ) {
+        let (sink_v1, sink_v2, sink_rt) = {
+            let s = self.sinks.read();
+            (s.v1.clone(), s.v2.clone(), s.runtime_event.clone())
+        };
+        if let (Some(sink), Some(state)) = (sink_v1, v1) {
+            sink(state);
+        }
+        if let (Some(sink), Some(state)) = (sink_v2, v2) {
+            sink(state);
+        }
+        if let Some(sink) = sink_rt {
+            sink(event.clone());
+        }
     }
 
     pub(super) fn kek_adapter(
@@ -353,7 +618,7 @@ impl LoroE2eeRuntimeEngine {
         key_id: &str,
         writer: &str,
     ) -> E2eeRuntimeConfig {
-        binding::build_runtime_config(self, workspace_id, key_id, writer)
+        lifecycle::build_runtime_config(self, workspace_id, key_id, writer)
     }
 
     pub(super) async fn resolve_runtime_for_command(
@@ -361,7 +626,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         group_id: Option<GroupId>,
     ) -> PortResult<Arc<loro_e2ee::E2eeRuntime>> {
-        binding::resolve_runtime_for_command(self, workspace_id, group_id).await
+        lifecycle::resolve_runtime_for_command(self, workspace_id, group_id).await
     }
 
     pub(super) fn active_remote_rpc(&self) -> PortResult<&dyn RemoteMachineRpcPort> {
@@ -372,19 +637,96 @@ impl LoroE2eeRuntimeEngine {
     }
 }
 
+impl LoroE2eeRuntimeEngine {
+    pub(super) fn require_cloud_rpc(&self) -> PortResult<Arc<dyn E2eeCloudRpcPort>> {
+        self.cloud_rpc
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_cloud_rpc"))
+    }
+
+    pub(super) async fn current_account_id(&self) -> PortResult<String> {
+        let user = self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await?;
+        user.map(|u| u.0)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "unauthenticated"))
+    }
+
+    pub(super) fn account_user_id_bytes(account_id: &str) -> UserId {
+        if let Some(encoded) = encode_account_id_bytes(account_id) {
+            return encoded;
+        }
+        if account_id.len() == 64
+            && account_id.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(raw) = lifecycle::decode_hex_32(account_id, "accountId")
+        {
+            return raw;
+        }
+        // Deterministic non-Crockford fallback for synthetic non-Convex test IDs;
+        // leading byte 0xff is outside canonical 1..=49 Crockford lengths.
+        let mut out = [0u8; 32];
+        out[0] = 0xff;
+        for (idx, byte) in account_id.as_bytes().iter().enumerate() {
+            out[1 + (idx % 31)] ^= *byte;
+        }
+        out
+    }
+
+    pub(crate) async fn handle_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
+        match method {
+            "e2eeStatus" => self.s5_e2ee_status(params).await,
+            "e2eeRefresh" => self.s5_e2ee_refresh(params).await,
+            "e2eeCreateWorkspace" => self.s5_e2ee_create_workspace(params).await,
+            "e2eeAutoPair" => self.s5_e2ee_auto_pair(params).await,
+            "e2eePairStart" => self.s5_e2ee_pair_start(params).await,
+            "e2eePairPoll" => self.s5_e2ee_pair_poll(params).await,
+            "e2eePairListPending" => self.s5_e2ee_pair_list_pending(params).await,
+            "e2eePairApprove" => self.s5_e2ee_pair_approve(params).await,
+            "e2eeMachineOffer" => self.s5_e2ee_machine_offer(params).await,
+            "e2eeInviteCreate"
+            | "e2eeInviteJoin"
+            | "e2eeInviteListPending"
+            | "e2eeInviteDecide"
+            | "e2eeInviteRevoke"
+            | "e2eeMachineSharingList"
+            | "e2eeMachineSharingUpdate"
+            | "e2eeManageList"
+            | "e2eeManageAction"
+            | "e2eeMemberRetire" => Box::pin(members::dispatch(self, method, params)).await,
+            "e2eeRecovery" => Box::pin(recovery::s5_recovery(self, params)).await,
+            "e2eeReplaceCheckpoint" => {
+                Box::pin(recovery::s5_replace_checkpoint(self, params)).await
+            }
+            _ => Err(PortError::capability_unavailable(method)),
+        }
+    }
+}
+
 #[async_trait]
 impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     fn set_content_remote_ready(&self, workspace: &WorkspaceId, ready: bool) {
-        let mut remotes = self.content_remotes.write();
-        if ready {
-            remotes.insert(workspace.clone());
-        } else {
-            remotes.remove(workspace);
+        let mut slots = self.slots.write();
+        match slots.get_mut(workspace) {
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => s.content_remote_ready = ready,
+            None if ready => {
+                let mut s = Box::new(EncryptedWorkspaceSlot::new());
+                s.content_remote_ready = true;
+                slots.insert(workspace.clone(), WorkspaceE2eeSlot::Encrypted(s));
+            }
+            _ => {}
         }
     }
 
     fn clear_content_remotes(&self) {
-        self.content_remotes.write().clear();
+        for slot in self.slots.write().values_mut() {
+            if let WorkspaceE2eeSlot::Encrypted(s) = slot {
+                s.content_remote_ready = false;
+            }
+        }
     }
 
     async fn content_grant(
@@ -422,11 +764,25 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.pins.load_and_bind(
             scoped_data_dir,
             self.control_backend.profile().server_id.as_str(),
-        )
+        )?;
+        for (ws, mode) in self.pins.snapshot() {
+            self.sync_slot_with_mode(&ws, &mode);
+        }
+        Ok(())
     }
 
     fn mark_legacy_ts_e2ee_workspace(&self, workspace_id: WorkspaceId) -> PortResult<()> {
-        self.legacy_ts_workspaces.write().insert(workspace_id);
+        let mut slots = self.slots.write();
+        match slots.get_mut(&workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(s)) => s.legacy_ts_marked = true,
+            Some(WorkspaceE2eeSlot::Plaintext { legacy_ts_marked }) => *legacy_ts_marked = true,
+            Some(WorkspaceE2eeSlot::Isolated { .. }) => {}
+            None => {
+                let mut s = Box::new(EncryptedWorkspaceSlot::new());
+                s.legacy_ts_marked = true;
+                slots.insert(workspace_id, WorkspaceE2eeSlot::Encrypted(s));
+            }
+        }
         Ok(())
     }
 
@@ -449,7 +805,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         plaintext: &[u8],
     ) -> PortResult<Vec<u8>> {
-        binding::seal_outbound_bytes(self, workspace_id, plaintext).await
+        lifecycle::seal_outbound_bytes(self, workspace_id, plaintext).await
     }
 
     async fn open_inbound_bytes(
@@ -457,7 +813,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &[u8],
     ) -> PortResult<Vec<u8>> {
-        binding::open_inbound_bytes(self, workspace_id, payload).await
+        lifecycle::open_inbound_bytes(self, workspace_id, payload).await
     }
 
     fn engine_mode_name(&self) -> &'static str {
@@ -465,15 +821,15 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     fn attach_event_sink(&self, sink: Arc<dyn Fn(E2eeState) + Send + Sync>) {
-        *self.event_sink.write() = Some(sink);
+        self.sinks.write().v1 = Some(sink);
     }
 
     fn attach_event_sink_v2(&self, sink: Arc<dyn Fn(E2eeStateV2) + Send + Sync>) {
-        *self.event_sink_v2.write() = Some(sink);
+        self.sinks.write().v2 = Some(sink);
     }
 
     fn attach_runtime_event_sink(&self, sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {
-        *self.runtime_event_sink.write() = Some(sink);
+        self.sinks.write().runtime_event = Some(sink);
     }
 
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {

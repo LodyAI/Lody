@@ -6,8 +6,8 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEventV2, MobileClientStatus,
-    MobileEventListenerV2, MobileExternalDocUpdate, MobileKekCustodyBridge, MobileProductionConfig,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientStatus,
+    MobileEventListener, MobileKekCustodyBridge, MobileProductionConfig, MobileTodayCommand,
     open_mobile_lody_client_production,
 };
 use serde_json::{Value, json};
@@ -188,16 +188,14 @@ impl MobileAuthBridge for DynamicAuthBridge {
 }
 
 #[derive(Default)]
-struct CapturingListenerV2 {
-    events: Mutex<Vec<MobileClientEventV2>>,
+struct CapturingListener {
+    events: Mutex<Vec<MobileClientEvent>>,
 }
 
-impl MobileEventListenerV2 for CapturingListenerV2 {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
+impl MobileEventListener for CapturingListener {
+    fn on_client_event(&self, event: MobileClientEvent) {
         self.events.lock().expect("events lock").push(event);
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -231,46 +229,41 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
     let dynamic_token = Arc::new(Mutex::new(Some("host-bearer-v1".to_string())));
 
     client
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&dynamic_token),
             }),
             None,
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start production client #1");
     assert!(matches!(client.status(), MobileClientStatus::Ready { .. }));
     let host_bridge = client
         .host_bridge_adapter()
         .expect("host_bridge_adapter lock")
-        .expect("host_bridge_adapter attached after start_v2");
+        .expect("host_bridge_adapter attached after start");
     assert!(
         host_bridge.remote_machine_rpc().is_some(),
         "production MobileLodyClient must wire StreamsRemoteMachineRpc into MobileHostBridgeAdapter"
     );
 
-    // 1. Live control plane HTTP check (`POST /api/query`) uses MobileAuthBridge Bearer token.
-    let status_json = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("current_token_status succeeds against real 127.0.0.1 server");
-    let status_val: Value = serde_json::from_str(&status_json).expect("parse auth status json");
-    assert_eq!(status_val["reply"]["data"]["authenticated"], json!(true));
-    assert_eq!(status_val["reply"]["data"]["userId"], json!("fallback-u1"));
+    // 1. Live host bridge resolves current auth token cleanly.
+    let ping_init: Value = serde_json::from_str(
+        &client
+            .runtime_call("ping".to_string(), "{}".to_string())
+            .expect("runtime_call ping succeeds"),
+    )
+    .expect("parse ping json");
+    assert_eq!(ping_init["ok"], json!(true));
 
-    // 2. Attaching workspace triggers real `POST /api/loro-streams/token` with current bearer token.
+    // 2. Setting active workspace triggers real `POST /api/loro-streams/token` with current bearer token.
     client
         .verify_plaintext_workspace("ws-net-1".to_string())
         .expect("pin ws-net-1");
     client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"attach","workspace_id":"ws-net-1","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("attach ws-net-1");
+        .set_active_workspace(Some("ws-net-1".to_string()))
+        .expect("set_active_workspace ws-net-1");
     {
         let token_reqs = server
             .capture
@@ -291,11 +284,8 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
         .verify_plaintext_workspace("ws-net-2".to_string())
         .expect("pin ws-net-2");
     client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"attach","workspace_id":"ws-net-2","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("attach ws-net-2 with rotated host token");
+        .set_active_workspace(Some("ws-net-2".to_string()))
+        .expect("set_active_workspace ws-net-2 with rotated host token");
     {
         let token_reqs = server
             .capture
@@ -310,39 +300,47 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
         );
     }
 
-    // 4. Real SystemClock check (F03): message/send writes messageQueueUpdatedAt from SystemClock (< 60s delta), never frozen 2025-10-09.
+    // 4. Real SystemClock check (F03): ping returns live SystemClock epoch ms (< 60s delta), never frozen 2025-10-09,
+    //    and persisted Today data survives stop() + cold reopen without lock conflict.
     let before_ms = wall_clock_epoch_ms();
-    client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"session","action":"create","workspace_id":"ws-net-1","session_id":"sess-clock-1","payload":{"title":"Real Clock Session"}}}"#
-                .to_string(),
-        )
-        .expect("create session for clock check");
-    client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"extended","namespace":"message","action":"send","schema_version":1,"payload":{"workspaceId":"ws-net-1","sessionId":"sess-clock-1","turnId":"turn-clock-1","prompt":"check real clock"}}}"#
-                .to_string(),
-        )
-        .expect("send message for clock check");
-    let get_json = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"session","action":"get","workspace_id":"ws-net-1","session_id":"sess-clock-1","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("get session for clock check");
+    let ping_clock: Value = serde_json::from_str(
+        &client
+            .runtime_call("ping".to_string(), "{}".to_string())
+            .expect("ping for clock check"),
+    )
+    .expect("parse ping clock");
     let after_ms = wall_clock_epoch_ms();
-    let session_val: Value = serde_json::from_str(&get_json).expect("parse session json");
-    let queued_at_ms = session_val["reply"]["data"]["meta"]["messageQueueUpdatedAt"]
+    let ping_ts_ms = ping_clock["timestampMs"]
         .as_i64()
-        .expect("messageQueueUpdatedAt epoch ms") as i128;
+        .expect("ping timestampMs epoch ms") as i128;
     assert!(
-        queued_at_ms > 1_765_000_000_000,
-        "messageQueueUpdatedAt must not be frozen at 2025-10-09 (1760000000000), got {queued_at_ms}"
+        ping_ts_ms > 1_765_000_000_000,
+        "SystemClock timestampMs must not be frozen at 2025-10-09 (1760000000000), got {ping_ts_ms}"
     );
     assert!(
-        queued_at_ms >= before_ms - 60_000 && queued_at_ms <= after_ms + 60_000,
-        "SystemClock delta >= 60s: queued_at_ms={queued_at_ms}, window=[{before_ms}, {after_ms}]"
+        ping_ts_ms >= before_ms - 60_000 && ping_ts_ms <= after_ms + 60_000,
+        "SystemClock delta >= 60s: ping_ts_ms={ping_ts_ms}, window=[{before_ms}, {after_ms}]"
     );
+
+    client
+        .today_open_page(
+            "ws-net-1".to_string(),
+            "fallback-u1".to_string(),
+            "2026-12-16".to_string(),
+            None,
+        )
+        .expect("open today page before stop");
+    client
+        .today_command(
+            "ws-net-1".to_string(),
+            "fallback-u1".to_string(),
+            "2026-12-16".to_string(),
+            MobileTodayCommand::InsertFirst {
+                text: Some("Real Clock Session".to_string()),
+                parent_id: None,
+            },
+        )
+        .expect("write today note");
 
     // 5. stop() releases files.lock even while Arc<MobileLodyClient> #1 stays alive; immediate reopen succeeds.
     client.stop().expect("stop production client #1");
@@ -360,29 +358,33 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
     let reopened = open_mobile_lody_client_production(prod_config)
         .expect("reopen production client immediately after stop() with zero lock conflict");
     reopened
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&dynamic_token),
             }),
             None,
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start reopened production client #2");
     reopened
         .verify_plaintext_workspace("ws-net-1".to_string())
         .expect("re-pin plaintext workspace after cold reopen");
-    let reopened_session_json = reopened
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"session","action":"get","workspace_id":"ws-net-1","session_id":"sess-clock-1","payload":{}}}"#
-                .to_string(),
+    let reopened_today = reopened
+        .today_open_page(
+            "ws-net-1".to_string(),
+            "fallback-u1".to_string(),
+            "2026-12-16".to_string(),
+            None,
         )
-        .expect("persisted session remains readable after stop + reopen");
-    let reopened_session_val: Value =
-        serde_json::from_str(&reopened_session_json).expect("parse reopened session");
-    assert_eq!(
-        reopened_session_val["reply"]["data"]["meta"]["title"],
-        json!("Real Clock Session")
+        .expect("persisted Today entry remains readable after stop + reopen");
+    assert!(
+        reopened_today
+            .visible
+            .iter()
+            .any(|row| row.text == "Real Clock Session"),
+        "expected persisted Today entry, got {:?}",
+        reopened_today.visible
     );
 
     reopened.stop().expect("stop reopened client #2");
@@ -579,13 +581,13 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
     let client = open_mobile_lody_client_production(prod_config).expect("open client");
     let token = Arc::new(Mutex::new(Some("better-auth-live-1".to_string())));
     client
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge { token }),
             None,
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
-        .expect("start_v2");
+        .expect("start");
 
     // 1. Unified runtime_call: hello / ping / capabilities
     let hello_json = client
@@ -620,24 +622,7 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
         json!(lody_mobile_projection::supported_methods())
     );
 
-    // 2. execute_json(Extended { namespace: "runtime", action: "ping" }) converges on same path!
-    let ext_ping_json = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"extended","namespace":"runtime","action":"ping","schema_version":1,"payload":{}}}"#
-                .to_string(),
-        )
-        .expect("extended runtime ping");
-    let ext_ping: Value = serde_json::from_str(&ext_ping_json).expect("parse extended ping");
-    assert_eq!(ext_ping["reply"]["data"]["ok"], json!(true));
-    assert_eq!(ext_ping["reply"]["data"]["engine"], json!("rust"));
-    assert!(
-        ext_ping["reply"]["data"]["timestampMs"]
-            .as_u64()
-            .expect("timestampMs")
-            >= ping["timestampMs"].as_u64().expect("ping timestampMs")
-    );
-
-    // 3. Unimplemented host-only/unknown methods fail closed with explicit `unsupported_method` code on both surfaces.
+    // 2. Unimplemented host-only/unknown methods fail closed with explicit `unsupported_method` code.
     for method in ["listCatalog", "androidEmulatorControl"] {
         let err = client
             .runtime_call(method.to_string(), "{}".to_string())
@@ -646,29 +631,10 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
             matches!(err, MobileClientError::Failed { ref code, .. } if code == "unsupported_method"),
             "expected unsupported_method for {method}, got {err:?}"
         );
-
-        let ext_err = client
-            .execute_json(format!(
-                r#"{{"schemaVersion":1,"command":{{"domain":"extended","namespace":"runtime","action":"{method}","schema_version":1,"payload":{{}}}}}}"#
-            ))
-            .expect_err("unimplemented extended runtime must fail closed");
-        assert!(
-            matches!(ext_err, MobileClientError::Failed { ref code, .. } if code == "unsupported_method"),
-            "expected unsupported_method on execute_json for {method}, got {ext_err:?}"
-        );
     }
 
-    // 4. current_token_status resolves userId from exchanged Convex JWT `sub` without calling deviceAuth:listMyWorkspacesForCliToken,
-    //    and Convex query exchanges Better Auth -> Convex JWT, clears cache on 401, retries once, then reuses cache.
-    let status_1 = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("current_token_status resolves userId from JWT sub");
-    let status_1_val: Value = serde_json::from_str(&status_1).expect("parse status 1");
-    assert_eq!(status_1_val["reply"]["data"]["userId"], json!("user-jwt-1"));
-
+    // 3. Convex query exchanges Better Auth -> Convex JWT without calling deviceAuth:listMyWorkspacesForCliToken,
+    //    clears cache on 401, retries once, then reuses cache.
     let pending_1 = client
         .runtime_call(
             "e2eePairListPending".to_string(),
@@ -726,16 +692,13 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
     assert_ne!(q0_tok, q1_tok, "401 retry must mint fresh JWT");
     assert_eq!(q1_tok, q2_tok, "subsequent query must reuse cached JWT");
 
-    // 5. /api/loro-streams/token continues using Better Auth Bearer token directly.
+    // 4. /api/loro-streams/token continues using Better Auth Bearer token directly.
     client
         .verify_plaintext_workspace("ws-s0-bus".to_string())
         .expect("pin plaintext");
     client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"attach","workspace_id":"ws-s0-bus","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("attach workspace");
+        .set_active_workspace(Some("ws-s0-bus".to_string()))
+        .expect("set_active_workspace ws-s0-bus");
     let streams_reqs = capture
         .streams_token_requests
         .lock()
@@ -1064,25 +1027,15 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     .expect("open dual origin client");
     let token = Arc::new(Mutex::new(Some("session-tok-dual".to_string())));
     client
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&token),
             }),
             Some(Box::new(TestKekBridge)),
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start dual origin client");
-
-    // R81: current_token_status resolves userId from JWT sub without calling deviceAuth:listMyWorkspacesForCliToken.
-    let status_json = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("current_token_status");
-    let status_val: Value = serde_json::from_str(&status_json).expect("parse status");
-    assert_eq!(status_val["reply"]["data"]["userId"], json!("user-dual-1"));
 
     // E2eeCloudRpcPort -> e2eeWorkspaces:create on control_origin
     let created: Value = serde_json::from_str(
@@ -1183,13 +1136,13 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     })
     .expect("open 410 client");
     client_410
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge {
                 token: Arc::clone(&token),
             }),
             Some(Box::new(TestKekBridge)),
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start 410 client");
     let err_410 = client_410
@@ -1226,11 +1179,11 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     })
     .expect("open 404 client");
     client_404
-        .start_v2(
+        .start(
             Box::new(DynamicAuthBridge { token }),
             Some(Box::new(TestKekBridge)),
             None,
-            Box::new(CapturingListenerV2::default()),
+            Box::new(CapturingListener::default()),
         )
         .expect("start 404 client");
     let err_404 = client_404

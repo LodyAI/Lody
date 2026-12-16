@@ -14,9 +14,12 @@ use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, WireValue, WritePrecondition};
 use serde_json::{Value, json};
 
+use super::{
+    S3_S4_CAS_RETRIES, best_effort_feature_rpc, now_epoch_ms, random_uuid_v4, read_mode,
+    read_session_doc_root, resolve_s1_ctx,
+};
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
-use crate::commands::is_precondition_failed;
 use crate::error::map_client_err;
 use crate::rooms::{
     flock_delete, flock_entry_key_strings, flock_key, flock_put, json_from_wire_value,
@@ -24,9 +27,7 @@ use crate::rooms::{
     settings_flock_id, wire_value_from_json, workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
-use crate::runtime_s3_s4::{
-    S3_S4_CAS_RETRIES, best_effort_feature_rpc, now_epoch_ms, read_mode, resolve_s1_ctx,
-};
+use crate::util::is_precondition_failed;
 
 fn build_schedule_item_json(
     schedule_id: &str,
@@ -237,7 +238,7 @@ pub(super) async fn handle_schedule_detail(
     };
 
     let doc = ns.doc(schedule_doc_id(&p.schedule_id), None);
-    let doc_root = crate::runtime_s3_s4::read_session_doc_root(&doc, ReadMode::LocalOnly)
+    let doc_root = read_session_doc_root(&doc, ReadMode::LocalOnly)
         .await
         .map(|(_, v)| v)
         .unwrap_or(Value::Null);
@@ -461,7 +462,7 @@ pub(super) async fn handle_machine_settings(
                     &ws,
                     &machine_id,
                     "machine/ping",
-                    json!({"requestId":crate::runtime_s1::random_uuid_v4()}),
+                    json!({"requestId":random_uuid_v4()?}),
                 )
                 .await?,
             );
@@ -479,8 +480,7 @@ async fn project_history_request(
 ) -> PortResult<Value> {
     request["workspaceId"] = json!(ws.0);
     request["machineId"] = json!(machine_id);
-    request["requestedByUserId"] =
-        json!(crate::runtime_s3_s4::require_user_id(runtime, None).await?);
+    request["requestedByUserId"] = json!(super::require_user_id(runtime, None).await?);
     best_effort_feature_rpc(
         runtime,
         ws,

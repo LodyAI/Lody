@@ -1791,17 +1791,23 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Some(proj) = runtime.projection_snapshot(&ws)
-                && proj.sessions.contains_key("sess-2")
+            let reply = runtime
+                .execute(ClientCommand::Workspace {
+                    action: "list_sessions".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({}),
+                })
+                .await
+                .expect("list_sessions");
+            if let ClientReply::Json { data, .. } = reply
+                && let Some(sessions) = data["sessions"].as_array()
+                && let Some(sess2) = sessions.iter().find(|s| s["id"] == "sess-2")
             {
                 assert!(
-                    !proj.sessions.contains_key("comment-legacy"),
+                    !sessions.iter().any(|s| s["id"] == "comment-legacy"),
                     "legacy session-comment-* must never project as a session"
                 );
-                assert_eq!(
-                    proj.sessions["sess-2"].title.as_deref(),
-                    Some("Remote Session")
-                );
+                assert_eq!(sess2["title"].as_str(), Some("Remote Session"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

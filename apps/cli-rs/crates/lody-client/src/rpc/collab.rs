@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 use std::io::Read;
 
 use super::{decode_params, encode_result};
+use super::{load_session_meta_fields_cas, random_uuid_v4, resolve_s1_ctx};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::rooms::machine_flock_id;
 use crate::runtime::LodyClientRuntime;
-use crate::runtime_s3_s4::{load_session_meta_fields_cas, resolve_s1_ctx};
 
 const READ_FILE_MAX_BYTES: usize = 5 * 1024 * 1024;
 const LIST_DIR_LIMIT: usize = 2000;
@@ -80,7 +80,7 @@ async fn resolve_file_target(
         }
     });
 
-    let (_, _, coord) = crate::runtime_s3_s4::resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+    let (_, _, coord) = super::resolve_s1_ctx(runtime, Some(ws.clone())).await?;
     let presence = coord.machine_presence();
     if presence.state == lody_mobile_projection::MachinePresenceState::Live
         && !presence.online_machine_ids.contains(&machine_id)
@@ -118,7 +118,7 @@ async fn forward_file_rpc(
             "upstream_unavailable: remote_machine_rpc is not configured for workspace",
         ));
     };
-    let req_id = crate::runtime_s1::random_uuid_v4();
+    let req_id = random_uuid_v4()?;
     let reply = rpc
         .send_feature_rpc(
             &target.workspace_id,

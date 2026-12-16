@@ -1,32 +1,167 @@
-//! Wave S3 handlers: `checkTurnQuota`, `sendTurn`, `manageMessageQueue`,
-//! `retryPendingInput`, and `forgetPendingInput`.
+//! Session subscriptions, turn dispatch, message queue, and session lifecycle RPCs.
 
-use std::collections::BTreeMap;
-
-use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries};
-use lody_mobile_projection::{
-    CheckTurnQuotaParams, CheckTurnQuotaResult, ClearableString, ForgetPendingInputParams,
-    ManageMessageQueueParams, ManageMessageQueueResult, ManageMessageQueueResultState,
-    MessageReference, RetryPendingInputResult, RetryPendingInputState, SendTurnParams,
-    SendTurnResult, append_message_quotes, apply_run_config_options, build_queue_task_preview,
-    check_turn_quota_reason, count_billable_turns, mq_item_matches_id, mq_item_turn_id,
-    normalize_and_validate_attachments, validate_config_option_values,
-};
-use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
-use serde_json::{Map, Value, json};
+pub(crate) mod control;
 
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    decode_params, encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso, read_mode,
-    read_session_doc_root, require_user_id, require_writable, resolve_s1_ctx, resolve_s2_ctx,
-    trimmed_str, upsert_meta_fields_cas, validate_non_empty_session_id,
+    decode_params, encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
+    random_uuid_v4, read_mode, read_session_doc_root, require_user_id, require_writable,
+    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    validate_non_empty_session_id,
 };
 use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
-use crate::runtime_s1::random_uuid_v4;
+use crate::session_sync::WorkspaceSessionCoordinator;
+use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries};
+use lody_mobile_projection::*;
+use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+pub(crate) async fn handle_restore_session_subscriptions(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<()> {
+    let parsed: RestoreSessionSubscriptionsParams = decode_params("restoreSessions", params)?;
+    let Some(ws) = effective_workspace else {
+        return Ok(());
+    };
+    let coord = resolve_session_coord(runtime, Some(ws)).await?;
+    coord.restore_sessions(parsed).await
+}
 
-pub(super) async fn handle_check_turn_quota(
+async fn resolve_session_coord(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+) -> PortResult<Arc<WorkspaceSessionCoordinator>> {
+    let Some(ws) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    let (_, _, coord) = runtime.ensure_s2_workspace(&ws).await?;
+    Ok(coord)
+}
+
+pub(crate) async fn handle_open_session(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: OpenSessionParams = decode_params("openSession", params)?;
+    drop(validate_non_empty_session_id(&parsed.session_id)?);
+    let coord = resolve_session_coord(runtime, effective_workspace).await?;
+    coord.open_session(parsed, true).await?;
+    Ok(json!({}))
+}
+
+pub(crate) async fn handle_close_session(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: CloseSessionParams = decode_params("closeSession", params)?;
+    let ws = effective_workspace.or_else(|| {
+        parsed
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| WorkspaceId(s.to_string()))
+    });
+    if let Some(ws) = ws
+        && let Some(coord) = runtime.get_s2_workspace(&ws)
+    {
+        coord.close_session(parsed.session_id.as_deref());
+    }
+    Ok(json!({}))
+}
+
+pub(crate) async fn handle_ensure_session(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: EnsureSessionParams = decode_params("ensureSession", params)?;
+    drop(validate_non_empty_session_id(&parsed.session_id)?);
+    let coord = resolve_session_coord(runtime, effective_workspace).await?;
+    coord.ensure_session(parsed.session_id).await?;
+    Ok(json!({}))
+}
+
+pub(crate) async fn handle_load_older_session(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: LoadOlderSessionParams = decode_params("loadOlderSession", params)?;
+    drop(validate_non_empty_session_id(&parsed.session_id)?);
+    let coord = resolve_session_coord(runtime, effective_workspace).await?;
+    coord.load_older_session(parsed).await?;
+    Ok(json!({}))
+}
+
+pub(crate) async fn handle_release_reserve(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: ReleaseReserveParams = decode_params("releaseReserve", params)?;
+    drop(validate_non_empty_session_id(&parsed.session_id)?);
+    if let Some(ws) = effective_workspace
+        && let Some(coord) = runtime.get_s2_workspace(&ws)
+    {
+        coord.release_reserve(&parsed.session_id);
+    }
+    Ok(json!({}))
+}
+
+pub(crate) async fn handle_item_detail(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: ItemDetailParams = decode_params("itemDetail", params)?;
+    drop(validate_non_empty_session_id(&parsed.session_id)?);
+    let coord = resolve_session_coord(runtime, effective_workspace).await?;
+    let detail = coord.item_detail(&parsed)?;
+    encode_result("itemDetail", detail)
+}
+
+pub(crate) async fn handle_session_live_status(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let parsed: SessionLiveStatusParams = decode_params("sessionLiveStatus", params)?;
+    drop(validate_non_empty_session_id(&parsed.session_id)?);
+    let ws = effective_workspace.or_else(|| {
+        parsed
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| WorkspaceId(s.to_string()))
+    });
+    let (_, _, cat_coord) = runtime
+        .ensure_s1_workspace(ws.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required",
+            )
+        })?)
+        .await?;
+    let pull_once = !runtime.read_only_offline();
+    drop(cat_coord.ensure_snapshot(pull_once).await);
+    let sess_coord = resolve_session_coord(runtime, ws).await?;
+    let result = sess_coord.inspect_live_status(&parsed);
+    encode_result("sessionLiveStatus", result)
+}
+
+pub(crate) async fn handle_check_turn_quota(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -65,7 +200,7 @@ pub(super) async fn handle_check_turn_quota(
     encode_result("checkTurnQuota", result)
 }
 
-pub(super) async fn handle_send_turn(
+pub(crate) async fn handle_send_turn(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -144,7 +279,7 @@ pub(super) async fn handle_send_turn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(random_uuid_v4);
+        .map_or_else(random_uuid_v4, Ok)?;
     let now_ms = now_epoch_ms(runtime);
     let iso = now_iso(now_ms);
 
@@ -313,7 +448,7 @@ pub(super) async fn handle_send_turn(
     encode_result("sendTurn", result)
 }
 
-pub(super) async fn handle_manage_message_queue(
+pub(crate) async fn handle_manage_message_queue(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -398,7 +533,7 @@ pub(super) async fn handle_manage_message_queue(
     )
 }
 
-pub(super) async fn handle_retry_pending_input(
+pub(crate) async fn handle_retry_pending_input(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -540,7 +675,7 @@ pub(super) async fn handle_retry_pending_input(
     )
 }
 
-pub(super) async fn handle_forget_pending_input(
+pub(crate) async fn handle_forget_pending_input(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,

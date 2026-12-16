@@ -18,17 +18,14 @@ mod error;
 mod event_bus;
 pub mod host_bridge;
 pub mod port;
-pub mod projection;
 mod rooms;
+mod rpc;
 pub mod runtime;
-mod runtime_s1;
-mod runtime_s2;
-mod runtime_s3_s4;
-mod runtime_s5;
 mod session_sync;
 pub mod streams_remote_rpc;
 pub use streams_remote_rpc::StreamsRemoteMachineRpc;
 pub mod today;
+mod util;
 
 pub use auth::LodyAuthTokenProvider;
 pub use doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
@@ -63,6 +60,7 @@ pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
 };
-pub use projection::{ProjectedSession, WorkspaceProjection};
-pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
+pub use runtime::{
+    LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod, WorkspaceRemoteState,
+};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

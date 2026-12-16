@@ -1288,16 +1288,14 @@ impl TodayManager {
                 || binding.remote_id.clone(),
                 |rt| rt.effective_remote_id_for(&ws),
             );
-        let config = crate::runtime::namespace_config_for_engine(
+        let ns = crate::runtime::open_guarded_namespace(
+            &binding.repo_client,
             binding.e2ee_engine.as_ref(),
             &ws,
             remote_id,
             true,
         )?;
-        let handle = binding
-            .repo_client
-            .namespace(workspace_id, config)
-            .doc(doc_id, None);
+        let handle = ns.doc(doc_id, None);
         Ok((handle, binding.e2ee_engine.clone()))
     }
 

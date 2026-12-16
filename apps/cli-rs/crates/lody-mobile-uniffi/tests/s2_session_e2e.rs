@@ -18,9 +18,8 @@ use lody_mobile_projection::{
     SessionSubscriptionsEventPayload,
 };
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEventKindV2, MobileClientEventV2,
-    MobileEventListenerV2, MobileExternalDocUpdate, MobileProductionConfig,
-    open_mobile_lody_client_production,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileEventListener, MobileProductionConfig, open_mobile_lody_client_production,
 };
 use lody_ports::{
     ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind,
@@ -431,7 +430,7 @@ impl LodyControlBackend for StubControlBackend {
 
 #[derive(Default)]
 struct CapturingListenerV2 {
-    events: Mutex<Vec<MobileClientEventV2>>,
+    events: Mutex<Vec<MobileClientEvent>>,
     notify: Condvar,
 }
 
@@ -449,7 +448,7 @@ impl CapturingListenerV2 {
             let envs: Vec<RuntimeEventEnvelope> = guard
                 .iter()
                 .filter_map(|ev| match &ev.kind {
-                    MobileClientEventKindV2::Runtime { event_json } => {
+                    MobileClientEventKind::Runtime { event_json } => {
                         serde_json::from_str::<RuntimeEventEnvelope>(event_json).ok()
                     }
                     _ => None,
@@ -467,7 +466,7 @@ impl CapturingListenerV2 {
                 let envs_after: Vec<RuntimeEventEnvelope> = guard
                     .iter()
                     .filter_map(|ev| match &ev.kind {
-                        MobileClientEventKindV2::Runtime { event_json } => {
+                        MobileClientEventKind::Runtime { event_json } => {
                             serde_json::from_str::<RuntimeEventEnvelope>(event_json).ok()
                         }
                         _ => None,
@@ -483,23 +482,17 @@ impl CapturingListenerV2 {
     }
 }
 
-impl MobileEventListenerV2 for CapturingListenerV2 {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
+impl MobileEventListener for CapturingListenerV2 {
+    fn on_client_event(&self, event: MobileClientEvent) {
         self.events.lock().expect("events lock").push(event);
         self.notify.notify_all();
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 struct ListenerAdapter(Arc<CapturingListenerV2>);
-impl MobileEventListenerV2 for ListenerAdapter {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
-        self.0.on_client_event_v2(event);
-    }
-
-    fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-        self.0.on_external_doc_update(update);
+impl MobileEventListener for ListenerAdapter {
+    fn on_client_event(&self, event: MobileClientEvent) {
+        self.0.on_client_event(event);
     }
 }
 
@@ -551,13 +544,13 @@ fn real_repo_engine_s2_uniffi_session_projection_paging_detail_and_lifecycle() {
     let client = open_mobile_lody_client_production(config).expect("open client");
     let listener = Arc::new(CapturingListenerV2::default());
     client
-        .start_v2(
+        .start(
             Box::new(StubAuthBridge),
             None,
             None,
             Box::new(ListenerAdapter(Arc::clone(&listener))),
         )
-        .expect("start_v2");
+        .expect("start");
     client
         .verify_plaintext_workspace(ws_id.to_string())
         .expect("pin plaintext");

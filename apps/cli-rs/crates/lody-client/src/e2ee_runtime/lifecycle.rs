@@ -1,46 +1,42 @@
+use super::LEGACY_TS_PHASE;
+use super::LEGACY_TS_REASON;
 use super::pins::VerifiedPinProof;
-use super::{DEFAULT_KEK_ID, DEFAULT_WRITER_ID, LoroE2eeRuntimeEngine};
+use super::projection::{format_safety_number_from_bytes, sample_state_event};
+use super::{DEFAULT_KEK_ID, DEFAULT_WRITER_ID, LoroE2eeRuntimeEngine, WorkspaceE2eeSlot};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_KEYS, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED,
     E2EE_REASON_SEALING_HELD, E2EE_REASON_UPGRADE_REQUIRED,
 };
 use crate::e2ee_adapter::ClockPortE2eeClock;
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::port::E2eeState;
+use crate::util::decode_hex_fixed;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_core::GenesisHash;
+use lody_mobile_projection::{
+    E2eeCreateWorkspaceParams, E2eeCreateWorkspaceResult, E2eeStatusParams,
+};
 use lody_ports::{
     ErrorCode, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_e2ee::loro_e2ee_core::cbor::{CborLimits, CborValue, decode_bounded, encode_bounded};
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
     KeyBundle, LedgerTip, MembershipId, UserId,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
-    BackendError, CustodyContainer, CustodyScope, E2eeRuntime, E2eeRuntimeConfig, KekCustody,
-    KekError, KeyringError, LedgerCheckpointPayload, LedgerVerifier, PendingPairingSession,
-    RotationKind, RuntimeError, RuntimeStatusSnapshot, StoreError, WipeReason, custody_kek_aad,
+    BackendError, CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig,
+    KekCustody, KekError, KeyringError, LedgerCheckpointPayload, LedgerVerifier, RotationKind,
+    RuntimeError, RuntimeStatusSnapshot, SimControlCloud, StoreError, WipeReason, custody_kek_aad,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::fs::symlink_metadata;
 use std::sync::Arc;
-use zeroize::Zeroizing;
-
-pub(super) struct PendingPairingEntry {
-    pub(super) session: PendingPairingSession,
-    pub(super) member_id: MembershipId,
-    pub(super) genesis: GroupId,
-}
-
-pub(crate) struct WorkspaceEntry {
-    pub(super) runtime: Arc<E2eeRuntime>,
-    pub(super) pending_pairing: Option<PendingPairingEntry>,
-    pub(super) revoked_reason: Option<WipeReason>,
-    pub(super) key_id: String,
-}
 
 pub(super) fn build_runtime_config(
     engine: &LoroE2eeRuntimeEngine,
@@ -72,38 +68,6 @@ pub(super) fn build_runtime_config(
     cfg
 }
 
-fn ensure_entry<'a>(
-    engine: &LoroE2eeRuntimeEngine,
-    map: &'a mut BTreeMap<WorkspaceId, WorkspaceEntry>,
-    workspace_id: &WorkspaceId,
-    group_id: Option<GroupId>,
-) -> PortResult<&'a mut WorkspaceEntry> {
-    if !map.contains_key(workspace_id) {
-        let cfg = engine.build_runtime_config(workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
-        let runtime = match group_id {
-            Some(gid) => Arc::new(E2eeRuntime::for_group(cfg, gid)),
-            None => Arc::new(E2eeRuntime::new(cfg)),
-        };
-        // A fresh runtime starts locked; `unlocked_workspaces` is the only unlock record.
-        engine.unlocked_workspaces.write().remove(workspace_id);
-        map.insert(
-            workspace_id.clone(),
-            WorkspaceEntry {
-                runtime,
-                pending_pairing: None,
-                revoked_reason: None,
-                key_id: DEFAULT_KEK_ID.to_string(),
-            },
-        );
-    }
-    map.get_mut(workspace_id).ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            "failed to insert E2EE workspace entry",
-        )
-    })
-}
-
 pub(super) async fn resolve_runtime_for_command(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
@@ -118,20 +82,33 @@ pub(super) async fn resolve_runtime_for_command(
             _ => None,
         },
     };
-    let existing = {
-        let mut guard = engine.workspaces.lock().await;
-        let entry = ensure_entry(engine, &mut guard, workspace_id, effective_gid)?;
-        Arc::clone(&entry.runtime)
+    let existing = if let Some(rt) = engine.slot_runtime(workspace_id) {
+        rt
+    } else {
+        let cfg = engine.build_runtime_config(workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
+        let created = match effective_gid {
+            Some(gid) => Arc::new(E2eeRuntime::for_group(cfg, gid)),
+            None => Arc::new(E2eeRuntime::new(cfg)),
+        };
+        // A fresh runtime starts locked; `EncryptedWorkspaceSlot::unlocked` is the only unlock record.
+        engine.with_encrypted_slot_mut(workspace_id, |slot| {
+            slot.unlocked = false;
+            if let Some(existing_rt) = &slot.runtime {
+                Arc::clone(existing_rt)
+            } else {
+                slot.runtime = Some(Arc::clone(&created));
+                created
+            }
+        })?
     };
     if let Some(gid) = effective_gid
         && existing.scope().await.is_none()
     {
         let cfg = engine.build_runtime_config(workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
         let rebound = Arc::new(E2eeRuntime::for_group(cfg, gid));
-        let mut guard = engine.workspaces.lock().await;
-        if let Some(entry) = guard.get_mut(workspace_id) {
-            entry.runtime = Arc::clone(&rebound);
-        }
+        engine.with_encrypted_slot_mut(workspace_id, |slot| {
+            slot.runtime = Some(Arc::clone(&rebound));
+        })?;
         return Ok(rebound);
     }
     Ok(existing)
@@ -262,8 +239,8 @@ async fn enforce_snapshot_read_gate(
             format!("{E2EE_REASON_UPGRADE_REQUIRED}{}", halt.detail),
         ));
     }
-    if let Some(entry) = engine.workspaces.lock().await.get(workspace_id)
-        && let Some(reason) = entry.revoked_reason
+    if let (Ok((revoked_reason, _)), ..) = (engine.slot_custody_status(workspace_id), ())
+        && let Some(reason) = revoked_reason
     {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -271,24 +248,22 @@ async fn enforce_snapshot_read_gate(
         ));
     }
     if engine.local_data_incompatible(workspace_id, snap) {
-        engine.emit_state_v2(crate::e2ee::E2eeStateV2::LocalDataIncompatible {
+        let v2 = crate::e2ee::E2eeStateV2::LocalDataIncompatible {
             workspace_id: workspace_id.clone(),
-            reason: super::legacy::REASON.to_string(),
-        });
-        engine.emit_runtime_state_event(lody_mobile_projection::E2eeStateEvent {
+            reason: LEGACY_TS_REASON.to_string(),
+        };
+        let rt_ev = lody_mobile_projection::E2eeStateEvent {
             workspace_id: workspace_id.0.clone(),
             state: lody_mobile_projection::E2eeWorkspaceStateKind::Error,
             genesis_hash: None,
             epoch: None,
             device_id: None,
             safety_number: None,
-            reason: Some(super::legacy::REASON.to_string()),
+            reason: Some(LEGACY_TS_REASON.to_string()),
             requires_recovery: Some(true),
-        });
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            super::legacy::REASON,
-        ));
+        };
+        engine.emit_projection(None, Some(v2), &rt_ev);
+        return Err(PortError::new(PortErrorKind::Unavailable, LEGACY_TS_REASON));
     }
     if snap.locked {
         return Err(PortError::new(
@@ -301,13 +276,7 @@ async fn enforce_snapshot_read_gate(
 
 impl LoroE2eeRuntimeEngine {
     pub(super) async fn mark_workspace_unlocked(&self, workspace_id: &WorkspaceId, unlocked: bool) {
-        if unlocked {
-            self.unlocked_workspaces
-                .write()
-                .insert(workspace_id.clone());
-        } else {
-            self.unlocked_workspaces.write().remove(workspace_id);
-        }
+        self.set_slot_unlocked(workspace_id, unlocked);
     }
 
     pub(super) async fn record_revoked_reason(
@@ -315,10 +284,10 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         reason: WipeReason,
     ) {
-        self.unlocked_workspaces.write().remove(workspace_id);
-        let mut guard = self.workspaces.lock().await;
-        if let Some(entry) = guard.get_mut(workspace_id) {
-            entry.revoked_reason.get_or_insert(reason);
+        let mut slots = self.slots.write();
+        if let Some(WorkspaceE2eeSlot::Encrypted(s)) = slots.get_mut(workspace_id) {
+            s.unlocked = false;
+            s.revoked_reason.get_or_insert(reason);
         }
     }
 
@@ -352,7 +321,7 @@ impl LoroE2eeRuntimeEngine {
                 .is_none()
         {
             let state = self.refresh_and_emit_status(workspace_id).await?;
-            if state["phase"] == super::legacy::PHASE || state["phase"] == "awaiting_approval" {
+            if state["phase"] == LEGACY_TS_PHASE || state["phase"] == "awaiting_approval" {
                 return Ok(Some(json!({
                     "workspaceId": workspace_id.0,
                     "locked": true,
@@ -680,11 +649,11 @@ impl LoroE2eeRuntimeEngine {
             .or(before.pending_wipe)
             .or(before.wiped_reason);
         if let Some(reason) = wiped {
-            self.unlocked_workspaces.write().remove(workspace_id);
-            let mut guard = self.workspaces.lock().await;
-            if let Some(entry) = guard.get_mut(workspace_id) {
-                entry.revoked_reason.get_or_insert(reason);
-                entry.pending_pairing = None;
+            let mut slots = self.slots.write();
+            if let Some(WorkspaceE2eeSlot::Encrypted(s)) = slots.get_mut(workspace_id) {
+                s.unlocked = false;
+                s.revoked_reason.get_or_insert(reason);
+                s.pending_pairing = None;
             }
         }
         let wipe_completed = after.wiped_reason.is_some();
@@ -751,18 +720,21 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) async fn mark_pending_wipe(&self, workspace_id: &WorkspaceId, reason: WipeReason) {
-        self.unlocked_workspaces.write().remove(workspace_id);
         {
-            let mut guard = self.workspaces.lock().await;
-            if let Some(entry) = guard.get_mut(workspace_id) {
-                entry.revoked_reason = Some(reason);
-                entry.pending_pairing = None;
+            let mut slots = self.slots.write();
+            if let Some(WorkspaceE2eeSlot::Encrypted(s)) = slots.get_mut(workspace_id) {
+                s.unlocked = false;
+                s.revoked_reason = Some(reason);
+                s.pending_pairing = None;
             }
         }
-        self.emit_state(E2eeState::PinRejected {
-            workspace_id: workspace_id.clone(),
-            reason: format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
-        });
+        let sink = self.sinks.read().v1.clone();
+        if let Some(sink) = sink {
+            sink(E2eeState::PinRejected {
+                workspace_id: workspace_id.clone(),
+                reason: format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
+            });
+        }
     }
 
     pub(super) async fn finish_runtime_err(
@@ -773,7 +745,7 @@ impl LoroE2eeRuntimeEngine {
         if let RuntimeError::PendingWipe { reason } = err {
             self.mark_pending_wipe(workspace_id, reason).await;
         } else if matches!(err, RuntimeError::Locked | RuntimeError::NotInitialized) {
-            self.mark_workspace_unlocked(workspace_id, false).await;
+            self.set_slot_unlocked(workspace_id, false);
         }
         drop(self.refresh_and_emit_status(workspace_id).await);
         map_runtime_err(&err)
@@ -785,147 +757,65 @@ impl LoroE2eeRuntimeEngine {
         err: RuntimeError,
     ) -> PortError {
         if let RuntimeError::PendingWipe { reason } = err {
-            self.unlocked_workspaces.write().remove(workspace_id);
-            self.emit_state(E2eeState::PinRejected {
-                workspace_id: workspace_id.clone(),
-                reason: format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
-            });
+            self.set_slot_unlocked(workspace_id, false);
+            let sink = self.sinks.read().v1.clone();
+            if let Some(sink) = sink {
+                sink(E2eeState::PinRejected {
+                    workspace_id: workspace_id.clone(),
+                    reason: format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
+                });
+            }
         } else if matches!(err, RuntimeError::Locked | RuntimeError::NotInitialized) {
-            self.unlocked_workspaces.write().remove(workspace_id);
+            self.set_slot_unlocked(workspace_id, false);
         }
         map_runtime_err(&err)
     }
-}
 
-pub(super) async fn resolve_active_device_credential_hex(
-    engine: &LoroE2eeRuntimeEngine,
-    workspace_id: &WorkspaceId,
-    expected_genesis_hex: Option<&str>,
-) -> PortResult<Zeroizing<String>> {
-    let expected_gid = expected_genesis_hex
-        .map(|raw| GenesisHash::parse_lowercase_hex(raw).map(GenesisHash::into_bytes))
-        .transpose()?;
-
-    let group_id = match engine.pinned_mode(workspace_id) {
-        Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
-            let pinned_gid = GenesisHash::parse_lowercase_hex(&genesis_hash)?.into_bytes();
-            if let Some(exp) = expected_gid
-                && exp != pinned_gid
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee workspace genesis_hash mismatch against pinned mode",
-                ));
-            }
-            pinned_gid
+    pub(super) fn has_legacy_ts_marker(&self, workspace_id: &WorkspaceId) -> bool {
+        if self.is_legacy_ts_marked(workspace_id) {
+            return true;
         }
-        Some(WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown) => {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee workspace is not in encrypted mode",
-            ));
+        let id = &workspace_id.0;
+        if !(1..=128).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return false;
         }
-        None => {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                "e2ee workspace is not pinned yet",
-            ));
-        }
-    };
-
-    let (revoked_reason, entry_exists) = {
-        let guard = engine.workspaces.lock().await;
-        guard
-            .get(workspace_id)
-            .map_or((None, false), |entry| (entry.revoked_reason, true))
-    };
-    if let Some(reason) = revoked_reason {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("e2ee workspace revoked ({})", reason.as_str()),
-        ));
+        let Some(root) = self.legacy_ts_data_dir.read().clone() else {
+            return false;
+        };
+        let Ok(accounts) = root.join("e2ee").read_dir() else {
+            return false;
+        };
+        accounts.flatten().any(|account| {
+            let name = account.file_name();
+            let hash = name.as_encoded_bytes();
+            let workspace_dir = account.path().join(id);
+            hash.len() == 64
+                && hash
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                && account.file_type().is_ok_and(|kind| kind.is_dir())
+                && symlink_metadata(&workspace_dir).is_ok_and(|info| info.is_dir())
+                && symlink_metadata(workspace_dir.join("binding.json"))
+                    .is_ok_and(|info| info.is_file())
+        })
     }
 
-    let in_unlocked_set = engine.unlocked_workspaces.read().contains(workspace_id);
-    let server_id = engine
-        .control_backend
-        .profile()
-        .server_id
-        .as_str()
-        .to_string();
-    let scope = CustodyScope {
-        server_id,
-        group_id,
-    };
-    let loaded = engine
-        .store
-        .load(&scope)
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::NotFound,
-                "e2ee workspace custody not initialized",
-            )
-        })?;
-
-    if let Some(wipe) = loaded.safety_flags.effective_wipe_reason() {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("e2ee workspace wiped ({})", wipe.as_str()),
-        ));
+    pub(super) fn local_data_incompatible(
+        &self,
+        workspace_id: &WorkspaceId,
+        snap: &RuntimeStatusSnapshot,
+    ) -> bool {
+        snap.scope.is_some()
+            && snap.persisted_revision.is_none()
+            && snap.pending_wipe.is_none()
+            && snap.wiped_reason.is_none()
+            && snap.upgrade_required.is_none()
+            && self.has_legacy_ts_marker(workspace_id)
     }
-    if loaded.upgrade_required || !loaded.safety_flags.upgrade_halts.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2ee workspace upgrade required",
-        ));
-    }
-    if loaded.custody_blob.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::NotFound,
-            "e2ee workspace custody blob is empty",
-        ));
-    }
-    if !(entry_exists && in_unlocked_set) {
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "e2ee workspace is locked; unlock before accessing device credential",
-        ));
-    }
-
-    let container = CustodyContainer::decode(&loaded.custody_blob)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    if container.wiped {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2ee workspace custody container wiped",
-        ));
-    }
-    let encrypted_blob = container
-        .encrypted_credential_blob
-        .as_deref()
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unauthorized,
-                "e2ee workspace custody missing encrypted_credential_blob",
-            )
-        })?;
-
-    let kek = engine.kek_adapter(workspace_id, "lody-host-kek");
-    let aad = custody_kek_aad(&scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
-    let dek = kek
-        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
-        .await
-        .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
-    let raw_cred = loro_e2ee::custody::open_device_credential(
-        &dek,
-        &group_id,
-        &container.device_id,
-        encrypted_blob,
-    )
-    .map_err(|e| map_runtime_err(&e))?;
-    Ok(Zeroizing::new(hex::encode(*raw_cred)))
 }
 
 pub(super) fn require_str<'a>(payload: &'a Value, key: &str) -> PortResult<&'a str> {
@@ -951,33 +841,11 @@ pub(super) fn optional_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str>
 }
 
 pub(super) fn decode_hex_32(raw: &str, field: &str) -> PortResult<[u8; 32]> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("{field} invalid hex: {e}"),
-        )
-    })?;
-    bytes.try_into().map_err(|_| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("{field} must decode to 32 bytes"),
-        )
-    })
+    decode_hex_fixed::<32>(raw, field)
 }
 
 pub(super) fn decode_hex_16(raw: &str, field: &str) -> PortResult<[u8; 16]> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("{field} invalid hex: {e}"),
-        )
-    })?;
-    bytes.try_into().map_err(|_| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("{field} must decode to 16 bytes"),
-        )
-    })
+    decode_hex_fixed::<16>(raw, field)
 }
 
 pub(super) fn parse_user_id_or_default(payload: &Value) -> PortResult<UserId> {
@@ -1224,4 +1092,283 @@ pub fn encode_key_bundle_cbor(kb: &KeyBundle) -> PortResult<Vec<u8>> {
         &CborLimits::RECORD,
     )
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+}
+
+impl LoroE2eeRuntimeEngine {
+    pub(super) async fn s5_e2ee_status(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeStatusParams = crate::util::decode_params("e2eeStatus", params)?;
+        let ws = WorkspaceId(p.workspace_id);
+        let ev = sample_state_event(self, &ws).await?;
+        crate::util::encode_result("e2eeStatus", ev)
+    }
+
+    pub(super) async fn s5_e2ee_refresh(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeStatusParams = crate::util::decode_params("e2eeRefresh", params)?;
+        let ws = WorkspaceId(p.workspace_id);
+        if !self.is_workspace_unlocked(&ws)
+            && matches!(
+                self.workspace_security_mode(&ws),
+                WorkspaceSecurityMode::Encrypted { .. }
+            )
+            && super::members::try_claim_and_unlock_pending_join(self, &ws)
+                .await?
+                .is_some()
+        {
+            let ev = sample_state_event(self, &ws).await?;
+            return crate::util::encode_result("e2eeRefresh", ev);
+        }
+        if matches!(
+            self.workspace_security_mode(&ws),
+            WorkspaceSecurityMode::Encrypted { .. }
+        ) {
+            let sync_res = self.handle_sync_ledger(&ws, &json!({})).await;
+            match sync_res {
+                Ok(_) => {
+                    drop(self.handle_sync_envelopes(&ws).await);
+                }
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    drop(self.refresh_and_emit_status(&ws).await);
+                    return Err(err);
+                }
+                Err(_) => {
+                    drop(self.refresh_and_emit_status(&ws).await);
+                }
+            }
+        } else {
+            drop(self.refresh_and_emit_status(&ws).await);
+        }
+        let ev = sample_state_event(self, &ws).await?;
+        crate::util::encode_result("e2eeRefresh", ev)
+    }
+
+    pub(super) async fn s5_e2ee_create_workspace(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeCreateWorkspaceParams =
+            crate::util::decode_params("e2eeCreateWorkspace", params)?;
+        let trimmed = p.name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: e2eeCreateWorkspace: name must not be empty",
+            ));
+        }
+        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc()?;
+
+        // First allocate server-side workspace record via e2eeWorkspaces:create OR use group creation:
+        // Generate local genesis material through LoroE2eeRuntimeEngine first in temporary scope, or allocate server id.
+        let nonce_hex = hex::encode(crate::util::random_bytes::<6>()?);
+        let slug_base = p
+            .slug
+            .as_deref()
+            .unwrap_or(&trimmed)
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let slug = if p.slug.is_some() && slug_base.len() >= 2 {
+            slug_base
+        } else {
+            let prefix = if slug_base.is_empty() {
+                "ws".to_string()
+            } else {
+                slug_base.chars().take(32).collect()
+            };
+            format!("{prefix}-{nonce_hex}")
+        };
+        let request_id = hex::encode(crate::util::random_bytes::<16>()?);
+        let temp_ws = WorkspaceId(format!("create-{request_id}"));
+        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cfg = E2eeRuntimeConfig::new(
+            self.control_backend.profile().server_id.as_str(),
+            temp_ws.0.clone(),
+            Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
+            Arc::clone(&self.store),
+            Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
+            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+        );
+        let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
+        let user_bytes = Self::account_user_id_bytes(&account_id);
+        let membership_id = crate::util::random_bytes::<16>()?;
+        let gid: GroupId = Box::pin(rt_temp.create_group(user_bytes, membership_id))
+            .await
+            .map_err(|e| map_runtime_err(&e))?;
+        let genesis_hash = hex::encode(gid);
+        let ledger_page = setup_cloud
+            .fetch_ledger_events(&gid, 0, 4)
+            .await
+            .map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("read genesis cbor: {e}"))
+            })?;
+        let genesis_record_hex = ledger_page
+            .events
+            .first()
+            .map(|ev| hex::encode(&ev.signed_event_cbor))
+            .unwrap_or_else(|| genesis_hash.clone());
+
+        // Fetch local genesis record & credential hash from temp custody + backend ledger or submit directly.
+        let temp_scope = CustodyScope {
+            server_id: self
+                .control_backend
+                .profile()
+                .server_id
+                .as_str()
+                .to_string(),
+            group_id: gid,
+        };
+        let temp_loaded = self
+            .store
+            .load(&temp_scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing created custody"))?;
+
+        let device_id_bytes = rt_temp.device_id().await.unwrap_or([0u8; 32]);
+        let device_id_hex = hex::encode(device_id_bytes);
+        let safety_number = format_safety_number_from_bytes(&device_id_bytes);
+        let container = CustodyContainer::decode(&temp_loaded.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let kek = self.kek_adapter(&temp_ws, "lody-host-kek");
+        let aad =
+            custody_kek_aad(&temp_scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+        let dek = kek
+            .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+            .await
+            .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+        let recovery_secrets = if p.recovery_password.is_some() {
+            let (secrets, _ident) = loro_e2ee::custody::open_device_secrets(
+                &dek,
+                &gid,
+                NodeDeviceKind::Personal,
+                &ProtocolProfile::LODY_V1,
+                &container.encrypted_device_blob,
+            )
+            .map_err(|e| map_runtime_err(&e))?;
+            Some(secrets)
+        } else {
+            None
+        };
+        let cred_hash_hex = match container.encrypted_credential_blob.as_deref() {
+            Some(blob) => {
+                let cred = loro_e2ee::custody::open_device_credential(
+                    &dek,
+                    &gid,
+                    &container.device_id,
+                    blob,
+                )
+                .map_err(|e| map_runtime_err(&e))?;
+                hex::encode(Sha256::digest(cred.as_slice()))
+            }
+            None => hex::encode(crate::util::random_bytes::<32>()?),
+        };
+
+        let created = cloud
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesCreate {
+                account_id,
+                name: trimmed,
+                slug,
+                request_id,
+                genesis_record_hex,
+                device_credential_hash: cred_hash_hex,
+                developer_mode: true,
+            })
+            .await?;
+
+        let workspace_id = created
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "e2eeWorkspaces:create response missing workspaceId",
+                )
+            })?
+            .to_string();
+
+        // Append any follow-up bootstrap ledger records produced by `create_group` (e.g. initial capabilities record)
+        // so the cloud ledger matches the local checkpoint length and head before rewrapping KEK custody.
+        for ev in ledger_page.events.iter().skip(1) {
+            let rec_hash = hash_record_bytes(&ev.signed_event_cbor, &ProtocolProfile::LODY_V1)
+                .map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("hash bootstrap record: {e}"),
+                    )
+                })?;
+            drop(
+                cloud
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                        workspace_id: workspace_id.clone(),
+                        request_id: hex::encode(rec_hash),
+                        record_hex: hex::encode(&ev.signed_event_cbor),
+                        credential_hash: None,
+                        machine_pairing_session_id: None,
+                        evidence_hex: None,
+                    })
+                    .await?,
+            );
+        }
+
+        // Rewrap KEK custody under the real workspaceId namespace before binding the production runtime.
+        let real_ws = WorkspaceId(workspace_id.clone());
+        let real_kek = self.kek_adapter(&real_ws, "lody-host-kek");
+        rt_temp
+            .rewrap_kek(&real_kek, DEFAULT_KEK_ID)
+            .await
+            .map_err(|e| map_runtime_err(&e))?;
+        self.commit_verified_pin(VerifiedPinProof::from_verified_workspace_create(
+            real_ws.clone(),
+            GenesisHash::from_bytes(gid),
+        ))?;
+        let real_rt = self
+            .resolve_runtime_for_command(&real_ws, Some(gid))
+            .await?;
+        Box::pin(real_rt.unlock())
+            .await
+            .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
+        self.mark_workspace_unlocked(&real_ws, true).await;
+        drop(self.refresh_and_emit_status(&real_ws).await?);
+
+        let (recovery_bundle_json, recovery_file_name) = if let (Some(pw), Some(secrets)) =
+            (p.recovery_password.as_ref(), recovery_secrets.as_ref())
+        {
+            let payload = json!({
+                "formatVersion": 2,
+                "workspaceId": workspace_id,
+                "genesisHash": genesis_hash,
+                "deviceId": device_id_hex,
+                "deviceSeeds": {
+                    "signatureSeedBase64": BASE64_STANDARD.encode(secrets.signature_seed),
+                    "encryptionSeedBase64": BASE64_STANDARD.encode(secrets.encryption_seed),
+                    "transportSeedBase64": BASE64_STANDARD.encode(secrets.transport_seed),
+                    "deviceId": device_id_hex,
+                },
+            });
+            let (bundle, fname) = super::recovery::seal_recovery_bundle_json(
+                &workspace_id,
+                &genesis_hash,
+                &device_id_hex,
+                &payload,
+                Some(pw),
+            )?;
+            (Some(bundle), Some(fname))
+        } else {
+            (None, None)
+        };
+
+        crate::util::encode_result(
+            "e2eeCreateWorkspace",
+            E2eeCreateWorkspaceResult {
+                workspace_id,
+                genesis_hash,
+                device_id: device_id_hex,
+                safety_number,
+                recovery_bundle_json,
+                recovery_file_name,
+            },
+        )
+    }
 }

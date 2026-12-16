@@ -385,6 +385,24 @@ mod tests {
 pub(crate) struct PresenceRows(BTreeMap<(EphemeralOrigin, String), Value>);
 
 impl PresenceRows {
+    /// Converts raw ephemeral wire entries into `(key, JSON value)` pairs.
+    #[allow(clippy::manual_ok_err)]
+    pub(crate) fn from_wire_entries(entries: &[EphemeralEntryWire]) -> Vec<(String, Value)> {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .value
+                    .as_ref()
+                    .and_then(|wire| match json_from_wire_value(wire.clone()) {
+                        Ok(val) => Some(val),
+                        Err(_) => None,
+                    })
+                    .map(|val| (entry.key.clone(), val))
+            })
+            .collect()
+    }
+
     pub(crate) fn apply(
         &mut self,
         event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,

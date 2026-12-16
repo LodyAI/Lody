@@ -2,20 +2,18 @@
 //! manage list/action, recovery bundle/vault, and checkpoint replacement handlers.
 
 use super::LoroE2eeRuntimeEngine;
-use super::binding::{decode_hex_32, map_runtime_err};
-use super::custody_state::{
+use super::custody::{
     PersistedLinkSecret, PersistedPendingJoin, load_link_secrets, load_pending_joins,
     save_link_secrets, save_pending_joins,
 };
+use super::lifecycle::{decode_hex_32, map_runtime_err};
+use super::pairing::StoredLinkSecret;
 use super::pins::VerifiedPinProof;
 use super::projection::{format_safety_number_from_bytes, safety_number_from_hex};
-use super::s5_ops::{StoredLinkSecret, decode_s5, encode_s5, random_bytes};
-use super::s5_recovery::{
-    fetch_and_verify_ledger_from_cloud, s5_recovery, s5_replace_checkpoint,
-    try_install_custody_from_mailbox,
-};
+use super::recovery::{fetch_and_verify_ledger_from_cloud, try_install_custody_from_mailbox};
 use crate::e2ee::ClientE2eeEngine;
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
+use crate::util::{decode_params as decode_s5, encode_result as encode_s5, random_bytes};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use hmac::{KeyInit as HmacKeyInit, Mac};
@@ -39,6 +37,7 @@ use lody_mobile_projection::{
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
+use loro_e2ee::CustodyScope;
 use loro_e2ee::clock::OsCryptoRng;
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::loro_e2ee_core::pq_sig::{
@@ -56,7 +55,6 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     DeviceCredentialBinding, sign_device_credential_binding, verify_device_credential_binding,
 };
-use loro_e2ee::{CustodyContainer, CustodyScope, KekCustody, RuntimeError, custody_kek_aad};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -84,8 +82,6 @@ pub(super) async fn dispatch(
         "e2eeManageList" => s5_manage_list(engine, params).await,
         "e2eeManageAction" => Box::pin(s5_manage_action(engine, params)).await,
         "e2eeMemberRetire" => s5_member_retire(engine, params).await,
-        "e2eeRecovery" => Box::pin(s5_recovery(engine, params)).await,
-        "e2eeReplaceCheckpoint" => Box::pin(s5_replace_checkpoint(engine, params)).await,
         _ => Err(PortError::capability_unavailable(method)),
     }
 }
@@ -301,9 +297,9 @@ async fn load_merged_link_secrets(
     engine: &LoroE2eeRuntimeEngine,
 ) -> PortResult<BTreeMap<String, StoredLinkSecret>> {
     let mut out: BTreeMap<String, StoredLinkSecret> = engine
-        .pending_link_secrets
-        .lock()
-        .await
+        .pending
+        .read()
+        .link_secrets
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
@@ -323,7 +319,7 @@ async fn persist_link_secret(
     genesis_hash: &str,
     link_secret: Zeroizing<String>,
 ) -> PortResult<()> {
-    engine.pending_link_secrets.lock().await.insert(
+    engine.pending.write().link_secrets.insert(
         token.to_string(),
         StoredLinkSecret {
             link_secret: link_secret.clone(),
@@ -346,7 +342,7 @@ async fn remove_persisted_link_secret(
     engine: &LoroE2eeRuntimeEngine,
     token: &str,
 ) -> PortResult<()> {
-    engine.pending_link_secrets.lock().await.remove(token);
+    engine.pending.write().link_secrets.remove(token);
     let mut disk = load_link_secrets(engine).await?;
     if disk.remove(token).is_some() {
         save_link_secrets(engine, &disk).await?;
@@ -359,9 +355,9 @@ async fn load_pending_join_for_workspace(
     workspace_id: &str,
 ) -> PortResult<Option<PersistedPendingJoin>> {
     if let Some(mem) = engine
-        .pending_member_joins
-        .lock()
-        .await
+        .pending
+        .read()
+        .member_joins
         .get(workspace_id)
         .cloned()
     {
@@ -370,9 +366,9 @@ async fn load_pending_join_for_workspace(
     let disk = load_pending_joins(engine).await?;
     if let Some(found) = disk.get(workspace_id).cloned() {
         engine
-            .pending_member_joins
-            .lock()
-            .await
+            .pending
+            .write()
+            .member_joins
             .insert(workspace_id.to_string(), found.clone());
         return Ok(Some(found));
     }
@@ -385,9 +381,9 @@ async fn save_pending_join_for_workspace(
 ) -> PortResult<()> {
     let ws_id = record.workspace_id.clone();
     engine
-        .pending_member_joins
-        .lock()
-        .await
+        .pending
+        .write()
+        .member_joins
         .insert(ws_id.clone(), record.clone());
     let mut disk = load_pending_joins(engine).await?;
     disk.insert(ws_id, record);
@@ -398,11 +394,7 @@ async fn remove_pending_join_for_workspace(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &str,
 ) -> PortResult<()> {
-    engine
-        .pending_member_joins
-        .lock()
-        .await
-        .remove(workspace_id);
+    engine.pending.write().member_joins.remove(workspace_id);
     let mut disk = load_pending_joins(engine).await?;
     if disk.remove(workspace_id).is_some() {
         save_pending_joins(engine, &disk).await?;
@@ -603,7 +595,7 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersCreateInvitation {
                 workspace_id: p.workspace_id.clone(),
-                credential: mat.credential_hex.clone(),
+                credential: mat.credential_hex().clone(),
                 offer: offer_wire,
                 email,
             })
@@ -630,7 +622,7 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         engine,
         &token_hex,
         &p.workspace_id,
-        &mat.genesis_hash,
+        mat.genesis_hash(),
         link_secret.clone(),
     )
     .await?;
@@ -762,16 +754,20 @@ async fn submit_and_finalize_pending_join(
         GenesisHash::from_bytes(genesis_bytes),
     ))?;
 
-    engine.emit_runtime_state_event(E2eeStateEvent {
-        workspace_id: pending_rec.workspace_id.clone(),
-        state: E2eeWorkspaceStateKind::AwaitingApproval,
-        genesis_hash: Some(pending_rec.genesis_hash),
-        epoch: None,
-        device_id: Some(pending_rec.device_id_hex),
-        safety_number: Some(pending_rec.safety_number.clone()),
-        reason: Some("member_join_submitted".to_string()),
-        requires_recovery: None,
-    });
+    engine.emit_projection(
+        None,
+        None,
+        &E2eeStateEvent {
+            workspace_id: pending_rec.workspace_id.clone(),
+            state: E2eeWorkspaceStateKind::AwaitingApproval,
+            genesis_hash: Some(pending_rec.genesis_hash),
+            epoch: None,
+            device_id: Some(pending_rec.device_id_hex),
+            safety_number: Some(pending_rec.safety_number.clone()),
+            reason: Some("member_join_submitted".to_string()),
+            requires_recovery: None,
+        },
+    );
 
     encode_s5(
         "e2eeInviteJoin",
@@ -1099,7 +1095,7 @@ async fn s5_invite_list_pending(
     let reply = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersPending {
             workspace_id: p.workspace_id.clone(),
-            credential: mat.credential_hex.clone(),
+            credential: mat.credential_hex().clone(),
         })
         .await?;
     let items = reply["items"]
@@ -1167,7 +1163,7 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersReject {
                     workspace_id: p.workspace_id.clone(),
-                    credential: mat.credential_hex.clone(),
+                    credential: mat.credential_hex().clone(),
                     request_id: p.request_id.clone(),
                 })
                 .await?,
@@ -1184,7 +1180,7 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     let req_doc = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersRead {
             workspace_id: p.workspace_id.clone(),
-            credential: mat.credential_hex.clone(),
+            credential: mat.credential_hex().clone(),
             request_id: p.request_id.clone(),
         })
         .await?;
@@ -1195,7 +1191,7 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         )
     })?;
     let decoded_pkg = decode_v2_member_key_package(pkg_raw)?;
-    if decoded_pkg.fields.genesis != mat.scope.group_id {
+    if decoded_pkg.fields.genesis != mat.scope().group_id {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "member join request genesis does not match workspace genesis",
@@ -1292,27 +1288,22 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         .sync_ledger()
         .await
         .map_err(|e| map_runtime_err(&e))?;
-    let (container, dek) = unseal_custody_and_epochs(engine, &ws, &mat).await?;
-    let epoch_entry = container
-        .installed_epochs
-        .iter()
-        .find(|e| e.epoch == view.epoch && e.commitment == view.epoch_commitment)
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unauthorized,
-                "missing current epoch key to deliver to admitted member",
-            )
+    let epoch_key = mat
+        .custody
+        .open_installed_epoch(view.epoch, Some(view.epoch_commitment))
+        .map_err(|e| {
+            if e.kind == PortErrorKind::NotFound {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "missing current epoch key to deliver to admitted member",
+                )
+            } else {
+                e
+            }
         })?;
-    let epoch_key = loro_e2ee::custody::open_installed_epoch(
-        &dek,
-        &mat.scope.group_id,
-        &container.device_id,
-        epoch_entry,
-    )
-    .map_err(|e| map_runtime_err(&e))?;
 
     let env_ctx = EpochEnvelopeContext {
-        genesis: mat.scope.group_id,
+        genesis: mat.scope().group_id,
         epoch: view.epoch,
         sender_device_id: mat.device_id,
         recipient_device_id: decoded_pkg.device_id,
@@ -1323,7 +1314,7 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         &mat.signature_seed,
         kb.encryption_public_key(),
         &epoch_key,
-        Some(&epoch_entry.commitment),
+        Some(&view.epoch_commitment),
         &mut OsCryptoRng,
     )
     .map_err(|e| {
@@ -1343,7 +1334,7 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     let receipt = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
             workspace_id: p.workspace_id.clone(),
-            credential: mat.credential_hex.clone(),
+            credential: mat.credential_hex().clone(),
             id: mailbox_id,
             frame_hex: hex::encode(&frame),
             include_receipt: true,
@@ -1373,7 +1364,7 @@ async fn s5_invite_revoke(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     let reply = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersRevoke {
             workspace_id: p.workspace_id.clone(),
-            credential: mat.credential_hex.clone(),
+            credential: mat.credential_hex().clone(),
             token: p.token.clone(),
         })
         .await?;
@@ -1383,28 +1374,6 @@ async fn s5_invite_revoke(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         "e2eeInviteRevoke",
         E2eeInviteRevokeResult { ok: true, revoked },
     )
-}
-
-async fn unseal_custody_and_epochs(
-    engine: &LoroE2eeRuntimeEngine,
-    ws: &WorkspaceId,
-    mat: &super::s5_ops::ActiveDeviceMaterial,
-) -> PortResult<(CustodyContainer, Zeroizing<[u8; 32]>)> {
-    let loaded = engine
-        .store
-        .load(&mat.scope)
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee custody not initialized"))?;
-    let container = CustodyContainer::decode(&loaded.custody_blob)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let aad = custody_kek_aad(&mat.scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
-    let kek = engine.kek_adapter(ws, "lody-host-kek");
-    let dek = kek
-        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
-        .await
-        .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
-    Ok((container, dek))
 }
 
 fn parse_sharing_head(
@@ -1442,10 +1411,11 @@ async fn s5_machine_sharing_list(
     let mat = engine.unseal_active_device_material(&ws).await?;
     let cloud = engine.require_cloud_rpc()?;
     let (_recs, ledger_view) =
-        fetch_and_verify_ledger_from_cloud(engine, &cloud, &p.workspace_id, mat.scope.group_id)
+        fetch_and_verify_ledger_from_cloud(engine, &cloud, &p.workspace_id, mat.scope().group_id)
             .await?;
     let snap = ledger_view.inspect_state();
-    let (container, dek) = unseal_custody_and_epochs(engine, &ws, &mat).await?;
+    let container = &mat.custody.container;
+    let dek = &mat.custody.dek;
     let my_mid = mat.membership_id.map(hex::encode).unwrap_or_default();
     let profile = ProtocolProfile::LODY_V1;
 
@@ -1468,7 +1438,7 @@ async fn s5_machine_sharing_list(
         let generation = hex::encode(generation_id);
         let scope = MachineSharingScope {
             workspace_id: ws.clone(),
-            genesis_hash: mat.genesis_hash.clone(),
+            genesis_hash: mat.genesis_hash().to_string(),
             machine_id: MachineId(machine_id.clone()),
             owner_membership_id: owner_mid.clone(),
             generation: generation.clone(),
@@ -1478,7 +1448,7 @@ async fn s5_machine_sharing_list(
         let head_res = match cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
                 workspace_id: p.workspace_id.clone(),
-                credential: mat.credential_hex.clone(),
+                credential: mat.credential_hex().clone(),
                 machine_id: machine_id.clone(),
                 owner_membership_id: owner_mid.clone(),
                 generation: generation.clone(),
@@ -1490,7 +1460,7 @@ async fn s5_machine_sharing_list(
             Err(_) => cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
                     workspace_id: p.workspace_id.clone(),
-                    credential: mat.credential_hex.clone(),
+                    credential: mat.credential_hex().clone(),
                     machine_id: machine_id.clone(),
                     owner_membership_id: owner_mid.clone(),
                     generation: generation.clone(),
@@ -1512,7 +1482,7 @@ async fn s5_machine_sharing_list(
                 let ver_res = cloud
                     .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadVersion {
                         workspace_id: p.workspace_id.clone(),
-                        credential: mat.credential_hex.clone(),
+                        credential: mat.credential_hex().clone(),
                         machine_id: machine_id.clone(),
                         owner_membership_id: owner_mid.clone(),
                         generation: generation.clone(),
@@ -1569,8 +1539,8 @@ async fn s5_machine_sharing_list(
                         return Ok(None);
                     };
                     let epoch_key = loro_e2ee::custody::open_installed_epoch(
-                        &dek,
-                        &mat.scope.group_id,
+                        dek,
+                        &mat.scope().group_id,
                         &container.device_id,
                         entry,
                     )
@@ -1621,7 +1591,7 @@ async fn s5_machine_sharing_update(
     let mat = engine.unseal_active_device_material(&ws).await?;
     let cloud = engine.require_cloud_rpc()?;
     let (_recs, ledger_view) =
-        fetch_and_verify_ledger_from_cloud(engine, &cloud, &p.workspace_id, mat.scope.group_id)
+        fetch_and_verify_ledger_from_cloud(engine, &cloud, &p.workspace_id, mat.scope().group_id)
             .await?;
     let snap = ledger_view.inspect_state();
 
@@ -1646,7 +1616,7 @@ async fn s5_machine_sharing_update(
     let head = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
             workspace_id: p.workspace_id.clone(),
-            credential: mat.credential_hex.clone(),
+            credential: mat.credential_hex().clone(),
             machine_id: p.machine_id.clone(),
             owner_membership_id: owner_membership_id.clone(),
             generation: generation.clone(),
@@ -1666,33 +1636,20 @@ async fn s5_machine_sharing_update(
     let current_rev = u64::try_from(current_rev_i64).unwrap_or(0);
     let next_revision = current_rev.saturating_add(1);
 
-    let (container, dek) = unseal_custody_and_epochs(engine, &ws, &mat).await?;
-    let epoch_entry = container
-        .installed_epochs
-        .iter()
-        .find(|e| e.epoch == snap.epoch && e.commitment == snap.epoch_commitment)
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unauthorized,
-                "missing current workspace epoch key for machine sharing seal",
-            )
+    let epoch_key = mat
+        .custody
+        .open_installed_epoch(snap.epoch, Some(snap.epoch_commitment))
+        .map_err(|e| {
+            if e.kind == PortErrorKind::NotFound {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "missing current workspace epoch key for machine sharing seal",
+                )
+            } else {
+                e
+            }
         })?;
-    let epoch_key = loro_e2ee::custody::open_installed_epoch(
-        &dek,
-        &mat.scope.group_id,
-        &container.device_id,
-        epoch_entry,
-    )
-    .map_err(|e| map_runtime_err(&e))?;
-
-    let (device_secrets, _ident) = loro_e2ee::custody::open_device_secrets(
-        &dek,
-        &mat.scope.group_id,
-        loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind::Personal,
-        &ProtocolProfile::LODY_V1,
-        &container.encrypted_device_blob,
-    )
-    .map_err(|e| map_runtime_err(&e))?;
+    let device_secrets = mat.custody.open_device_secrets()?;
 
     let profile = ProtocolProfile::LODY_V1;
     let derived_id = device_secrets.derive_identity(&profile).map_err(|e| {
@@ -1705,7 +1662,7 @@ async fn s5_machine_sharing_update(
 
     let scope = MachineSharingScope {
         workspace_id: ws.clone(),
-        genesis_hash: mat.genesis_hash.clone(),
+        genesis_hash: mat.genesis_hash().to_string(),
         machine_id: MachineId(p.machine_id.clone()),
         owner_membership_id: owner_membership_id.clone(),
         generation: generation.clone(),
@@ -1759,8 +1716,8 @@ async fn s5_machine_sharing_update(
     let commit_reply = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingCommit {
             workspace_id: p.workspace_id.clone(),
-            credential: mat.credential_hex.clone(),
-            genesis_hash: mat.genesis_hash.clone(),
+            credential: mat.credential_hex().clone(),
+            genesis_hash: mat.genesis_hash().to_string(),
             machine_id: p.machine_id.clone(),
             owner_membership_id,
             generation,
@@ -1874,7 +1831,7 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         && let Ok(batch) = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxBatchStatus {
                 workspace_id: p.workspace_id.clone(),
-                credential: mat.credential_hex.clone(),
+                credential: mat.credential_hex().clone(),
                 epoch: snap.epoch,
             })
             .await
@@ -1965,17 +1922,21 @@ async fn s5_manage_action(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
                     })
                     .await?,
             );
-            engine.unlocked_workspaces.write().remove(&ws);
-            engine.emit_runtime_state_event(E2eeStateEvent {
-                workspace_id: p.workspace_id,
-                state: E2eeWorkspaceStateKind::Revoked,
-                genesis_hash: Some(mat.genesis_hash),
-                epoch: None,
-                device_id: Some(hex::encode(mat.device_id)),
-                safety_number: None,
-                reason: Some("workspace_deleted".to_string()),
-                requires_recovery: Some(false),
-            });
+            engine.set_slot_unlocked(&ws, false);
+            engine.emit_projection(
+                None,
+                None,
+                &E2eeStateEvent {
+                    workspace_id: p.workspace_id,
+                    state: E2eeWorkspaceStateKind::Revoked,
+                    genesis_hash: Some(mat.genesis_hash().to_string()),
+                    epoch: None,
+                    device_id: Some(hex::encode(mat.device_id)),
+                    safety_number: None,
+                    reason: Some("workspace_deleted".to_string()),
+                    requires_recovery: Some(false),
+                },
+            );
             encode_s5(
                 "e2eeManageAction",
                 E2eeManageActionResult {
@@ -2001,17 +1962,21 @@ async fn s5_member_retire(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             .await?,
     );
     let ws = WorkspaceId(p.workspace_id.clone());
-    engine.unlocked_workspaces.write().remove(&ws);
-    engine.emit_runtime_state_event(E2eeStateEvent {
-        workspace_id: p.workspace_id,
-        state: E2eeWorkspaceStateKind::Revoked,
-        genesis_hash: None,
-        epoch: None,
-        device_id: None,
-        safety_number: None,
-        reason: Some("member_retired".to_string()),
-        requires_recovery: Some(false),
-    });
+    engine.set_slot_unlocked(&ws, false);
+    engine.emit_projection(
+        None,
+        None,
+        &E2eeStateEvent {
+            workspace_id: p.workspace_id,
+            state: E2eeWorkspaceStateKind::Revoked,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some("member_retired".to_string()),
+            requires_recovery: Some(false),
+        },
+    );
     encode_s5(
         "e2eeMemberRetire",
         E2eeMemberRetireResult {

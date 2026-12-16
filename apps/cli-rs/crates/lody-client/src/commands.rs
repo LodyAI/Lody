@@ -3,7 +3,6 @@ mod session_queue;
 use crate::port::{
     CatalogEvent, ClientCommand, ClientEventKind, ClientReply, ClientStatus, SessionEvent,
 };
-use crate::projection::collect_search_terms;
 use crate::rooms::{
     automation_flock_id, flock_delete, flock_entry_key_strings, flock_key, flock_put,
     is_path_not_found_client_error, json_from_wire_value, machine_flock_id, preview_comment_doc_id,
@@ -12,20 +11,22 @@ use crate::rooms::{
     wire_path_from_segments, wire_value_from_json, workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
+use crate::util::is_precondition_failed;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_core::{PushDeviceRegistration, SessionSharePublishRequest};
+use lody_mobile_projection::{CatalogLabels, FlockRow, merge_workspace_catalog, project_rows};
 use lody_ports::{
     LocalProjectId, MachineAccessCheck, MachineId, PortError, PortErrorKind, PortResult, SessionId,
     TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, FlockReadBudget, FlockReadSelector, FlockScanQuery, RepoError, RoomKey,
-    RoostBatchWrite, RoostQuery, RpcResult, TextIndexDefinition, TxId, WritePrecondition,
+    ClientRequest, FlockReadBudget, FlockReadSelector, FlockScanQuery, RoomKey, RoostBatchWrite,
+    RoostQuery, RpcResult, TextIndexDefinition, TxId, WritePrecondition,
 };
 use loro_repo_client::{
-    ClientError, EphemeralSetOpts, Namespace, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts,
+    EphemeralSetOpts, Namespace, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -33,8 +34,18 @@ use std::collections::BTreeMap;
 const REPLY_SCHEMA_VERSION: u32 = 1;
 const SESSION_DOC_CAS_RETRIES: usize = 8;
 
-pub(crate) fn is_precondition_failed(err: &ClientError) -> bool {
-    matches!(err, ClientError::Rpc(RepoError::PreconditionFailed { .. }))
+fn workspace_flock_family_map(rows: &[FlockRow], family: &str) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        if row.key.len() == 2
+            && row.key[0].as_str() == Some(family)
+            && let Some(id) = row.key[1].as_str()
+            && let Some(val) = row.value.as_ref().filter(|v| !v.is_null())
+        {
+            out.insert(id.to_string(), val.clone());
+        }
+    }
+    out
 }
 
 async fn promote_session_mq_head(
@@ -603,14 +614,20 @@ async fn execute_workspace(
         "status" | "get" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
             let mode = runtime.e2ee_engine().workspace_security_mode(&ws_id);
-            let proj = runtime.projection_snapshot(&ws_id);
+            let coord = runtime.catalog_sync().get_workspace(&ws_id);
+            let session_count = coord.as_ref().map_or(0, |c| {
+                let snap = c.snapshot();
+                project_rows(&snap.meta_rows, &ws_id.0, &CatalogLabels::default())
+                    .sessions
+                    .len()
+            });
             json_reply(json!({
                 "workspaceId": ws_id.0,
                 "securityMode": mode,
                 "activeWorkspace": runtime.active_workspace(),
                 "readOnlyOffline": runtime.read_only_offline(),
-                "stale": proj.as_ref().is_some_and(|p| p.stale),
-                "sessionCount": proj.as_ref().map_or(0, |p| p.active_sessions().len()),
+                "stale": coord.is_none(),
+                "sessionCount": session_count,
             }))
         }
         "sync" => {
@@ -631,18 +648,25 @@ async fn execute_workspace(
         }
         "list_sessions" | "list_catalog" | "snapshot" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
-            let proj = runtime.load_or_refresh_projection(&ws_id).await?;
-            let sessions: Vec<_> = proj.active_sessions().into_iter().cloned().collect();
+            let (_ws, _ns, coord) = runtime.ensure_s1_workspace(&ws_id).await?;
+            let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+            let catalog = merge_workspace_catalog(
+                &snap.meta_rows,
+                &snap.machine_rows,
+                &snap.workspace_rows,
+                &[],
+                &CatalogLabels::default(),
+            );
             json_reply(json!({
                 "workspaceId": ws_id.0,
-                "sessions": sessions,
-                "projects": proj.projects,
-                "mcpServers": proj.mcp_servers,
-                "agentRoles": proj.agent_roles,
-                "pinSections": proj.pin_sections,
-                "gitIdentities": proj.git_identities,
-                "projectMcpDefaults": proj.project_mcp_defaults,
-                "stale": proj.stale,
+                "sessions": catalog.sessions,
+                "projects": catalog.projects,
+                "mcpServers": workspace_flock_family_map(&snap.workspace_rows, "mcpServer"),
+                "agentRoles": workspace_flock_family_map(&snap.workspace_rows, "agentRole"),
+                "pinSections": workspace_flock_family_map(&snap.workspace_rows, "pinSection"),
+                "gitIdentities": workspace_flock_family_map(&snap.workspace_rows, "gitIdentity"),
+                "projectMcpDefaults": workspace_flock_family_map(&snap.workspace_rows, "projectMcpDefault"),
+                "stale": false,
             }))
         }
         "set_pin_section" => {
@@ -762,11 +786,16 @@ async fn execute_session(
     let ns = runtime.open_namespace(&workspace_id).await?;
     match action {
         "list" => {
-            let proj = runtime.load_or_refresh_projection(&workspace_id).await?;
-            let sessions: Vec<_> = proj.active_sessions().into_iter().cloned().collect();
+            let (_ws, _ns, coord) = runtime.ensure_s1_workspace(&workspace_id).await?;
+            coord
+                .refresh_from_repo(!runtime.read_only_offline())
+                .await?;
+            let snap = coord.snapshot();
+            let projected =
+                project_rows(&snap.meta_rows, &workspace_id.0, &CatalogLabels::default());
             json_reply(json!({
                 "workspaceId": workspace_id.0,
-                "sessions": sessions,
+                "sessions": projected.sessions,
             }))
         }
         "create" => {
@@ -804,7 +833,6 @@ async fn execute_session(
                 .unwrap_or_default();
             let doc_json =
                 json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(doc_snap.value))?;
-            runtime.ensure_session_observers(&workspace_id, &sid, &ns);
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
@@ -816,7 +844,19 @@ async fn execute_session(
         }
         "subscribe" | "watch" => {
             let sid = require_session_id(session_id, &payload)?;
-            runtime.ensure_session_observers(&workspace_id, &sid, &ns);
+            let (_ws, _ns, coord) = runtime.ensure_s2_workspace(&workspace_id).await?;
+            drop(
+                coord
+                    .open_session(
+                        lody_mobile_projection::OpenSessionParams {
+                            session_id: sid.0.clone(),
+                            history_start: None,
+                            history_anchor_id: None,
+                        },
+                        false,
+                    )
+                    .await,
+            );
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
@@ -2229,10 +2269,23 @@ async fn execute_search(
                 )
                 .await
                 .map_err(crate::error::map_client_err)?;
-            let proj = runtime.projection_snapshot(&ws_id);
-            let session_matches = proj
-                .as_ref()
-                .map(|p| collect_search_terms(&p.active_sessions(), query))
+            let needle = query.trim().to_lowercase();
+            let session_matches: Vec<String> = runtime
+                .catalog_sync()
+                .get_workspace(&ws_id)
+                .map(|coord| {
+                    let snap = coord.snapshot();
+                    project_rows(&snap.meta_rows, &ws_id.0, &CatalogLabels::default())
+                        .sessions
+                        .into_iter()
+                        .filter(|s| {
+                            needle.is_empty()
+                                || s.id.to_lowercase().contains(&needle)
+                                || s.title.to_lowercase().contains(&needle)
+                        })
+                        .map(|s| s.id)
+                        .collect()
+                })
                 .unwrap_or_default();
             json_reply(json!({
                 "workspaceId": ws_id.0,

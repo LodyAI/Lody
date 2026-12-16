@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use lody_client::{ClientCommand, ClientEventKind, ClientReply};
     use lody_ports::VirtualClock;
     use std::sync::Mutex as StdMutex;
 
@@ -54,41 +55,62 @@ mod tests {
         }
     }
 
-    struct MockPasskeyBridge;
+    struct MockPasskeyBridge {
+        outcome: MobilePasskeyAssertionOutcome,
+        reg: MobilePasskeyRegistrationOutcome,
+    }
 
     impl MobilePasskeyBridge for MockPasskeyBridge {
         fn create_credential(
             &self,
-            challenge: Vec<u8>,
+            _challenge: Vec<u8>,
             _rp_id: String,
             _user_id: String,
-        ) -> Result<Vec<u8>, MobileClientError> {
-            Ok(challenge)
+        ) -> Result<MobilePasskeyRegistrationOutcome, MobileClientError> {
+            Ok(self.reg.clone())
         }
 
         fn get_assertion(
             &self,
-            challenge: Vec<u8>,
+            _challenge: Vec<u8>,
             _rp_id: String,
             _allow_credential_ids: Vec<Vec<u8>>,
-        ) -> Result<Vec<u8>, MobileClientError> {
-            Ok(challenge)
+        ) -> Result<MobilePasskeyAssertionOutcome, MobileClientError> {
+            Ok(self.outcome.clone())
+        }
+    }
+
+    fn default_mock_passkey() -> MockPasskeyBridge {
+        let valid_prf = vec![0x42u8; 32];
+        MockPasskeyBridge {
+            reg: MobilePasskeyRegistrationOutcome {
+                credential_id: vec![1, 2, 3],
+                user_verified: true,
+                prf_enabled: true,
+                prf_output: Some(valid_prf.clone()),
+                attestation_object: None,
+                client_data_json: None,
+            },
+            outcome: MobilePasskeyAssertionOutcome {
+                credential_id: vec![1, 2, 3],
+                user_verified: true,
+                prf_enabled: true,
+                prf_output: Some(valid_prf),
+                authenticator_data: None,
+                client_data_json: None,
+                signature: None,
+            },
         }
     }
 
     #[derive(Default)]
     struct MockEventListener {
         events: StdMutex<Vec<MobileClientEvent>>,
-        doc_updates: StdMutex<Vec<MobileExternalDocUpdate>>,
     }
 
     impl MobileEventListener for MockEventListener {
         fn on_client_event(&self, event: MobileClientEvent) {
             self.events.lock().expect("events lock").push(event);
-        }
-
-        fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-            self.doc_updates.lock().expect("updates lock").push(update);
         }
     }
 
@@ -132,50 +154,6 @@ mod tests {
         }
     }
 
-    struct MockPasskeyBridgeV2 {
-        outcome: MobilePasskeyAssertionOutcome,
-        reg: MobilePasskeyRegistrationOutcome,
-    }
-
-    impl MobilePasskeyBridgeV2 for MockPasskeyBridgeV2 {
-        fn create_credential_v2(
-            &self,
-            _challenge: Vec<u8>,
-            _rp_id: String,
-            _user_id: String,
-        ) -> Result<MobilePasskeyRegistrationOutcome, MobileClientError> {
-            Ok(self.reg.clone())
-        }
-
-        fn get_assertion_v2(
-            &self,
-            _challenge: Vec<u8>,
-            _rp_id: String,
-            _allow_credential_ids: Vec<Vec<u8>>,
-        ) -> Result<MobilePasskeyAssertionOutcome, MobileClientError> {
-            Ok(self.outcome.clone())
-        }
-    }
-
-    #[derive(Default)]
-    struct MockEventListenerV2 {
-        events: StdMutex<Vec<MobileClientEventV2>>,
-        doc_updates: StdMutex<Vec<MobileExternalDocUpdate>>,
-    }
-
-    impl MobileEventListenerV2 for MockEventListenerV2 {
-        fn on_client_event_v2(&self, event: MobileClientEventV2) {
-            self.events.lock().expect("events v2 lock").push(event);
-        }
-
-        fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-            self.doc_updates
-                .lock()
-                .expect("updates v2 lock")
-                .push(update);
-        }
-    }
-
     #[test]
     fn missing_client_port_never_emits_ready_and_fails_closed_with_unavailable() {
         let client = create_mobile_lody_client(test_config()).expect("create bare mobile client");
@@ -185,8 +163,8 @@ mod tests {
 
         // Pre-start command still rejects with conflict.
         let pre_start_err = client
-        .execute_json(r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#.to_string())
-        .expect_err("execute_json before start must fail");
+            .runtime_call("ping".to_string(), "{}".to_string())
+            .expect_err("runtime_call before start must fail");
         assert!(matches!(
             pre_start_err,
             MobileClientError::Failed { ref code, .. } if code == "conflict"
@@ -198,9 +176,6 @@ mod tests {
             fn on_client_event(&self, event: MobileClientEvent) {
                 self.0.on_client_event(event);
             }
-            fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-                self.0.on_external_doc_update(update);
-            }
         }
 
         client
@@ -211,7 +186,7 @@ mod tests {
                 Some(Box::new(MockKekBridge {
                     deleted: StdMutex::new(Vec::new()),
                 })),
-                Some(Box::new(MockPasskeyBridge)),
+                Some(Box::new(default_mock_passkey())),
                 Box::new(ArcMockListener(Arc::clone(&events))),
             )
             .expect("start without port enters Degraded");
@@ -236,29 +211,27 @@ mod tests {
                 ))
         );
 
-        // Commands, external doc writes, pin, suspend, and trim_memory all fail closed with Unavailable.
+        // Commands, pin, suspend, and trim_memory all fail closed with Unavailable.
         for err in [
-        client
-            .verify_plaintext_workspace("ws-mobile-1".to_string())
-            .expect_err("pin without port must fail"),
-        client
-            .execute_json(r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#.to_string())
-            .expect_err("execute_json without port must fail"),
-        client
-            .open_external_doc("ws-mobile-1".to_string(), "today-u1-2026-12-11".to_string())
-            .expect_err("open_external_doc without port must fail"),
-        client
-            .suspend(100)
-            .expect_err("suspend without repo_engine must fail"),
-        client
-            .trim_memory()
-            .expect_err("trim_memory without repo_engine must fail"),
-    ] {
-        assert!(
-            matches!(err, MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"),
-            "expected upstream_unavailable, got {err:?}"
-        );
-    }
+            client
+                .verify_plaintext_workspace("ws-mobile-1".to_string())
+                .expect_err("pin without port must fail"),
+            client
+                .runtime_call("ping".to_string(), "{}".to_string())
+                .expect_err("runtime_call without port must fail"),
+            client
+                .suspend(100)
+                .expect_err("suspend without repo_engine must fail"),
+            client
+                .trim_memory(8, 8 * 1024 * 1024)
+                .map(|_| ())
+                .expect_err("trim_memory without repo_engine must fail"),
+        ] {
+            assert!(
+                matches!(err, MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"),
+                "expected upstream_unavailable, got {err:?}"
+            );
+        }
 
         client.stop().expect("stop succeeds");
         assert_eq!(client.status(), MobileClientStatus::Stopped);
@@ -272,48 +245,26 @@ mod tests {
                 .expect("open production mobile client");
         assert_eq!(client.status(), MobileClientStatus::Stopped);
 
-        let events_v2 = Arc::new(MockEventListenerV2::default());
-        struct ArcV2Listener(Arc<MockEventListenerV2>);
-        impl MobileEventListenerV2 for ArcV2Listener {
-            fn on_client_event_v2(&self, event: MobileClientEventV2) {
-                self.0.on_client_event_v2(event);
-            }
-            fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-                self.0.on_external_doc_update(update);
+        let events = Arc::new(MockEventListener::default());
+        struct ArcListener(Arc<MockEventListener>);
+        impl MobileEventListener for ArcListener {
+            fn on_client_event(&self, event: MobileClientEvent) {
+                self.0.on_client_event(event);
             }
         }
 
-        let valid_prf = vec![0x42u8; 32];
         client
-            .start_v2(
+            .start(
                 Box::new(MockAuthBridge {
                     token: Some("tok-prod-1".to_string()),
                 }),
                 Some(Box::new(MockKekBridge {
                     deleted: StdMutex::new(Vec::new()),
                 })),
-                Some(Box::new(MockPasskeyBridgeV2 {
-                    reg: MobilePasskeyRegistrationOutcome {
-                        credential_id: vec![1, 2, 3],
-                        user_verified: true,
-                        prf_enabled: true,
-                        prf_output: Some(valid_prf.clone()),
-                        attestation_object: None,
-                        client_data_json: None,
-                    },
-                    outcome: MobilePasskeyAssertionOutcome {
-                        credential_id: vec![1, 2, 3],
-                        user_verified: true,
-                        prf_enabled: true,
-                        prf_output: Some(valid_prf),
-                        authenticator_data: None,
-                        client_data_json: None,
-                        signature: None,
-                    },
-                })),
-                Box::new(ArcV2Listener(Arc::clone(&events_v2))),
+                Some(Box::new(default_mock_passkey())),
+                Box::new(ArcListener(Arc::clone(&events))),
             )
-            .expect("production start_v2 succeeds");
+            .expect("production start succeeds");
         assert!(matches!(client.status(), MobileClientStatus::Ready { .. }));
         assert!(client.is_active());
 
@@ -321,28 +272,22 @@ mod tests {
         assert!(dir.join("repo").exists());
         assert!(dir.join("e2ee.sqlite3").exists());
 
-        // Auth status works without leaking raw token, unsupported schemaVersion rejected.
-        let auth_reply = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("auth status succeeds");
-        assert!(auth_reply.contains(r#""authenticated":true"#));
-        assert!(!auth_reply.contains("tok-prod-1"));
+        // Capabilities runtime_call works without leaking raw token; unsupported method rejected.
+        let caps_reply = client
+            .runtime_call("capabilities".to_string(), "{}".to_string())
+            .expect("capabilities runtime_call succeeds");
+        assert!(caps_reply.contains(r#""engine":"rust""#));
+        assert!(!caps_reply.contains("tok-prod-1"));
 
-        let bad_ver = client
-        .execute_json(
-            r#"{"schemaVersion":99,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
-                .to_string(),
-        )
-        .expect_err("unsupported schemaVersion must fail");
+        let bad_method = client
+            .runtime_call("androidEmulatorControl".to_string(), "{}".to_string())
+            .expect_err("unsupported runtime_call method must fail");
         assert!(matches!(
-            bad_ver,
-            MobileClientError::Failed { ref code, .. } if code == "invalid_input"
+            bad_method,
+            MobileClientError::Failed { ref code, .. } if code == "unsupported_method"
         ));
 
-        // Verify passkey bridge v2 returns typed outcome via HostBridge.
+        // Verify passkey bridge returns typed outcome via HostBridge.
         let host = client
             .host_bridge_adapter()
             .expect("lock")
@@ -359,33 +304,11 @@ mod tests {
         assert!(reg_typed.prf_enabled);
         assert_eq!(reg_typed.prf_output, Some([0x42u8; 32]));
 
-        // Plaintext workspace opens a real persisted LoroDoc via RepoEngine!
         client
             .verify_plaintext_workspace("ws-prod-1".to_string())
             .expect("pin plaintext");
-        let doc = loro::LoroDoc::new();
-        doc.get_text("t").insert(0, "hello mobile").expect("insert");
-        let snapshot = doc.export(loro::ExportMode::Snapshot).expect("export");
-        let opened = client
-            .open_external_doc("ws-prod-1".to_string(), "today-u1-2026-12-11".to_string())
-            .expect("open real external doc");
-        assert!(opened.handle_id.starts_with("extdoc-"));
-        client
-            .apply_external_doc_update(opened.handle_id.clone(), snapshot.clone())
-            .expect("apply update to real RepoEngine");
-        client
-            .close_external_doc(opened.handle_id)
-            .expect("close real external doc");
 
-        let reopened = client
-            .open_external_doc("ws-prod-1".to_string(), "today-u1-2026-12-11".to_string())
-            .expect("reopen persisted external doc");
-        assert_eq!(reopened.snapshot_bytes, snapshot);
-        client
-            .close_external_doc(reopened.handle_id)
-            .expect("close reopened doc");
-
-        // Real RepoEngine suspend -> suspended -> resume -> trim_memory_v2!
+        // Real RepoEngine suspend -> suspended -> resume -> trim_memory!
         let repo_engine = client
             .attached_repo_engine()
             .expect("lock")
@@ -399,11 +322,8 @@ mod tests {
         assert!(!client.is_active());
 
         let suspended_err = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
-                .to_string(),
-        )
-        .expect_err("execute_json while suspended must fail");
+            .runtime_call("ping".to_string(), "{}".to_string())
+            .expect_err("runtime_call while suspended must fail");
         assert!(matches!(
             suspended_err,
             MobileClientError::Failed { ref code, .. } if code == "conflict"
@@ -417,8 +337,8 @@ mod tests {
         assert!(matches!(client.status(), MobileClientStatus::Ready { .. }));
 
         let trimmed = client
-            .trim_memory_v2(0, 0)
-            .expect("trim_memory_v2 forwards to RepoEngine");
+            .trim_memory(0, 0)
+            .expect("trim_memory forwards to RepoEngine");
         assert!(trimmed.evicted_rooms <= 4);
 
         client.stop().expect("stop succeeds");
@@ -427,110 +347,12 @@ mod tests {
     }
 
     #[test]
-    fn external_doc_bridge_enforces_plaintext_pin_and_rejects_unverified_or_downgrade() {
-        let dir = unique_temp_dir("extdoc-gates");
-        let client =
-            open_mobile_lody_client_production(production_test_config(&dir, Some("ws-plain")))
-                .expect("open production mobile client");
-        client
-            .start(
-                Box::new(MockAuthBridge { token: None }),
-                None,
-                None,
-                Box::new(MockEventListener::default()),
-            )
-            .expect("start succeeds");
-
-        // Unverified workspace must fail closed before opening external doc.
-        let unverified = client
-            .open_external_doc(
-                "ws-unverified".to_string(),
-                "today-u1-2026-12-11".to_string(),
-            )
-            .expect_err("unverified workspace must block external doc");
-        assert!(matches!(
-            unverified,
-            MobileClientError::Failed { ref code, .. } if code == "forbidden"
-        ));
-
-        // Encrypted workspace without initialized custody locks/fails closed and blocks downgrade.
-        client
-        .execute_json(format!(
-            r#"{{"schemaVersion":1,"command":{{"domain":"workspace","action":"pin_security_mode","workspace_id":"ws-enc","payload":{{"mode":"encrypted","genesis_hash":"{}"}}}}}}"#,
-            "a".repeat(64)
-        ))
-        .expect("pin encrypted workspace on LoroE2eeRuntimeEngine");
-
-        let enc_doc_err = client
-            .open_external_doc("ws-enc".to_string(), "today-u1-2026-12-11".to_string())
-            .expect_err("locked encrypted workspace must block external doc");
-        assert!(matches!(
-            enc_doc_err,
-            MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"
-        ));
-
-        let downgrade_err = client
-            .verify_plaintext_workspace("ws-enc".to_string())
-            .expect_err("downgrade from encrypted to plaintext must fail");
-        assert!(matches!(
-            downgrade_err,
-            MobileClientError::Failed { ref code, .. } if code == "forbidden"
-        ));
-
-        // Closed handle fails with not_found.
-        client
-            .verify_plaintext_workspace("ws-plain".to_string())
-            .expect("pin plaintext");
-        let doc = loro::LoroDoc::new();
-        doc.get_text("t").insert(0, "raw").expect("insert");
-        let raw_binary = doc.export(loro::ExportMode::Snapshot).expect("export");
-        let opened = client
-            .open_external_doc("ws-plain".to_string(), "today-u1-2026-12-11".to_string())
-            .expect("open plaintext external doc");
-        client
-            .apply_external_doc_update(opened.handle_id.clone(), raw_binary)
-            .expect("apply real CRDT update");
-        client
-            .close_external_doc(opened.handle_id.clone())
-            .expect("close external doc");
-
-        let closed_err = client
-            .apply_external_doc_update(opened.handle_id, vec![1, 2, 3])
-            .expect_err("closed handle must fail");
-        assert!(matches!(
-            closed_err,
-            MobileClientError::Failed { ref code, .. } if code == "not_found"
-        ));
-        client.stop().expect("stop");
-        let _rm = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn v1_passkey_bridge_never_forges_prf_and_v2_rejects_mismatched_prf() {
-        let host_v1 = MobileHostBridgeAdapter::new(
-            Arc::new(MockAuthBridge { token: None }),
-            None,
-            Some(Arc::new(MockPasskeyBridge)),
-            None,
-        );
+    fn passkey_bridge_rejects_disabled_or_mismatched_prf() {
         let rt = tokio::runtime::Runtime::new().expect("rt");
-        let v1_err = rt
-            .block_on(host_v1.passkey().expect("passkey").get_assertion_typed(
-                b"ch",
-                "lody.ai",
-                &[],
-            ))
-            .expect_err("V1 passkey must not forge PRF output");
-        assert_eq!(
-            v1_err.kind,
-            lody_ports::PortErrorKind::CapabilityUnavailable
-        );
-
-        let host_v2_bad = MobileHostBridgeAdapter::new(
+        let host_bad = MobileHostBridgeAdapter::new(
             Arc::new(MockAuthBridge { token: None }),
             None,
-            None,
-            Some(Arc::new(MockPasskeyBridgeV2 {
+            Some(Arc::new(MockPasskeyBridge {
                 reg: MobilePasskeyRegistrationOutcome {
                     credential_id: vec![1],
                     user_verified: true,
@@ -552,7 +374,7 @@ mod tests {
         );
         let disabled_err = rt
             .block_on(
-                host_v2_bad
+                host_bad
                     .passkey()
                     .expect("passkey")
                     .create_credential_typed(b"ch", "lody.ai", "u1"),
@@ -561,7 +383,7 @@ mod tests {
         assert_eq!(disabled_err.kind, lody_ports::PortErrorKind::Forbidden);
 
         let len_err = rt
-            .block_on(host_v2_bad.passkey().expect("passkey").get_assertion_typed(
+            .block_on(host_bad.passkey().expect("passkey").get_assertion_typed(
                 b"ch",
                 "lody.ai",
                 &[],
@@ -690,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn attached_lody_client_port_delegates_json_and_raw_doc_bytes() {
+    fn attached_lody_client_port_delegates_runtime_call() {
         let (event_tx, _) = tokio::sync::broadcast::channel(16);
         let (update_tx, _) = tokio::sync::broadcast::channel(16);
         let port = Arc::new(MockClientPort {
@@ -718,45 +540,9 @@ mod tests {
             .expect("start succeeds");
 
         let reply = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"session","action":"list","workspace_id":"ws-1","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("delegated execute_json succeeds");
+            .runtime_call("ping".to_string(), "{}".to_string())
+            .expect("delegated runtime_call succeeds");
         assert!(reply.contains(r#""handledByPort":true"#));
-
-        client
-            .verify_plaintext_workspace("ws-1".to_string())
-            .expect("pin plaintext");
-        let opened = client
-            .open_external_doc("ws-1".to_string(), "today-u1-2026-12-11".to_string())
-            .expect("open doc via port");
-        assert_eq!(opened.snapshot_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-
-        let raw_update = vec![0x01, 0xFE, 0x02, 0xFD];
-        client
-            .apply_external_doc_update(opened.handle_id.clone(), raw_update.clone())
-            .expect("apply update via port");
-        assert_eq!(
-            port.doc_bridge
-                .applied
-                .lock()
-                .expect("applied lock")
-                .as_slice(),
-            &[("today-u1-2026-12-11".to_string(), raw_update)]
-        );
-
-        client
-            .close_external_doc(opened.handle_id)
-            .expect("close doc via port");
-        assert_eq!(
-            port.doc_bridge
-                .closed
-                .lock()
-                .expect("closed lock")
-                .as_slice(),
-            &["today-u1-2026-12-11".to_string()]
-        );
 
         client.stop().expect("stop succeeds");
         assert!(*port.stopped.lock().expect("stopped lock"));
@@ -973,55 +759,44 @@ mod tests {
         mobile_client
             .verify_plaintext_workspace("ws-smoke".to_string())
             .expect("pin mobile stub");
-        let _pin_reply = mobile_client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"pin_security_mode","workspace_id":"ws-smoke","payload":{"mode":"plaintext"}}}"#
-                .to_string(),
-        )
-        .expect("pin runtime");
-        let _active_reply = mobile_client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"set_active","workspace_id":"ws-smoke","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("set active");
+        runtime
+            .pin_workspace_security_mode(
+                &WorkspaceId("ws-smoke".to_string()),
+                &lody_ports::WorkspaceSecurityMode::Plaintext,
+            )
+            .expect("pin runtime");
+        rt.block_on(runtime.set_active(Some(WorkspaceId("ws-smoke".to_string()))))
+            .expect("set active");
         let reply = mobile_client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"list_sessions","workspace_id":"ws-smoke","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("list sessions");
-        assert!(reply.contains("ws-smoke"));
+            .runtime_call(
+                "requestCatalog".to_string(),
+                r#"{"workspaceId":"ws-smoke"}"#.to_string(),
+            )
+            .expect("requestCatalog");
+        assert_eq!(reply, "{}");
+        let caps = mobile_client
+            .runtime_call(
+                "capabilities".to_string(),
+                r#"{"workspaceId":"ws-smoke"}"#.to_string(),
+            )
+            .expect("capabilities");
+        assert!(caps.contains("ws-smoke"));
 
-        let opened = mobile_client
-            .open_external_doc("ws-smoke".to_string(), "today-u1-2026-12-11".to_string())
-            .expect("open external doc via LodyClientRuntime");
-        assert_eq!(opened.snapshot_bytes, vec![0x00, 0xFF, 0x42]);
-
-        mobile_client
-            .apply_external_doc_update(opened.handle_id.clone(), vec![0x11, 0x22])
-            .expect("apply external doc update");
-        mobile_client
-            .close_external_doc(opened.handle_id)
-            .expect("close external doc");
         mobile_client.stop().expect("stop mobile client");
         server_task.abort();
     }
 
     #[test]
-    fn runtime_event_kind_bridges_to_v1_and_v2_mobile_event_listeners() {
+    fn runtime_event_kind_bridges_to_mobile_event_listener() {
         let dir = unique_temp_dir("runtime-event-bridge");
         let client =
             open_mobile_lody_client_production(production_test_config(&dir, Some("ws-ev-1")))
                 .expect("open production client");
-        let listener_v1 = Arc::new(MockEventListener::default());
-        struct ArcV1(Arc<MockEventListener>);
-        impl MobileEventListener for ArcV1 {
+        let listener = Arc::new(MockEventListener::default());
+        struct ArcListener(Arc<MockEventListener>);
+        impl MobileEventListener for ArcListener {
             fn on_client_event(&self, event: MobileClientEvent) {
                 self.0.on_client_event(event);
-            }
-            fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-                self.0.on_external_doc_update(update);
             }
         }
         client
@@ -1029,9 +804,9 @@ mod tests {
                 Box::new(MockAuthBridge { token: None }),
                 None,
                 None,
-                Box::new(ArcV1(Arc::clone(&listener_v1))),
+                Box::new(ArcListener(Arc::clone(&listener))),
             )
-            .expect("start v1");
+            .expect("start");
 
         let env = lody_mobile_projection::RuntimeEventEnvelope::for_topic(
             2,
@@ -1042,30 +817,11 @@ mod tests {
         );
         let event_json = env.to_json_string().expect("serialize envelope");
 
-        let v1_kind: MobileClientEventKind = ClientEventKind::Runtime {
+        let kind = MobileClientEventKind::from_core_event_kind(ClientEventKind::Runtime {
             event_json: event_json.clone(),
-        }
-        .into();
-        assert_eq!(
-            v1_kind,
-            MobileClientEventKind::Runtime {
-                event_json: event_json.clone()
-            }
-        );
-
-        let v2_kind = client_event_kind_to_v2(
-            ClientEventKind::Runtime {
-                event_json: event_json.clone(),
-            },
-            true,
-        )
-        .expect("v2 mapping must produce Runtime");
-        assert_eq!(
-            v2_kind,
-            MobileClientEventKindV2::Runtime {
-                event_json: event_json.clone()
-            }
-        );
+        })
+        .expect("mapping must produce Runtime");
+        assert_eq!(kind, MobileClientEventKind::Runtime { event_json });
 
         // Emit directly through attached LodyClientRuntime if downcastable or via ClientEventKind::Runtime forwarding.
         let port = client.require_client_port().expect("attached port");

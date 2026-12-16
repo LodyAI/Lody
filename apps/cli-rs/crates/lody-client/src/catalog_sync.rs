@@ -2,7 +2,8 @@ use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::port::ClientEventKind;
 use crate::rooms::{
-    DEFAULT_REMOTE_ID, json_from_wire_value, machine_flock_id, session_doc_id, workspace_flock_id,
+    DEFAULT_REMOTE_ID, PresenceRows, json_from_wire_value, machine_flock_id, session_doc_id,
+    workspace_flock_id,
 };
 use lody_mobile_projection::{
     Catalog, CatalogDeltaEmitter, CatalogLabels, FlockRow, MachinePresence, Project,
@@ -14,8 +15,8 @@ use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, EphemeralEntryWire, FlockEntry, FlockPageCursor, FlockReadBudget,
-    FlockScanQuery, FlockStateEntry, RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId,
+    ClientRequest, FlockEntry, FlockPageCursor, FlockReadBudget, FlockScanQuery, FlockStateEntry,
+    RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId,
 };
 use loro_repo_client::{FlockStateDelta, Namespace, Observed, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
@@ -153,17 +154,6 @@ fn apply_flock_snapshot_entries_into_map(
         rows.insert(canon, (key, val));
     }
     Ok(())
-}
-
-fn wire_entries_to_ephemeral_rows(entries: &[EphemeralEntryWire]) -> Vec<(String, Value)> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            serde_json::to_value(&entry.value)
-                .ok()
-                .map(|val| (entry.key.clone(), val))
-        })
-        .collect()
 }
 
 /// Snapshot of synced raw Meta/Workspace/Machine Flocks and presence needed
@@ -591,7 +581,7 @@ impl WorkspaceCatalogCoordinator {
             .ephemeral(RoomKey::meta(), "presence")
             .read()
             .await
-            .map(|entries| wire_entries_to_ephemeral_rows(&entries))
+            .map(|entries| PresenceRows::from_wire_entries(&entries))
             .unwrap_or_default();
 
         let now_ms = self.clock.now_epoch_ms().as_u64();
@@ -638,6 +628,24 @@ impl WorkspaceCatalogCoordinator {
 
     pub(crate) fn snapshot(&self) -> CatalogSyncSnapshot {
         self.data.lock().snapshot()
+    }
+
+    pub(crate) fn cached_session_title(&self, session_id: &str) -> Option<String> {
+        let doc_id = session_doc_id(&SessionId(session_id.to_string()));
+        let Ok(key) = canonical_flock_key(&[
+            Value::String("m".to_string()),
+            Value::String(doc_id),
+            Value::String("title".to_string()),
+        ]) else {
+            return None;
+        };
+        let data = self.data.lock();
+        data.meta_rows
+            .get(&key)
+            .and_then(|(_, val)| val.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
     }
 
     pub(crate) async fn ensure_snapshot(&self, pull_once: bool) -> PortResult<CatalogSyncSnapshot> {
