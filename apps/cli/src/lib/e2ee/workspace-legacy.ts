@@ -33,7 +33,10 @@ import { e2eeRpcResource } from '@lody/loro-streams-rpc/e2ee-resource';
 import { getLogger } from '../../utils/logger';
 import { encryptedMemberRequester, lazyExecutionJournal } from './agent-execution';
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '@lody/loro-streams-rpc/e2ee-native';
-import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
+import {
+  createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+} from '@lody/loro-streams-rpc';
 import {
   makeEncryptedRpcListener,
   makeEncryptedStreamsChannel,
@@ -99,6 +102,7 @@ import {
 } from '@lody/e2ee-core/services';
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
+import { readTimeoutEnv } from '../loro/timeout-utils';
 import {
   attachNativeEncryptedWorkspace,
   nativeLocalIdentities,
@@ -2032,6 +2036,10 @@ async function openWorkspaceOwned(
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       return createLoroStreamsJsonStreamClient({
         bucketId,
         getBaseUrl: provider.getGatewayBaseUrl,
@@ -2043,6 +2051,7 @@ async function openWorkspaceOwned(
           `${options.workspaceId}:e2ee-rpc:${opened.signingPublicKey}`,
           createPresenceWebSocketAuthLegacy(authCallback)
         ),
+        timeout: { connectTimeoutMs: rpcConnectTimeoutMs },
         ...(signal
           ? {
               fetchImpl: (url: string, init?: RequestInit) => {

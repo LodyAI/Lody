@@ -81,6 +81,7 @@ import {
   type WsAppendFrame,
 } from '@loro-dev/streams-client';
 import {
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LoroStreamsGatewayError,
   LoroStreamsLiveModePolicy,
@@ -3347,6 +3348,188 @@ describe('createLoroStreamsJsonStreamClient', () => {
       useRealStreamsClient = false;
       await sub.leave().catch(() => {});
       lease.release();
+    }
+  });
+
+  it.each([
+    ['omitted timeout', undefined],
+    ['explicit undefined connectTimeoutMs', { connectTimeoutMs: undefined }],
+  ] as const)(
+    'defaults stalled JSON appends to 30s when created with %s',
+    async (_label, timeout) => {
+      vi.useFakeTimers();
+      useRealStreamsClient = true;
+      const stalledFetch = vi.fn(
+        (_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) return;
+            const onAbort = () => {
+              reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+      );
+
+      try {
+        const client = createLoroStreamsJsonStreamClient({
+          bucketId: 'bucket-1',
+          getToken: async () => 'token-1',
+          baseUrl: 'https://streams.example.com',
+          fetchImpl: stalledFetch as unknown as typeof fetch,
+          ...(timeout ? { timeout } : {}),
+        });
+
+        let settled = false;
+        const appendResult = client
+          .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-1' })
+          .then(
+            () => {
+              settled = true;
+              return undefined;
+            },
+            (error: unknown) => {
+              settled = true;
+              return error;
+            }
+          );
+
+        await vi.advanceTimersByTimeAsync(DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS - 1);
+        expect(stalledFetch).toHaveBeenCalledTimes(1);
+        expect(settled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        const error = await appendResult;
+        expect(settled).toBe(true);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('code=timeout, phase=upload');
+        expect((error as Error).message).toContain(
+          `exceeded ${DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS}ms`
+        );
+      } finally {
+        useRealStreamsClient = false;
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('defaults stalled stream ensure requests to 30s and honors explicit timeout overrides', async () => {
+    vi.useFakeTimers();
+    useRealStreamsClient = true;
+    const createStalledFetch = () =>
+      vi.fn(
+        (_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) return;
+            const onAbort = () => {
+              reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+      );
+
+    try {
+      const defaultClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+      });
+
+      let ensureSettled = false;
+      const ensureResult = defaultClient.ensureJsonStream('workspace-1:rpc:req:machine-1').then(
+        () => {
+          ensureSettled = true;
+          return undefined;
+        },
+        (error: unknown) => {
+          ensureSettled = true;
+          return error;
+        }
+      );
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS - 1);
+      expect(ensureSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const ensureError = await ensureResult;
+      expect(ensureError).toBeInstanceOf(Error);
+      expect((ensureError as Error).message).toContain('code=timeout, phase=connect');
+      expect((ensureError as Error).message).toContain(
+        `exceeded ${DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS}ms`
+      );
+
+      const shortConnectClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+        timeout: { connectTimeoutMs: 5_000 },
+      });
+
+      let shortSettled = false;
+      const shortAppendResult = shortConnectClient
+        .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-short' })
+        .then(
+          () => {
+            shortSettled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            shortSettled = true;
+            return error;
+          }
+        );
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(shortSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const shortError = await shortAppendResult;
+      expect(shortError).toBeInstanceOf(Error);
+      expect((shortError as Error).message).toContain('exceeded 5000ms');
+
+      const uploadOverrideClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+        timeout: { connectTimeoutMs: 5_000, uploadTimeoutMs: 12_000 },
+      });
+
+      let overrideSettled = false;
+      const overrideAppendResult = uploadOverrideClient
+        .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-override' })
+        .then(
+          () => {
+            overrideSettled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            overrideSettled = true;
+            return error;
+          }
+        );
+
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(overrideSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const overrideError = await overrideAppendResult;
+      expect(overrideError).toBeInstanceOf(Error);
+      expect((overrideError as Error).message).toContain('exceeded 12000ms');
+    } finally {
+      useRealStreamsClient = false;
+      vi.useRealTimers();
     }
   });
 });

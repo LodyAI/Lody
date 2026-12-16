@@ -66,7 +66,8 @@ only bound the sender's issued-to-expiry interval; they do not compare device cl
 
 ## Request deadlines
 
-JSON appends keep a 10-second upload deadline by default. A configured
+Machine RPC streams default to a 30-second connect and JSON append upload
+deadline (`DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS`). A configured
 `timeout.connectTimeoutMs` also applies to appends unless
 `timeout.uploadTimeoutMs` overrides it. The SDK's longer bulk-document upload
 default does not change Machine RPC request deadlines.
