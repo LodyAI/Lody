@@ -29,7 +29,10 @@ import {
   DESKTOP_FOREGROUND_IDLE_MS,
   startDesktopForegroundPublisher,
 } from '../src/lib/desktop-foreground-presence';
-import type { EphemeralRoomAuthCallback } from '../src/providers/ephemeral-room-transport';
+import type {
+  EphemeralRoomAuthCallback,
+  EphemeralRoomStoreEvent,
+} from '../src/providers/ephemeral-room-transport';
 import {
   resolveSessionDetailPresenceState,
   type SessionDetailPresenceState,
@@ -54,14 +57,14 @@ describe('workspace-presence-transport', () => {
 
   class FakePresenceStore implements PresenceStoreLike {
     private states: Record<string, unknown> = {};
-    private readonly listeners = new Set<() => void>();
+    private readonly listeners = new Set<(event?: EphemeralRoomStoreEvent) => void>();
     readonly destroy = vi.fn();
 
     getAllStates(): Record<string, unknown> {
       return this.states;
     }
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (event?: EphemeralRoomStoreEvent) => void): () => void {
       this.listeners.add(listener);
       return () => {
         this.listeners.delete(listener);
@@ -69,9 +72,16 @@ describe('workspace-presence-transport', () => {
     }
 
     set(key: string, value: unknown): void {
+      const existed = key in this.states;
       this.states = { ...this.states, [key]: value };
+      const event: EphemeralRoomStoreEvent = {
+        by: 'local',
+        added: existed ? [] : [key],
+        updated: existed ? [key] : [],
+        removed: [],
+      };
       for (const listener of this.listeners) {
-        listener();
+        listener(event);
       }
     }
 
@@ -80,15 +90,38 @@ describe('workspace-presence-transport', () => {
       const next = { ...this.states };
       delete next[key];
       this.states = next;
+      const event: EphemeralRoomStoreEvent = {
+        by: 'local',
+        added: [],
+        updated: [],
+        removed: [key],
+      };
       for (const listener of this.listeners) {
-        listener();
+        listener(event);
       }
     }
 
     setStates(states: Record<string, unknown>): void {
+      const previous = this.states;
+      const added: string[] = [];
+      const updated: string[] = [];
+      const removed: string[] = [];
+      for (const key of Object.keys(states)) {
+        if (key in previous) updated.push(key);
+        else added.push(key);
+      }
+      for (const key of Object.keys(previous)) {
+        if (!(key in states)) removed.push(key);
+      }
       this.states = states;
+      const event: EphemeralRoomStoreEvent = {
+        by: 'import',
+        added,
+        updated,
+        removed,
+      };
       for (const listener of this.listeners) {
-        listener();
+        listener(event);
       }
     }
   }
@@ -691,6 +724,91 @@ describe('workspace-presence-transport', () => {
         }
       });
     });
+
+    describe('shouldRestartOnExternalWake remote freshness', () => {
+      it('ignores local viewing/foreground heartbeats, self-echo imports, and TTL expiry while tracking real remote imports and restarts', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(100_000);
+        const stores: EphemeralStore[] = [];
+        const transports: FakePresenceTransport[] = [];
+        const peer = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        let latestSnapshot: LodyPresenceStateMap = {};
+        const presence = new WorkspacePresenceTransport({
+          workspaceId: 'workspace-1' as WorkspaceId,
+          createStore: () => {
+            const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+            stores.push(store);
+            return store;
+          },
+          createTransport: () => {
+            const transport = new FakePresenceTransport();
+            transports.push(transport);
+            return transport;
+          },
+          onSnapshot: (states) => {
+            latestSnapshot = states;
+          },
+        });
+        const remoteKey = getLodySessionPresenceKey(
+          'session-remote' as SessionId,
+          'instance-remote' as LodyPresenceInstanceId
+        );
+        const writeRemoteSession = (updatedAt: number) => {
+          peer.set(remoteKey, {
+            kind: 'session',
+            sessionId: 'session-remote',
+            machineId: 'machine-remote',
+            instanceId: 'instance-remote',
+            status: SessionStatusFactory.initializing(),
+            updatedAt,
+          });
+          stores.at(-1)!.apply(peer.encode(remoteKey));
+        };
+
+        try {
+          presence.start({ baseUrl: 'https://streams.example.test', auth: async () => 'token' });
+          await transports[0]!.joinStarted.promise;
+          writeRemoteSession(100_000);
+          transports[0]!.emitStatus('joined');
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+          expect(latestSnapshot[remoteKey]).toBeDefined();
+
+          presence.publishSessionViewing({
+            sessionId: 'session-1' as SessionId,
+            userId: 'user-1',
+          });
+          presence.publishDesktopForeground('user-1');
+
+          vi.advanceTimersByTime(LODY_PRESENCE_HEARTBEAT_MS);
+          stores[0]!.apply(stores[0]!.encodeAll());
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+
+          vi.advanceTimersByTime(LODY_PRESENCE_HEARTBEAT_MS);
+          stores[0]!.apply(stores[0]!.encodeAll());
+          expect(presence.getSyncState()).toBe('synced');
+          expect(presence.shouldRestartOnExternalWake()).toBe(true);
+
+          vi.advanceTimersByTime(LODY_PRESENCE_TTL_MS);
+          expect(latestSnapshot[remoteKey]).toBeUndefined();
+          expect(presence.shouldRestartOnExternalWake()).toBe(true);
+
+          writeRemoteSession(Date.now());
+          expect(latestSnapshot[remoteKey]).toBeDefined();
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+
+          transports[0]!.emitStatus('reconnecting');
+          await vi.advanceTimersByTimeAsync(20_000);
+          expect(transports).toHaveLength(2);
+          expect(presence.shouldRestartOnExternalWake()).toBe(true);
+          transports[1]!.emitStatus('joined');
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+        } finally {
+          await presence.stop();
+          peer.destroy();
+          vi.useRealTimers();
+        }
+      });
+    });
   });
 });
 
@@ -1038,6 +1156,198 @@ describe('session-viewing-presence-bridge', () => {
         } finally {
           await transport.close();
           store.destroy();
+        }
+      }
+    );
+
+    it.each([
+      {
+        name: 'keepalive-only SSE with local viewing and foreground heartbeats',
+        mode: 'keepalive',
+        localHeartbeats: true,
+      },
+      {
+        name: 'keepalive-only SSE without local heartbeats',
+        mode: 'keepalive',
+        localHeartbeats: false,
+      },
+      {
+        name: 'silent SSE with local heartbeats recovers via inactivity reconnect',
+        mode: 'silent',
+        localHeartbeats: true,
+      },
+      {
+        name: 'healthy remote heartbeats with local heartbeats stay fresh',
+        mode: 'healthy',
+        localHeartbeats: true,
+      },
+    ] as const)(
+      'handles external-wake freshness over production SSE: $name',
+      async ({ mode, localHeartbeats }) => {
+        vi.useFakeTimers({
+          toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+        });
+        vi.setSystemTime(1_000_000);
+        const serverStore = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        const encoder = new TextEncoder();
+        const remoteKey = getLodySessionPresenceKey(
+          '01020304-1111-4222-8333-010203040599' as SessionId,
+          '01020304-1111-4222-8333-010203040588' as LodyPresenceInstanceId
+        );
+        const publishRemote = () => {
+          serverStore.set(remoteKey, {
+            kind: 'session',
+            sessionId: '01020304-1111-4222-8333-010203040599',
+            machineId: '01020304-1111-4222-8333-010203040577',
+            instanceId: '01020304-1111-4222-8333-010203040588',
+            status: SessionStatusFactory.initializing(),
+            updatedAt: Date.now(),
+          });
+          return serverStore.encode(remoteKey);
+        };
+        const toBase64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+
+        let getCount = 0;
+        let postCount = 0;
+        let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let firstConnectionController: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+        let remoteHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+        publishRemote();
+        vi.stubGlobal('fetch', async (_input: unknown, init?: RequestInit) => {
+          if (init?.method === 'POST') {
+            postCount += 1;
+            return new Response(null, { status: 204 });
+          }
+          getCount += 1;
+          const connectionNumber = getCount;
+          const initialPayload = toBase64(serverStore.encodeAll());
+          let detachAbort = () => {};
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                activeController = controller;
+                if (connectionNumber === 1) firstConnectionController = controller;
+                controller.enqueue(encoder.encode(`event: bootstrap\ndata: ${initialPayload}\n\n`));
+                const onAbort = () => {
+                  if (activeController === controller) activeController = null;
+                  if (firstConnectionController === controller) firstConnectionController = null;
+                  controller.close();
+                };
+                init?.signal?.addEventListener('abort', onAbort, { once: true });
+                detachAbort = () => init?.signal?.removeEventListener('abort', onAbort);
+              },
+              cancel() {
+                detachAbort();
+              },
+            }),
+            {
+              headers: {
+                'Content-Type': 'text/event-stream',
+                'Stream-SSE-Data-Encoding': 'base64',
+              },
+            }
+          );
+        });
+
+        let latestSnapshot: LodyPresenceStateMap = {};
+        const presence = new WorkspacePresenceTransport({
+          workspaceId: 'workspace-test' as WorkspaceId,
+          presenceShardId: 7,
+          onSnapshot: (states) => {
+            latestSnapshot = states;
+          },
+        });
+        const startArgs = {
+          baseUrl: 'https://streams.example.com',
+          auth: async () => 'test-token',
+        };
+        const waitForSynced = () => {
+          const done = Promise.withResolvers<void>();
+          const unsubscribe = presence.subscribeSyncState((state) => {
+            if (state === 'synced') done.resolve();
+          });
+          return done.promise.finally(() => unsubscribe());
+        };
+
+        try {
+          const joined = waitForSynced();
+          presence.start(startArgs);
+          await joined;
+          expect(latestSnapshot[remoteKey]).toBeDefined();
+          expect(presence.shouldRestartOnExternalWake()).toBe(false);
+
+          if (localHeartbeats) {
+            presence.publishSessionViewing({
+              sessionId: '01020304-1111-4222-8333-010203040501' as SessionId,
+              userId: 'user-1',
+            });
+            presence.publishDesktopForeground('user-1');
+          }
+
+          if (mode === 'keepalive') {
+            keepaliveTimer = setInterval(() => {
+              firstConnectionController?.enqueue(encoder.encode(': ping\n\n'));
+            }, 20_000);
+          }
+
+          remoteHeartbeatTimer = setInterval(() => {
+            const delta = publishRemote();
+            if (mode === 'healthy') {
+              activeController?.enqueue(
+                encoder.encode(`event: data\ndata: ${toBase64(delta)}\n\n`)
+              );
+            }
+          }, LODY_PRESENCE_HEARTBEAT_MS);
+
+          const flushMacrotasks = async () => {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          };
+          const advance = async (totalMs: number) => {
+            await flushMacrotasks();
+            const stepMs = 1_000;
+            for (let elapsed = 0; elapsed < totalMs; elapsed += stepMs) {
+              await vi.advanceTimersByTimeAsync(Math.min(stepMs, totalMs - elapsed));
+              await flushMacrotasks();
+            }
+          };
+
+          if (mode === 'silent') {
+            await advance(60_000);
+            expect(getCount).toBeGreaterThanOrEqual(2);
+            expect(postCount).toBeGreaterThan(0);
+            expect(latestSnapshot[remoteKey]).toBeDefined();
+          } else if (mode === 'healthy') {
+            await advance(LODY_PRESENCE_HEARTBEAT_MS * 5);
+            expect(getCount).toBe(1);
+            expect(postCount).toBeGreaterThanOrEqual(4);
+            expect(presence.getSyncState()).toBe('synced');
+            expect(presence.shouldRestartOnExternalWake()).toBe(false);
+            expect(latestSnapshot[remoteKey]).toBeDefined();
+          } else {
+            await advance(LODY_PRESENCE_HEARTBEAT_MS * 4);
+            expect(getCount).toBe(1);
+            if (localHeartbeats) expect(postCount).toBeGreaterThanOrEqual(4);
+            else expect(postCount).toBe(0);
+            expect(presence.getSyncState()).toBe('synced');
+            expect(presence.needsReconnect()).toBe(false);
+            expect(presence.shouldRestartOnExternalWake()).toBe(true);
+
+            await presence.stop({ retainSnapshot: true });
+            const rejoined = waitForSynced();
+            presence.start(startArgs);
+            await rejoined;
+            expect(getCount).toBe(2);
+            expect(presence.shouldRestartOnExternalWake()).toBe(false);
+            expect(latestSnapshot[remoteKey]).toBeDefined();
+          }
+        } finally {
+          if (keepaliveTimer) clearInterval(keepaliveTimer);
+          if (remoteHeartbeatTimer) clearInterval(remoteHeartbeatTimer);
+          await presence.stop();
+          serverStore.destroy();
         }
       }
     );

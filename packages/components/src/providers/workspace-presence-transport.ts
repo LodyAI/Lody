@@ -22,6 +22,7 @@ import {
   type EphemeralRoomAuthCallback,
   type EphemeralRoomBaseOptions,
   type EphemeralRoomStartArgs,
+  type EphemeralRoomStoreEvent,
   type EphemeralRoomStoreLike,
   type EphemeralRoomTransportLike,
 } from './ephemeral-room-transport';
@@ -83,7 +84,7 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
 > {
   protected readonly warnPrefix = 'createWorkspaceRuntime';
   protected readonly roomLabel = 'presence room';
-  private lastSnapshotAtMs: number | null = null;
+  private lastRemoteActivityAtMs: number | null = null;
   private readonly viewingInstanceId = createViewingInstanceId();
   private viewing: { sessionId: SessionId; userId: string; since: number } | null = null;
   private desktopForegroundUserId: string | null = null;
@@ -127,6 +128,7 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
 
   override start(args: EphemeralRoomStartArgs): void {
     this.replacingStore = true;
+    this.lastRemoteActivityAtMs = null;
     this.awaitingJoinedSnapshot = this.consumersHoldSnapshot;
     try {
       super.start(args);
@@ -174,8 +176,8 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
     const syncState = this.getSyncState();
     if (syncState === 'idle') return false;
     if (syncState !== 'synced') return true;
-    if (this.lastSnapshotAtMs === null) return true;
-    return nowMs - this.lastSnapshotAtMs >= LODY_PRESENCE_HEARTBEAT_MS * 2;
+    if (this.lastRemoteActivityAtMs === null) return true;
+    return nowMs - this.lastRemoteActivityAtMs >= LODY_PRESENCE_HEARTBEAT_MS * 2;
   }
 
   /**
@@ -278,13 +280,19 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
     return super.stop();
   }
 
-  protected onStoreChange(store: PresenceStoreLike): void {
+  private deliverSnapshot(store: PresenceStoreLike): void {
     if (this.awaitingJoinedSnapshot) return;
-    this.lastSnapshotAtMs = Date.now();
     this.consumersHoldSnapshot = true;
     this.options.onSnapshot?.(
       parseLodyPresenceStates(store.getAllStates(), { minimal: this.options.minimal })
     );
+  }
+
+  protected onStoreChange(store: PresenceStoreLike, event?: EphemeralRoomStoreEvent): void {
+    if (isRemoteStoreMutation(event)) {
+      this.lastRemoteActivityAtMs = Date.now();
+    }
+    this.deliverSnapshot(store);
   }
 
   protected override onRoomStarted(store: PresenceStoreLike): void {
@@ -292,14 +300,15 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
     // Fresh store per start: re-assert local state and restart its heartbeat.
     this.writeLocalEntries();
     this.startHeartbeat();
-    this.onStoreChange(store);
+    this.deliverSnapshot(store);
   }
 
   protected override onJoined(store: PresenceStoreLike): void {
     // Local writes may have raced the join; re-assert once the room is live.
     this.writeLocalEntries();
+    this.lastRemoteActivityAtMs = Date.now();
     this.awaitingJoinedSnapshot = false;
-    super.onJoined(store);
+    this.deliverSnapshot(store);
   }
 
   protected override onBeforeTeardown(): void {
@@ -317,7 +326,7 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
   }
 
   protected override onBeforeStop(): void {
-    this.lastSnapshotAtMs = null;
+    this.lastRemoteActivityAtMs = null;
     this.awaitingJoinedSnapshot = true;
     if (!this.retainSnapshotOnStop) {
       this.consumersHoldSnapshot = false;
@@ -429,6 +438,13 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
       },
     };
   }
+}
+
+function isRemoteStoreMutation(event?: EphemeralRoomStoreEvent): boolean {
+  return (
+    event?.by === 'import' &&
+    (event.added.length > 0 || event.updated.length > 0 || event.removed.length > 0)
+  );
 }
 
 function createViewingInstanceId(): LodyPresenceInstanceId {
