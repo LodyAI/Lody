@@ -37,7 +37,7 @@ import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
 import { ConnectorPluginRegistry, createDefaultConnectorRegistry } from './registry';
 import { InMemoryConnectorSecretStore } from './secret-store';
 import { BotTriggerService } from './service';
-import type { ConnectorInput, ConnectorPluginRuntime } from './types';
+import type { ConnectorInput, ConnectorOutboundRichCard, ConnectorPluginRuntime } from './types';
 
 function createTriggerHarness(options?: {
   registry?: ConnectorPluginRegistry;
@@ -3474,7 +3474,12 @@ describe('BotTriggerService & pluggable connectors', () => {
     } as unknown as LoroDocumentManager;
 
     let emitFromFeishu: ((input: ConnectorInput) => Promise<void>) | null = null;
-    const sentMessages: Array<{ chatId: string; text: string; idempotencyKey?: string }> = [];
+    const sentMessages: Array<{
+      chatId: string;
+      text: string;
+      card?: ConnectorOutboundRichCard;
+      idempotencyKey?: string;
+    }> = [];
     const sentReplies: Array<{ messageId: string; text: string }> = [];
     const enqueuedSessions: SessionId[] = [];
 
@@ -3506,6 +3511,7 @@ describe('BotTriggerService & pluggable connectors', () => {
               sentMessages.push({
                 chatId: msg.chatId,
                 text: msg.text,
+                ...(msg.card ? { card: msg.card } : {}),
                 ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
               });
               return { messageId: `om_proactive_${sentMessages.length}` };
@@ -3710,14 +3716,22 @@ describe('BotTriggerService & pluggable connectors', () => {
       outcomeKind: 'succeeded',
     });
 
-    // Both the Feishu group and owner DM received the organized conclusion + clickable GitHub Issue link!
+    // Both the Feishu group and owner DM received the organized conclusion + clickable GitHub Issue card!
     expect(sentMessages).toHaveLength(2);
     expect(sentMessages[0]!.chatId).toBe('oc_eng_alerts');
     expect(sentMessages[0]!.text).toContain('【GitHub · acme/app】');
     expect(sentMessages[0]!.text).toContain('Safari 18 登录跳转触发 TypeError');
     expect(sentMessages[0]!.text).toContain('https://github.com/acme/app/issues/42');
+    expect(sentMessages[0]!.card).toEqual({
+      title: 'GitHub · acme/app',
+      tone: 'info',
+      markdown: '高优先级 Bug：Safari 18 登录跳转触发 TypeError，建议立即排查。',
+      links: [{ label: '查看 acme/app#42', url: 'https://github.com/acme/app/issues/42' }],
+      footer: 'Lody Bot · GitHub',
+    });
     expect(sentMessages[1]!.chatId).toBe('oc_dm_owner');
     expect(sentMessages[1]!.text).toBe(sentMessages[0]!.text);
+    expect(sentMessages[1]!.card).toEqual(sentMessages[0]!.card);
 
     // Idempotent retry does not double-send.
     const dupRes = await service.getConnectionRuntime().deliverProactiveMessage({

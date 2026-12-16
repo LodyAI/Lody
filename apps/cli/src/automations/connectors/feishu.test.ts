@@ -1,9 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
+  buildFeishuCardJson2Payloads,
   extractFeishuReadableMessageText,
   FeishuApiClient,
   FeishuWsClient,
+  hasFeishuMarkdownFormatting,
+  splitFeishuMarkdownChunks,
   splitFeishuTextChunks,
   type FeishuWsSocketLike,
 } from './feishu-client';
@@ -706,5 +709,178 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       })
     ).toBe('[原消息已撤回]');
     now += 10 * 60_000;
+  });
+
+  it('renders Markdown replies and rich cards as Feishu Card JSON 2.0 with safe fallback and quote round-trip', async () => {
+    const sentRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let rejectNextInteractiveWithCode: number | null = null;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return new Response(
+          JSON.stringify({ code: 0, tenant_access_token: 't-rich-card', expire: 7200 }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/open-apis/im/v1/messages')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentRequests.push({ url, body });
+        if (body.msg_type === 'interactive' && rejectNextInteractiveWithCode !== null) {
+          const code = rejectNextInteractiveWithCode;
+          rejectNextInteractiveWithCode = null;
+          return new Response(JSON.stringify({ code, msg: `simulated error ${code}` }), {
+            status: 400,
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: 0, data: { message_id: `om_card_${sentRequests.length}` } }),
+          { status: 200 }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const api = new FeishuApiClient({
+      appId: 'cli_card_test',
+      appSecret: 'secret-card',
+      fetchImpl,
+      now: () => 1_700_000_000_000,
+    });
+
+    // 1. Plain short text stays lightweight `msg_type: "text"`.
+    expect(hasFeishuMarkdownFormatting('已收到，正在处理 PR #42。')).toBe(false);
+    await api.replyMessage({
+      messageId: 'om_in_plain',
+      text: '已收到，正在处理 PR #42。',
+      idempotencyKey: 'plain-1',
+    });
+    expect(sentRequests[0]?.body.msg_type).toBe('text');
+
+    // 2. Markdown chat reply automatically renders as headerless Card JSON 2.0.
+    const mdReply = [
+      '## 排查结论',
+      '- 根因：`Safari 18` 回调丢失 `state` 参数',
+      '- 详情见 [PR #42](https://github.com/acme/app/pull/42)',
+      '```ts',
+      'export const ok = true;',
+      '```',
+    ].join('\n');
+    expect(hasFeishuMarkdownFormatting(mdReply)).toBe(true);
+    await api.replyMessage({
+      messageId: 'om_in_md',
+      text: mdReply,
+      replyInThread: true,
+      idempotencyKey: 'md-1',
+    });
+    expect(sentRequests[1]?.body.msg_type).toBe('interactive');
+    expect(sentRequests[1]?.body.reply_in_thread).toBe(true);
+    const mdCard = JSON.parse(String(sentRequests[1]?.body.content)) as Record<string, unknown>;
+    expect(mdCard.schema).toBe('2.0');
+    expect(mdCard.header).toBeUndefined();
+    expect((mdCard.config as { summary?: { content?: string } }).summary?.content).toContain(
+      '排查结论'
+    );
+    expect((mdCard.body as { elements: Array<Record<string, unknown>> }).elements).toEqual([
+      { tag: 'markdown', content: mdReply },
+    ]);
+
+    // 3. Explicit rich card (e.g. GitHub Trigger notification) renders header, links (<=3 buttons + overflow), and footer.
+    await api.sendMessage({
+      chatId: 'oc_eng_alerts',
+      text: 'fallback plain text',
+      card: {
+        title: 'GitHub · acme/app',
+        subtitle: 'CI 构建失败',
+        tone: 'danger',
+        markdown: '**Workflow `test` failed** on `main`.',
+        links: [
+          { label: '查看 Run #1', url: 'https://github.com/acme/app/actions/runs/1' },
+          { label: '查看 Run #2', url: 'https://github.com/acme/app/actions/runs/2' },
+          { label: '查看 Run #3', url: 'https://github.com/acme/app/actions/runs/3' },
+          { label: '查看 Run #4', url: 'https://github.com/acme/app/actions/runs/4' },
+          { label: 'Bad JS URL', url: 'javascript:alert(1)' },
+        ],
+        footer: 'Lody Bot · GitHub · 4 条动态',
+      },
+      idempotencyKey: 'card-trigger-1',
+    });
+    expect(sentRequests[2]?.body.msg_type).toBe('interactive');
+    const triggerCard = JSON.parse(String(sentRequests[2]?.body.content)) as Record<
+      string,
+      unknown
+    >;
+    expect(triggerCard.schema).toBe('2.0');
+    expect(triggerCard.header).toEqual({
+      title: { tag: 'plain_text', content: 'GitHub · acme/app' },
+      subtitle: { tag: 'plain_text', content: 'CI 构建失败' },
+      template: 'red',
+    });
+    const elements = (triggerCard.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements[0]).toEqual({
+      tag: 'markdown',
+      content: '**Workflow `test` failed** on `main`.',
+    });
+    expect(elements[1]).toEqual({ tag: 'hr' });
+    expect(elements.filter((el) => el.tag === 'button')).toHaveLength(3);
+    expect(elements[2]).toMatchObject({
+      tag: 'button',
+      type: 'primary',
+      behaviors: [{ type: 'open_url', default_url: 'https://github.com/acme/app/actions/runs/1' }],
+    });
+    expect(elements[5]).toEqual({
+      tag: 'markdown',
+      text_size: 'notation',
+      content: '[查看 Run #4](https://github.com/acme/app/actions/runs/4)',
+    });
+    expect(elements[6]).toEqual({
+      tag: 'markdown',
+      text_size: 'notation',
+      content: 'Lody Bot · GitHub · 4 条动态',
+    });
+
+    // 4. Quoting our own Card JSON 2.0 message back into Lody extracts header + subtitle + markdown cleanly.
+    expect(
+      extractFeishuReadableMessageText({
+        messageType: 'interactive',
+        rawContent: JSON.stringify(triggerCard),
+      })
+    ).toContain('GitHub · acme/app\nCI 构建失败\n**Workflow `test` failed** on `main`.');
+
+    // 5. Recoverable card validation error (e.g. 230099) falls back automatically to plain text with fallback uuid.
+    rejectNextInteractiveWithCode = 230099;
+    const beforeFallbackCount = sentRequests.length;
+    await api.sendMessage({
+      chatId: 'oc_eng_alerts',
+      text: '**Bold fallback text**',
+      idempotencyKey: 'fallback-case',
+    });
+    expect(sentRequests.slice(beforeFallbackCount).map((r) => r.body.msg_type)).toEqual([
+      'interactive',
+      'text',
+    ]);
+    expect(sentRequests[beforeFallbackCount + 1]?.body.uuid).toBe('fallback-case:text');
+
+    // 6. Non-recoverable errors (e.g. 230011 reply target withdrawn) propagate without retrying as text.
+    rejectNextInteractiveWithCode = 230011;
+    const beforeNonRecoverableCount = sentRequests.length;
+    await expect(
+      api.replyMessage({
+        messageId: 'om_deleted',
+        text: '**Should not retry on deleted message**',
+        idempotencyKey: 'deleted-case',
+      })
+    ).rejects.toThrow(/code=230011/);
+    expect(sentRequests.slice(beforeNonRecoverableCount)).toHaveLength(1);
+
+    // 7. Code-fence-aware chunking keeps fenced code blocks closed and reopened cleanly across split cards.
+    const fenced = `\`\`\`ts\n${'const line = 1234567890;\n'.repeat(20)}\`\`\``;
+    const mdChunks = splitFeishuMarkdownChunks(fenced, 140, 400);
+    expect(mdChunks.length).toBeGreaterThan(1);
+    for (const chunk of mdChunks) {
+      expect(chunk.startsWith('```ts\n')).toBe(true);
+      expect(chunk.endsWith('\n```')).toBe(true);
+    }
+    expect(buildFeishuCardJson2Payloads({ markdown: '   ' })).toEqual([]);
   });
 });

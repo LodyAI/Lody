@@ -67,6 +67,27 @@ export type ConnectorInput =
       readonly message: ExternalConversationMessage;
     };
 
+export type ConnectorOutboundCardTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+
+export interface ConnectorOutboundLink {
+  readonly label: string;
+  readonly url: string;
+}
+
+/**
+ * Provider-neutral rich/Markdown outbound card specification.
+ * IM providers that support cards (e.g. Feishu Card JSON 2.0) render it natively;
+ * simpler providers ignore `card` and deliver `text`.
+ */
+export interface ConnectorOutboundRichCard {
+  readonly title?: string;
+  readonly subtitle?: string;
+  readonly tone?: ConnectorOutboundCardTone;
+  readonly markdown: string;
+  readonly links?: readonly ConnectorOutboundLink[];
+  readonly footer?: string;
+}
+
 /**
  * Reusable outbound reply transport exposed by bidirectional IM Connector Connections
  * (Feishu, Slack, Telegram, Discord, etc.).
@@ -75,11 +96,13 @@ export interface ConnectorMessenger {
   sendMessage(args: {
     chatId: string;
     text: string;
+    card?: ConnectorOutboundRichCard;
     idempotencyKey?: string;
   }): Promise<{ messageId?: string }>;
   replyMessage(args: {
     messageId: string;
     text: string;
+    card?: ConnectorOutboundRichCard;
     replyInThread?: boolean;
     idempotencyKey?: string;
   }): Promise<{ messageId?: string }>;

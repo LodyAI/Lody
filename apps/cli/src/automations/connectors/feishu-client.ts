@@ -15,6 +15,7 @@ import {
   Pbbp2MessageType,
   type Pbbp2Frame,
 } from './feishu-proto';
+import type { ConnectorOutboundCardTone, ConnectorOutboundRichCard } from './types';
 
 export type FeishuDomain = 'feishu' | 'lark';
 
@@ -25,6 +26,9 @@ export function resolveFeishuApiBaseUrl(domain: FeishuDomain): string {
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const FEISHU_MAX_TEXT_CHUNK_CHARS = 3_500;
+const FEISHU_MAX_CARD_MARKDOWN_CHARS = 8_000;
+const FEISHU_MAX_CARD_MARKDOWN_BYTES = 20_000;
+const FEISHU_CARD_MAX_BUTTONS = 3;
 const FEISHU_UUID_MAX_CHARS = 48;
 const MESSAGE_CACHE_TTL_MS = 5 * 60_000;
 const MESSAGE_CACHE_MAX_ENTRIES = 128;
@@ -36,7 +40,47 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_PING_TIMEOUT_MS = 30_000;
 
 const TOKEN_EXPIRED_ERROR_CODES = new Set([99991661, 99991663, 99991664]);
+const NON_FALLBACK_FEISHU_ERROR_CODES = new Set([
+  99991661, 99991663, 99991664, 99991668, 99991672, 99991401, 230002, 230006, 230011, 230013,
+  230027,
+]);
 const WS_RETRYABLE_ERROR_CODES = new Set([1, 1000040343]);
+
+const FEISHU_CARD_TEMPLATE_BY_TONE: Record<ConnectorOutboundCardTone, string> = {
+  neutral: 'wathet',
+  info: 'blue',
+  success: 'green',
+  warning: 'orange',
+  danger: 'red',
+};
+
+export class FeishuApiError extends Error {
+  readonly httpStatus: number;
+  readonly apiCode?: number;
+
+  constructor(message: string, httpStatus: number, apiCode?: number) {
+    super(message);
+    this.name = 'FeishuApiError';
+    this.httpStatus = httpStatus;
+    this.apiCode = apiCode;
+  }
+}
+
+function shouldFallbackCardToText(error: unknown): boolean {
+  if (!(error instanceof FeishuApiError)) return false;
+  if (
+    error.httpStatus === 401 ||
+    error.httpStatus === 403 ||
+    error.httpStatus === 429 ||
+    error.httpStatus >= 500
+  ) {
+    return false;
+  }
+  if (error.apiCode !== undefined && NON_FALLBACK_FEISHU_ERROR_CODES.has(error.apiCode)) {
+    return false;
+  }
+  return true;
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
@@ -81,6 +125,288 @@ export function splitFeishuTextChunks(
     chunks.push(remaining);
   }
   return chunks;
+}
+
+export function hasFeishuMarkdownFormatting(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    /```[\s\S]*?```/.test(trimmed) ||
+    /(^|\n)\s{0,3}#{1,6}\s+\S/.test(trimmed) ||
+    /\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/.test(trimmed) ||
+    /\*\*[^*\n]+\*\*/.test(trimmed) ||
+    /~~[^~\n]+~~/.test(trimmed) ||
+    /`[^`\n]+`/.test(trimmed) ||
+    /(^|\n)\s*[-*+]\s+\S/.test(trimmed) ||
+    /(^|\n)\s*\d+\.\s+\S/.test(trimmed) ||
+    /(^|\n)\s*>\s+\S/.test(trimmed) ||
+    /\|.+\|\s*\n\s*\|[\s:-]+\|/.test(trimmed) ||
+    /(^|\n)\s*([-*_])\1{2,}\s*(\n|$)/.test(trimmed)
+  );
+}
+
+function truncatePlainText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function stripMarkdownForPreview(markdown: string): string {
+  return markdown
+    .replace(/```[^\n]*\n?/g, ' ')
+    .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)/g, '$1')
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, ' ')
+    .replace(/(^|\n)\s*>\s?/g, ' ')
+    .replace(/[*~`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeMarkdownLinkLabel(label: string): string {
+  return label.replace(/[[\]()\\]/g, '\\$&');
+}
+
+function sanitizeHttpUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Splits Markdown into Feishu Card 2.0-safe chunks while preserving fenced code blocks
+ * (closing an open fence at chunk end and reopening it at the next chunk start).
+ */
+export function splitFeishuMarkdownChunks(
+  markdown: string,
+  maxChars: number = FEISHU_MAX_CARD_MARKDOWN_CHARS,
+  maxBytes: number = FEISHU_MAX_CARD_MARKDOWN_BYTES
+): string[] {
+  const trimmed = markdown.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars && Buffer.byteLength(trimmed, 'utf8') <= maxBytes) {
+    return [trimmed];
+  }
+
+  const fenceOverhead = 16;
+  const effectiveChars = Math.max(64, maxChars - fenceOverhead);
+  const effectiveBytes = Math.max(128, maxBytes - fenceOverhead * 2);
+  const lines = trimmed.split('\n');
+  const chunks: string[] = [];
+  let currentLines: string[] = [];
+  let currentChars = 0;
+  let currentBytes = 0;
+  let activeFence: { marker: string; lang: string } | null = null;
+
+  const flush = () => {
+    if (currentLines.length === 0) return;
+    if (activeFence) {
+      currentLines.push(activeFence.marker);
+    }
+    const piece = currentLines.join('\n').trim();
+    if (piece) chunks.push(piece);
+    currentLines = activeFence ? [`${activeFence.marker}${activeFence.lang}`] : [];
+    currentChars = currentLines[0]?.length ?? 0;
+    currentBytes = currentLines[0] ? Buffer.byteLength(currentLines[0], 'utf8') : 0;
+  };
+
+  const pushSingleLine = (line: string) => {
+    const sepLen = currentLines.length > 0 ? 1 : 0;
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (
+      currentLines.length > 0 &&
+      (currentChars + sepLen + line.length > effectiveChars ||
+        currentBytes + sepLen + lineBytes > effectiveBytes)
+    ) {
+      flush();
+    }
+
+    // Handle an exceptionally long single line without newlines.
+    if (line.length > effectiveChars || lineBytes > effectiveBytes) {
+      if (currentLines.length > 0 && !(activeFence && currentLines.length === 1)) {
+        flush();
+      }
+      let rest = line;
+      while (rest.length > 0) {
+        let take = Math.min(rest.length, effectiveChars);
+        while (take > 1 && Buffer.byteLength(rest.slice(0, take), 'utf8') > effectiveBytes) {
+          take = Math.max(1, Math.floor(take * 0.8));
+        }
+        const slice = rest.slice(0, take);
+        rest = rest.slice(take);
+        currentLines.push(slice);
+        currentChars += slice.length + 1;
+        currentBytes += Buffer.byteLength(slice, 'utf8') + 1;
+        if (rest.length > 0) flush();
+      }
+      return;
+    }
+
+    const nextSep = currentLines.length > 0 ? 1 : 0;
+    currentLines.push(line);
+    currentChars += nextSep + line.length;
+    currentBytes += nextSep + lineBytes;
+  };
+
+  for (const line of lines) {
+    const trimmedLine = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})([^\n]*)$/.exec(trimmedLine);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const info = fenceMatch[2]!.trim();
+      if (!activeFence) {
+        pushSingleLine(line);
+        activeFence = { marker, lang: info };
+        continue;
+      }
+      if (
+        marker[0] === activeFence.marker[0] &&
+        marker.length >= activeFence.marker.length &&
+        info === ''
+      ) {
+        pushSingleLine(line);
+        activeFence = null;
+        continue;
+      }
+    }
+    pushSingleLine(line);
+  }
+
+  // Final flush without reopening a new trailing fence.
+  if (currentLines.length > 0) {
+    if (activeFence) {
+      currentLines.push(activeFence.marker);
+    }
+    const piece = currentLines.join('\n').trim();
+    if (piece) chunks.push(piece);
+  }
+
+  return chunks;
+}
+
+export function buildFeishuCardJson2Payloads(
+  card: ConnectorOutboundRichCard
+): Array<{ readonly payload: Record<string, unknown>; readonly markdownChunk: string }> {
+  const cleanTitle = card.title?.trim() || undefined;
+  const cleanSubtitle = card.subtitle?.trim() || undefined;
+  const cleanFooter = card.footer?.trim() || undefined;
+  const rawMarkdown = card.markdown.trim() || cleanSubtitle || cleanTitle || '';
+  if (!rawMarkdown) return [];
+
+  const chunks = splitFeishuMarkdownChunks(rawMarkdown);
+  if (chunks.length === 0) return [];
+
+  const validLinks: Array<{ label: string; url: string }> = [];
+  const seenUrls = new Set<string>();
+  for (const link of card.links ?? []) {
+    const url = sanitizeHttpUrl(link.url);
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    validLinks.push({
+      label: link.label.trim() || '查看链接',
+      url,
+    });
+  }
+
+  const bodyPreview = stripMarkdownForPreview(rawMarkdown);
+  const summaryPreview = truncatePlainText(
+    cleanTitle ? (bodyPreview ? `${cleanTitle}: ${bodyPreview}` : cleanTitle) : bodyPreview,
+    120
+  );
+  const template = FEISHU_CARD_TEMPLATE_BY_TONE[card.tone ?? 'info'];
+
+  return chunks.map((chunk, index) => {
+    const elements: Array<Record<string, unknown>> = [
+      {
+        tag: 'markdown',
+        content: chunk,
+      },
+    ];
+
+    if (index === chunks.length - 1) {
+      if (validLinks.length > 0 || cleanFooter) {
+        elements.push({ tag: 'hr' });
+      }
+      const buttonLinks = validLinks.slice(0, FEISHU_CARD_MAX_BUTTONS);
+      for (let b = 0; b < buttonLinks.length; b += 1) {
+        const link = buttonLinks[b]!;
+        elements.push({
+          tag: 'button',
+          text: {
+            tag: 'plain_text',
+            content: truncatePlainText(link.label, 40),
+          },
+          type: b === 0 ? 'primary' : 'default',
+          size: 'small',
+          width: 'default',
+          behaviors: [
+            {
+              type: 'open_url',
+              default_url: link.url,
+              pc_url: '',
+              ios_url: '',
+              android_url: '',
+            },
+          ],
+        });
+      }
+      const overflowLinks = validLinks.slice(FEISHU_CARD_MAX_BUTTONS);
+      if (overflowLinks.length > 0) {
+        elements.push({
+          tag: 'markdown',
+          text_size: 'notation',
+          content: overflowLinks
+            .map((link) => `[${escapeMarkdownLinkLabel(link.label)}](${link.url})`)
+            .join(' · '),
+        });
+      }
+      if (cleanFooter) {
+        elements.push({
+          tag: 'markdown',
+          text_size: 'notation',
+          content: truncatePlainText(cleanFooter, 180),
+        });
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      schema: '2.0',
+      config: {
+        width_mode: 'fill',
+        update_multi: true,
+        ...(summaryPreview ? { summary: { content: summaryPreview } } : {}),
+      },
+      ...(index === 0 && cleanTitle
+        ? {
+            header: {
+              title: {
+                tag: 'plain_text',
+                content: truncatePlainText(cleanTitle, 100),
+              },
+              ...(cleanSubtitle
+                ? {
+                    subtitle: {
+                      tag: 'plain_text',
+                      content: truncatePlainText(cleanSubtitle, 100),
+                    },
+                  }
+                : {}),
+              template,
+            },
+          }
+        : {}),
+      body: {
+        elements,
+      },
+    };
+
+    return { payload, markdownChunk: chunk };
+  });
 }
 
 function normalizeFeishuUuid(raw: string | undefined, chunkIndex: number): string | undefined {
@@ -190,20 +516,37 @@ function extractFeishuInteractiveText(parsed: Record<string, unknown>): string {
   if (typeof parsed.title === 'string' && parsed.title.trim()) {
     lines.push(parsed.title.trim());
   } else if (parsed.header && typeof parsed.header === 'object') {
-    const headerTitle = (parsed.header as Record<string, unknown>).title;
+    const headerObj = parsed.header as Record<string, unknown>;
+    const headerTitle = headerObj.title;
     if (headerTitle && typeof headerTitle === 'object') {
       const content = (headerTitle as Record<string, unknown>).content;
       if (typeof content === 'string' && content.trim()) {
         lines.push(content.trim());
       }
     }
+    const headerSubtitle = headerObj.subtitle;
+    if (headerSubtitle && typeof headerSubtitle === 'object') {
+      const content = (headerSubtitle as Record<string, unknown>).content;
+      if (typeof content === 'string' && content.trim()) {
+        lines.push(content.trim());
+      }
+    }
   }
-  if (Array.isArray(parsed.elements)) {
-    const first = parsed.elements[0];
+  const bodyObj =
+    parsed.body && typeof parsed.body === 'object' && !Array.isArray(parsed.body)
+      ? (parsed.body as Record<string, unknown>)
+      : null;
+  const elements = Array.isArray(parsed.elements)
+    ? parsed.elements
+    : Array.isArray(bodyObj?.elements)
+      ? bodyObj.elements
+      : null;
+  if (elements) {
+    const first = elements[0];
     if (Array.isArray(first)) {
-      lines.push(...flattenFeishuRichParagraphs(parsed.elements));
+      lines.push(...flattenFeishuRichParagraphs(elements));
     } else {
-      for (const element of parsed.elements) {
+      for (const element of elements) {
         if (!element || typeof element !== 'object') continue;
         const rec = element as Record<string, unknown>;
         if (typeof rec.content === 'string' && rec.content.trim()) {
@@ -427,7 +770,11 @@ export class FeishuApiClient {
 
     if (!response.ok || (code !== undefined && code !== 0)) {
       const msg = typeof payload?.msg === 'string' ? payload.msg : `HTTP ${response.status}`;
-      throw new Error(`Feishu API ${path} failed (code=${code ?? response.status}): ${msg}`);
+      throw new FeishuApiError(
+        `Feishu API ${path} failed (code=${code ?? response.status}): ${msg}`,
+        response.status,
+        code
+      );
     }
     return payload as T;
   }
@@ -512,8 +859,10 @@ export class FeishuApiClient {
     }
   }
 
-  async sendMessage(args: {
-    chatId: string;
+  private async sendPlainTextChunks(args: {
+    target:
+      | { kind: 'chat'; chatId: string }
+      | { kind: 'reply'; messageId: string; replyInThread?: boolean };
     text: string;
     idempotencyKey?: string;
   }): Promise<{ messageId?: string }> {
@@ -521,18 +870,32 @@ export class FeishuApiClient {
     let lastMessageId: string | undefined;
     for (let i = 0; i < chunks.length; i += 1) {
       const uuid = normalizeFeishuUuid(args.idempotencyKey, i);
-      const res = await this.requestJson<{ data?: { message_id?: string } }>(
-        '/open-apis/im/v1/messages?receive_id_type=chat_id',
-        {
-          method: 'POST',
-          body: {
-            receive_id: args.chatId,
-            msg_type: 'text',
-            content: JSON.stringify({ text: chunks[i]! }),
-            ...(uuid ? { uuid } : {}),
-          },
-        }
-      );
+      const res =
+        args.target.kind === 'chat'
+          ? await this.requestJson<{ data?: { message_id?: string } }>(
+              '/open-apis/im/v1/messages?receive_id_type=chat_id',
+              {
+                method: 'POST',
+                body: {
+                  receive_id: args.target.chatId,
+                  msg_type: 'text',
+                  content: JSON.stringify({ text: chunks[i]! }),
+                  ...(uuid ? { uuid } : {}),
+                },
+              }
+            )
+          : await this.requestJson<{ data?: { message_id?: string } }>(
+              `/open-apis/im/v1/messages/${encodeURIComponent(args.target.messageId)}/reply`,
+              {
+                method: 'POST',
+                body: {
+                  msg_type: 'text',
+                  content: JSON.stringify({ text: chunks[i]! }),
+                  ...(args.target.replyInThread ? { reply_in_thread: true } : {}),
+                  ...(uuid ? { uuid } : {}),
+                },
+              }
+            );
       if (res.data?.message_id) {
         lastMessageId = res.data.message_id;
       }
@@ -540,33 +903,131 @@ export class FeishuApiClient {
     return { ...(lastMessageId ? { messageId: lastMessageId } : {}) };
   }
 
-  async replyMessage(args: {
-    messageId: string;
-    text: string;
-    replyInThread?: boolean;
+  private async sendRichCardOrFallback(args: {
+    target:
+      | { kind: 'chat'; chatId: string }
+      | { kind: 'reply'; messageId: string; replyInThread?: boolean };
+    card: ConnectorOutboundRichCard;
+    fallbackText: string;
     idempotencyKey?: string;
   }): Promise<{ messageId?: string }> {
-    const chunks = splitFeishuTextChunks(args.text);
+    const cards = buildFeishuCardJson2Payloads(args.card);
+    if (cards.length === 0) {
+      return await this.sendPlainTextChunks({
+        target: args.target,
+        text: args.fallbackText,
+        idempotencyKey: args.idempotencyKey,
+      });
+    }
+
     let lastMessageId: string | undefined;
-    for (let i = 0; i < chunks.length; i += 1) {
+    for (let i = 0; i < cards.length; i += 1) {
+      const entry = cards[i]!;
       const uuid = normalizeFeishuUuid(args.idempotencyKey, i);
-      const res = await this.requestJson<{ data?: { message_id?: string } }>(
-        `/open-apis/im/v1/messages/${encodeURIComponent(args.messageId)}/reply`,
-        {
-          method: 'POST',
-          body: {
-            msg_type: 'text',
-            content: JSON.stringify({ text: chunks[i]! }),
-            ...(args.replyInThread ? { reply_in_thread: true } : {}),
-            ...(uuid ? { uuid } : {}),
-          },
+      try {
+        const res =
+          args.target.kind === 'chat'
+            ? await this.requestJson<{ data?: { message_id?: string } }>(
+                '/open-apis/im/v1/messages?receive_id_type=chat_id',
+                {
+                  method: 'POST',
+                  body: {
+                    receive_id: args.target.chatId,
+                    msg_type: 'interactive',
+                    content: JSON.stringify(entry.payload),
+                    ...(uuid ? { uuid } : {}),
+                  },
+                }
+              )
+            : await this.requestJson<{ data?: { message_id?: string } }>(
+                `/open-apis/im/v1/messages/${encodeURIComponent(args.target.messageId)}/reply`,
+                {
+                  method: 'POST',
+                  body: {
+                    msg_type: 'interactive',
+                    content: JSON.stringify(entry.payload),
+                    ...(args.target.replyInThread ? { reply_in_thread: true } : {}),
+                    ...(uuid ? { uuid } : {}),
+                  },
+                }
+              );
+        if (res.data?.message_id) {
+          lastMessageId = res.data.message_id;
         }
-      );
-      if (res.data?.message_id) {
-        lastMessageId = res.data.message_id;
+      } catch (error) {
+        if (!shouldFallbackCardToText(error)) {
+          throw error;
+        }
+        const fallbackKey = args.idempotencyKey
+          ? i === 0
+            ? `${args.idempotencyKey}:text`
+            : `${args.idempotencyKey}:text:${i}`
+          : undefined;
+        if (i === 0) {
+          return await this.sendPlainTextChunks({
+            target: args.target,
+            text: args.fallbackText,
+            idempotencyKey: fallbackKey,
+          });
+        }
+        const sentFallback = await this.sendPlainTextChunks({
+          target: args.target,
+          text: entry.markdownChunk,
+          idempotencyKey: fallbackKey,
+        });
+        if (sentFallback.messageId) {
+          lastMessageId = sentFallback.messageId;
+        }
       }
     }
     return { ...(lastMessageId ? { messageId: lastMessageId } : {}) };
+  }
+
+  async sendMessage(args: {
+    chatId: string;
+    text: string;
+    card?: ConnectorOutboundRichCard;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }> {
+    const resolvedCard =
+      args.card ?? (hasFeishuMarkdownFormatting(args.text) ? { markdown: args.text } : undefined);
+    if (resolvedCard) {
+      return await this.sendRichCardOrFallback({
+        target: { kind: 'chat', chatId: args.chatId },
+        card: resolvedCard,
+        fallbackText: args.text,
+        idempotencyKey: args.idempotencyKey,
+      });
+    }
+    return await this.sendPlainTextChunks({
+      target: { kind: 'chat', chatId: args.chatId },
+      text: args.text,
+      idempotencyKey: args.idempotencyKey,
+    });
+  }
+
+  async replyMessage(args: {
+    messageId: string;
+    text: string;
+    card?: ConnectorOutboundRichCard;
+    replyInThread?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }> {
+    const resolvedCard =
+      args.card ?? (hasFeishuMarkdownFormatting(args.text) ? { markdown: args.text } : undefined);
+    if (resolvedCard) {
+      return await this.sendRichCardOrFallback({
+        target: { kind: 'reply', messageId: args.messageId, replyInThread: args.replyInThread },
+        card: resolvedCard,
+        fallbackText: args.text,
+        idempotencyKey: args.idempotencyKey,
+      });
+    }
+    return await this.sendPlainTextChunks({
+      target: { kind: 'reply', messageId: args.messageId, replyInThread: args.replyInThread },
+      text: args.text,
+      idempotencyKey: args.idempotencyKey,
+    });
   }
 
   async addReaction(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }> {

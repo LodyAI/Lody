@@ -40,7 +40,13 @@ import { createSessionBackend } from '@/session/session-backend';
 import type { Logger } from '@/utils/logger';
 import type { ConnectorPluginRegistry } from './registry';
 import type { ConnectorSecretStore } from './secret-store';
-import type { ConnectorConnectionHandle, ConnectorHostContext, ConnectorInput } from './types';
+import type {
+  ConnectorConnectionHandle,
+  ConnectorHostContext,
+  ConnectorInput,
+  ConnectorOutboundCardTone,
+  ConnectorOutboundRichCard,
+} from './types';
 
 const PAIRING_TTL_MS = 10 * 60_000;
 const PAIRING_MAX_ATTEMPTS = 5;
@@ -179,6 +185,30 @@ function summarizeLine(raw: string, maxChars = 180): string {
       .find(Boolean) ?? '';
   if (firstLine.length <= maxChars) return firstLine;
   return `${firstLine.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function buildOutboundCardFromBotSpec(
+  body: string,
+  card?: BotProactiveCardSpec
+): ConnectorOutboundRichCard | undefined {
+  if (!card) return undefined;
+  const parts: string[] = [];
+  if (body.trim()) {
+    parts.push(body.trim());
+  }
+  if (card.summary?.trim() && !body.includes(card.summary.trim())) {
+    parts.push(card.summary.trim());
+  }
+  const markdown = parts.join('\n\n').trim();
+  if (!markdown && !card.title?.trim()) return undefined;
+  const tone: ConnectorOutboundCardTone =
+    card.kind === 'decision' ? 'warning' : card.kind === 'review_ready' ? 'success' : 'info';
+  return {
+    ...(card.title?.trim() ? { title: card.title.trim() } : {}),
+    tone,
+    markdown: markdown || card.title.trim(),
+    ...(card.actions.length > 0 ? { footer: '如需执行快捷操作，请在 Lody 中查看该卡片。' } : {}),
+  };
 }
 
 function formatBotMessageText(body: string, card?: BotProactiveCardSpec): string {
@@ -2114,9 +2144,10 @@ export class BotConnectionRuntime {
     sessionId: SessionId;
     candidateTurnIds: readonly string[];
     text: string;
+    card?: ConnectorOutboundRichCard;
     idempotencyKey: string;
   }): Promise<{ remoteMessageId?: string; deliveryError?: string }> {
-    const { ctxRow, sessionId, candidateTurnIds, text, idempotencyKey } = args;
+    const { ctxRow, sessionId, candidateTurnIds, text, card, idempotencyKey } = args;
     const handle = this.activeHandles.get(ctxRow.connection_id);
     if (!handle?.messenger) {
       return { deliveryError: 'Connection messenger unavailable' };
@@ -2163,6 +2194,7 @@ export class BotConnectionRuntime {
           const sent = await handle.messenger.replyMessage({
             messageId: anchorMessageId,
             text,
+            ...(card ? { card } : {}),
             ...(anchorThreadId ? { replyInThread: true } : {}),
             idempotencyKey,
           });
@@ -2171,6 +2203,7 @@ export class BotConnectionRuntime {
           const sent = await handle.messenger.sendMessage({
             chatId: ctxRow.chat_id,
             text,
+            ...(card ? { card } : {}),
             idempotencyKey,
           });
           return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
@@ -2179,6 +2212,7 @@ export class BotConnectionRuntime {
       const sent = await handle.messenger.sendMessage({
         chatId: ctxRow.chat_id,
         text,
+        ...(card ? { card } : {}),
         idempotencyKey,
       });
       return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
@@ -2211,6 +2245,7 @@ export class BotConnectionRuntime {
 
     const replyText = formatBotMessageText(args.body, args.card);
     if (!replyText) return false;
+    const replyCard = buildOutboundCardFromBotSpec(args.body, args.card);
 
     const deliveryKey = `msg:${args.messageId}`;
     const now = this.deps.now();
@@ -2239,6 +2274,7 @@ export class BotConnectionRuntime {
       sessionId: args.sessionId,
       candidateTurnIds,
       text: replyText,
+      ...(replyCard ? { card: replyCard } : {}),
       idempotencyKey: `out:${ctxRow.connection_id}:${deliveryKey}`,
     });
 
@@ -2310,16 +2346,23 @@ export class BotConnectionRuntime {
     }
 
     let replyText = '';
+    let replyCard: ConnectorOutboundRichCard | undefined;
     if (isFailure) {
       replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
     } else if (botMessages.length > 0) {
-      const unsentParts = botMessages
-        .filter((m) => !alreadyDeliveredIds.has(m.id))
+      const unsentMessages = botMessages.filter((m) => !alreadyDeliveredIds.has(m.id));
+      const unsentParts = unsentMessages
         .map((m) => formatBotMessageText(m.body, m.card))
         .filter(Boolean);
       replyText = unsentParts.join('\n\n').trim();
+      if (unsentMessages.length === 1 && unsentMessages[0]?.card) {
+        replyCard = buildOutboundCardFromBotSpec(unsentMessages[0].body, unsentMessages[0].card);
+      }
     } else {
       replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
+      if (extracted.card) {
+        replyCard = buildOutboundCardFromBotSpec(extracted.body, extracted.card);
+      }
       // Safety net for weaker models that delegate via lody_session_create / lody_session_chat
       // and end their turn without calling lody_bot_send_message or emitting fallback text.
       if (!replyText && input.outcomeKind === 'succeeded' && extracted.dispatchedWork) {
@@ -2337,6 +2380,7 @@ export class BotConnectionRuntime {
         sessionId: input.sessionId,
         candidateTurnIds: [input.turnId, ...(input.originTurnIds ?? [])],
         text: replyText,
+        ...(replyCard ? { card: replyCard } : {}),
         idempotencyKey: `out:${ctxRow.connection_id}:${assistantTurnId}`,
       });
       remoteMessageId = delivered.remoteMessageId;
@@ -2446,6 +2490,7 @@ export class BotConnectionRuntime {
     botId: BotId | null;
     target: BotTriggerDeliveryTarget;
     text: string;
+    card?: ConnectorOutboundRichCard;
     idempotencyKey: string;
   }): Promise<{ ok: boolean; remoteMessageId?: string; error?: string }> {
     if (this.disposed) return { ok: false, error: 'Connection runtime disposed' };
@@ -2523,6 +2568,7 @@ export class BotConnectionRuntime {
       const sent = await handle.messenger.sendMessage({
         chatId,
         text: cleanText,
+        ...(args.card ? { card: args.card } : {}),
         idempotencyKey: args.idempotencyKey,
       });
       this.deps.connection.withImmediate(() => {

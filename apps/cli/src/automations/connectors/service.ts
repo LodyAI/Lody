@@ -64,6 +64,11 @@ import {
   type ConnectorSecretStore,
 } from './secret-store';
 import type {
+  ConnectorOutboundCardTone,
+  ConnectorOutboundLink,
+  ConnectorOutboundRichCard,
+} from './types';
+import type {
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
@@ -216,6 +221,83 @@ function formatTriggerChannelDeliveryText(args: {
     );
   }
   return parts.join('\n\n').trim();
+}
+
+function buildTriggerChannelDeliveryCard(args: {
+  pluginId: ConnectorPluginId;
+  triggerTitle: string;
+  outcome: BotTriggerReceiptMeta['outcome'];
+  eventCount: number;
+  summary: string;
+  detailMarkdown?: string;
+  card?: BotProactiveCardSpec;
+  externalRefs: readonly BotExternalRef[];
+}): ConnectorOutboundRichCard | undefined {
+  const baseBody = args.detailMarkdown?.trim() || args.summary.trim();
+  const bodyParts: string[] = [];
+  if (baseBody) bodyParts.push(baseBody);
+  if (args.card?.summary?.trim() && !baseBody.includes(args.card.summary.trim())) {
+    bodyParts.push(args.card.summary.trim());
+  }
+  const markdown = bodyParts.join('\n\n').trim();
+  if (!markdown) return undefined;
+
+  const links: ConnectorOutboundLink[] = [];
+  const seenUrls = new Set<string>();
+  for (const ref of args.externalRefs) {
+    const uri = ref.uri?.trim();
+    if (!uri || (!uri.startsWith('https://') && !uri.startsWith('http://')) || seenUrls.has(uri)) {
+      continue;
+    }
+    seenUrls.add(uri);
+    const label = ref.label?.trim();
+    links.push({
+      label: label ? `查看 ${label}` : '查看详情',
+      url: uri,
+    });
+  }
+
+  let tone: ConnectorOutboundCardTone = 'info';
+  if (args.outcome === 'needs_decision') {
+    tone = 'warning';
+  } else if (args.pluginId === 'schedule') {
+    tone = 'neutral';
+  } else if (args.pluginId === 'github') {
+    const signalText = `${args.triggerTitle}\n${args.summary}\n${args.externalRefs.map((r) => r.label ?? '').join(' ')}`;
+    if (/\bci\b.*fail|workflow.*fail|构建失败|ci 失败/i.test(signalText)) {
+      tone = 'danger';
+    } else if (/release\b|版本发布|新版本/i.test(signalText)) {
+      tone = 'success';
+    }
+  }
+
+  const subtitle =
+    args.outcome === 'needs_decision'
+      ? '需要你在 Lody 中确认后续操作'
+      : args.card?.title?.trim() && args.card.title.trim() !== args.triggerTitle.trim()
+        ? args.card.title.trim()
+        : undefined;
+  const pluginLabel =
+    args.pluginId === 'github'
+      ? 'GitHub'
+      : args.pluginId === 'schedule'
+        ? '定时任务'
+        : args.pluginId === 'webhook'
+          ? 'Webhook'
+          : args.pluginId;
+  const footerParts = ['Lody Bot', pluginLabel];
+  if (args.eventCount > 1) {
+    footerParts.push(`${args.eventCount} 条动态`);
+  }
+
+  return {
+    title: args.triggerTitle,
+    ...(subtitle ? { subtitle } : {}),
+    tone,
+    markdown,
+    ...(links.length > 0 ? { links } : {}),
+    footer: footerParts.join(' · '),
+  };
 }
 
 function toTriggerDoc(
@@ -2171,6 +2253,16 @@ export class BotTriggerService {
           detailMarkdown,
           externalRefs,
         });
+        const deliveryCard = buildTriggerChannelDeliveryCard({
+          pluginId,
+          triggerTitle,
+          outcome,
+          eventCount: turnRow.event_count,
+          summary,
+          detailMarkdown,
+          card: extracted.card,
+          externalRefs,
+        });
         if (deliveryText) {
           for (const target of deliveryTargets) {
             const targetKey =
@@ -2183,6 +2275,7 @@ export class BotTriggerService {
                 botId,
                 target,
                 text: deliveryText,
+                ...(deliveryCard ? { card: deliveryCard } : {}),
                 idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
               })
               .catch(() => {});
