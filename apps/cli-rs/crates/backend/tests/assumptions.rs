@@ -919,6 +919,7 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
 
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: Default::default(),
@@ -1775,6 +1776,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
 
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: Default::default(),
@@ -2219,6 +2221,7 @@ async fn cloud_bridge_syncs_schedule_registry_and_docs_and_resets_generation_on_
 
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
@@ -2658,6 +2661,7 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
 
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
@@ -3243,6 +3247,7 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
     let clock: Arc<dyn ClockPort> = Arc::clone(&virtual_clock) as Arc<dyn ClockPort>;
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
@@ -3707,6 +3712,7 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
     });
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),
@@ -4141,6 +4147,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
 
     let handle = bridge
         .start(RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: temp.path().to_path_buf(),

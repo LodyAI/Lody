@@ -334,6 +334,7 @@ fn build_coordinator(
     let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
+            session_control: None,
             preview_control: None,
             provider_check: None,
             data_dir: data_dir.to_path_buf(),

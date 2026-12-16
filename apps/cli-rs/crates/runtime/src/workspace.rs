@@ -825,7 +825,18 @@ impl DaemonRuntime {
         );
         let verified_user_id =
             resolve_verified_steer_user_id(caller, &requester, turn.user_id.as_deref());
-        if let Some(handle) = self.session_handle(workspace_id, session_id) {
+        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+            && self.session_storage_kind(workspace_id, session_id)
+                != SessionStorageKind::LocalDataPlane
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "remote steer requires a local session",
+            ));
+        }
+        if !matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+            && let Some(handle) = self.session_handle(workspace_id, session_id)
+        {
             let invocation = lody_kernel::FrozenTurnInvocation {
                 turn_id: turn.turn_id,
                 requester_user_id: verified_user_id,

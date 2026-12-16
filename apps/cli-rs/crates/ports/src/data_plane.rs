@@ -2099,7 +2099,12 @@ pub type ProviderCheck = Arc<
 
 pub type PreviewControl = Arc<dyn Fn(&WorkspaceId, &str, Value) -> PortResult<Value> + Send + Sync>;
 
+/// Dispatch only after the cloud verified an exact, single-use session edit.
+pub type SessionControl =
+    Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
+
 pub struct RemoteSyncContext {
+    pub session_control: Option<SessionControl>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
     pub data_dir: std::path::PathBuf,

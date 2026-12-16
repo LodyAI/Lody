@@ -33,6 +33,25 @@ fn e2ee_pairing_unavailable() -> PortError {
 }
 
 impl ApplicationService for DaemonRuntime {
+    fn verified_session_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        method: &str,
+        params: Value,
+    ) -> PortResult<Value> {
+        use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
+        match method {
+            "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
+            "session/steer" => rpc::session_steer(self, caller, ws, &params),
+            "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
+            _ => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "unsupported session control",
+            )),
+        }
+    }
+
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
     }

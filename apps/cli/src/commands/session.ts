@@ -5160,7 +5160,12 @@ export async function sendSessionChatResult(
       }, REMOTE_STEER_CONNECT_TIMEOUT_MS);
     });
     const request = withMachineRpcClient(
-      { auth, workspaceId: workspace.id as WorkspaceId, machineId: session.machineId },
+      {
+        auth,
+        workspaceId: workspace.id as WorkspaceId,
+        control: { session, manager },
+        machineId: session.machineId,
+      },
       async (client) => {
         if (!accepting) return null;
         clearTimeout(timer);
@@ -6167,7 +6172,7 @@ export async function cancelSessionTurn(args: {
           })
         )
       : await withMachineRpcClient(
-          { auth, workspaceId, machineId: session.machineId },
+          { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
           async (client) =>
             await client.requestSessionCancel({
               sessionId,

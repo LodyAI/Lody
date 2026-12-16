@@ -4347,6 +4347,75 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
     }
   });
 
+  it('sends the exact signed cancel envelope without proxy rewriting or unsigned fallback', async () => {
+    let dispatcher: LoroStreamsRpcResponseDispatcher;
+    let appended: unknown;
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_, payload) => {
+        appended = payload;
+        const req = payload as { id: string; machineId: string };
+        await dispatcher.acceptAuthenticatedResponse({
+          jsonrpc: '2.0',
+          rpcVersion: '1',
+          machineId: req.machineId,
+          method: 'session/cancel',
+          id: req.id,
+          result: { type: 'session/cancel_response', sessionId: 'session-x', success: true },
+        });
+        return 'next';
+      },
+      readJsonLive: async (_stream, _cursor, _onBatch, opts) => {
+        await new Promise<never>((_, reject) =>
+          opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          })
+        );
+        throw new Error('unreachable');
+      },
+    };
+    dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'ws',
+      streamClient,
+      responseStreamId: 'ws:rpc:res:a',
+    });
+    let signed = '';
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'ws',
+      machineId: 'dest',
+      streamClient,
+      responseDispatcher: dispatcher,
+      proxyCall: async () => {
+        throw new Error('cannot proxy signed control');
+      },
+      signSessionControl: async (intent, id) => {
+        signed = intent;
+        expect(JSON.parse(intent)).toMatchObject({
+          id,
+          machineId: 'dest',
+          workspaceId: 'ws',
+          replyTo: 'ws:rpc:res:a',
+          method: 'session/cancel',
+          params: { turnId: 'turn', sessionId: 'session-x' },
+        });
+        return 'one-use';
+      },
+    });
+    try {
+      await client.start();
+      expect(
+        await client.requestSessionCancel({ sessionId: 'session-x' as SessionId, turnId: 'turn' })
+      ).toMatchObject({ success: true });
+      expect(appended).toEqual({
+        ...JSON.parse(signed),
+        params: { intent: signed, requestToken: 'one-use' },
+      });
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
   it('callRaw forwards validated requests over a shared responseDispatcher and preserves raw outcomes', async () => {
     let dispatcher: LoroStreamsRpcResponseDispatcher | undefined;
     const streamClient: LoroStreamsJsonStreamClient = {
