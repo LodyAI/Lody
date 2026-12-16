@@ -3,7 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
 import { z } from 'zod';
-import { CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema } from '@lody/shared';
+import { CodeCollabV2OpenTextOkSchema, CodeCollabV2ErrorSchema } from '@lody/shared/code-collab';
 import { IosSimulatorResponseSchema } from '@lody/shared/ios-simulator';
 import { AndroidEmulatorResponseSchema } from '@lody/shared/android-emulator';
 import type { RpcBinding } from './e2ee-client';
