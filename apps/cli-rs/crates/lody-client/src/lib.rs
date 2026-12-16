@@ -12,6 +12,7 @@ pub mod doc_bridge;
 pub mod e2ee;
 pub mod e2ee_adapter;
 pub mod e2ee_attachment;
+pub mod e2ee_endpoints;
 pub mod e2ee_runtime;
 mod error;
 mod event_bus;
@@ -35,12 +36,17 @@ pub use e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
     E2EE_REASON_PAIRING, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
     E2EE_REASON_UPGRADE_REQUIRED, E2eeCloudRpcPort, E2eeStateV2, PlaintextStubE2eeEngine,
+    VerifiedNamespaceEncryption, WriterId,
 };
 pub use e2ee_adapter::{ClockPortE2eeClock, ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 pub use e2ee_attachment::{
     SealedAttachmentPackage, decrypt_attachment_bytes, encrypt_attachment_bytes,
 };
-pub use e2ee_runtime::{BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, encode_key_bundle_cbor};
+pub use e2ee_endpoints::{ConvexMethodKind, E2eeConvexEndpoint};
+pub use e2ee_runtime::{
+    BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, VerifiedPinProof, WorkspaceModePins,
+    encode_key_bundle_cbor,
+};
 pub use host_bridge::{
     ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,
     PasskeyRegistrationOutcome, RemoteFeatureRpcReply, RemoteMachineRpcPort,
@@ -55,8 +61,8 @@ pub use lody_mobile_projection::{
 };
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
-    ClientStatus, E2eeState, LodyClientPort, SessionEvent,
+    ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
 };
 pub use projection::{ProjectedSession, WorkspaceProjection};
-pub use runtime::LodyClientRuntime;
+pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

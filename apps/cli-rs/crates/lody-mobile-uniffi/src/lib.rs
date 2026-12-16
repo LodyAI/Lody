@@ -1,5 +1,10 @@
 //! UniFFI 0.32.2 mobile FFI bridge exposing `lody-client` and `lody-core`
 //! primitives to iOS (Swift) and Android (Kotlin) shells under decision 2A.
+//!
+//! Hard invariants (`apps/cli-rs/AGENTS.md`):
+//! - Open `RepoEngine` with `default_streams_url: None`; suspend `RepoEngine` and `SqliteE2eeStore` before
+//!   iOS backgrounding (`0xdead10cc` protection) to release SQLite WAL/file locks.
+//! - Roll `MobileFacadeState` cleanly back to `Stopped` if `start_inner` fails so callers can safely retry.
 
 #![recursion_limit = "256"]
 
@@ -111,27 +116,226 @@ struct OpenExternalDocEntry {
     forwarder_task: Option<JoinHandle<()>>,
 }
 
+enum MobileFacadeState {
+    Stopped,
+    Starting {
+        bridges: AttachedBridges,
+        event_forwarder: Option<JoinHandle<()>>,
+    },
+    Running {
+        active: bool,
+        bridges: AttachedBridges,
+        event_forwarder: Option<JoinHandle<()>>,
+    },
+    Suspended {
+        bridges: AttachedBridges,
+        event_forwarder: Option<JoinHandle<()>>,
+    },
+    Degraded {
+        reason: String,
+        bridges: AttachedBridges,
+        event_forwarder: Option<JoinHandle<()>>,
+    },
+}
+
+impl MobileFacadeState {
+    fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Running { active: true, .. })
+    }
+
+    fn bridges(&self) -> Option<&AttachedBridges> {
+        match self {
+            Self::Stopped => None,
+            Self::Starting { bridges, .. }
+            | Self::Running { bridges, .. }
+            | Self::Suspended { bridges, .. }
+            | Self::Degraded { bridges, .. } => Some(bridges),
+        }
+    }
+
+    fn to_mobile_status(&self, active_workspace: Option<&WorkspaceId>) -> MobileClientStatus {
+        match self {
+            Self::Stopped => MobileClientStatus::Stopped,
+            Self::Starting { .. } => MobileClientStatus::Starting,
+            Self::Running { .. } => MobileClientStatus::Ready {
+                active_workspace: active_workspace.map(|w| w.0.clone()),
+            },
+            Self::Suspended { .. } => MobileClientStatus::Suspended,
+            Self::Degraded { reason, .. } => MobileClientStatus::Degraded {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    fn replace_event_forwarder(&mut self, task: JoinHandle<()>) {
+        let slot = match self {
+            Self::Stopped => {
+                task.abort();
+                return;
+            }
+            Self::Starting {
+                event_forwarder, ..
+            }
+            | Self::Running {
+                event_forwarder, ..
+            }
+            | Self::Suspended {
+                event_forwarder, ..
+            }
+            | Self::Degraded {
+                event_forwarder, ..
+            } => event_forwarder,
+        };
+        if let Some(prev) = slot.replace(task) {
+            prev.abort();
+        }
+    }
+
+    fn take_to_stopped(&mut self) -> (bool, Option<JoinHandle<()>>, Option<AttachedBridges>) {
+        match std::mem::replace(self, Self::Stopped) {
+            Self::Stopped => (true, None, None),
+            Self::Starting {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Running {
+                bridges,
+                event_forwarder,
+                ..
+            }
+            | Self::Suspended {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Degraded {
+                bridges,
+                event_forwarder,
+                ..
+            } => (false, event_forwarder, Some(bridges)),
+        }
+    }
+
+    fn transition_to_running(&mut self, active: bool) -> bool {
+        let prev = std::mem::replace(self, Self::Stopped);
+        match prev {
+            Self::Starting {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Running {
+                bridges,
+                event_forwarder,
+                ..
+            }
+            | Self::Suspended {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Degraded {
+                bridges,
+                event_forwarder,
+                ..
+            } => {
+                *self = Self::Running {
+                    active,
+                    bridges,
+                    event_forwarder,
+                };
+                true
+            }
+            Self::Stopped => false,
+        }
+    }
+
+    fn transition_to_degraded(&mut self, reason: String) -> bool {
+        let prev = std::mem::replace(self, Self::Stopped);
+        match prev {
+            Self::Starting {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Running {
+                bridges,
+                event_forwarder,
+                ..
+            }
+            | Self::Suspended {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Degraded {
+                bridges,
+                event_forwarder,
+                ..
+            } => {
+                *self = Self::Degraded {
+                    reason,
+                    bridges,
+                    event_forwarder,
+                };
+                true
+            }
+            Self::Stopped => false,
+        }
+    }
+
+    fn transition_to_suspended(&mut self) -> bool {
+        let prev = std::mem::replace(self, Self::Stopped);
+        match prev {
+            Self::Stopped => false,
+            Self::Suspended {
+                bridges,
+                event_forwarder,
+            } => {
+                *self = Self::Suspended {
+                    bridges,
+                    event_forwarder,
+                };
+                false
+            }
+            Self::Starting {
+                bridges,
+                event_forwarder,
+            }
+            | Self::Running {
+                bridges,
+                event_forwarder,
+                ..
+            }
+            | Self::Degraded {
+                bridges,
+                event_forwarder,
+                ..
+            } => {
+                *self = Self::Suspended {
+                    bridges,
+                    event_forwarder,
+                };
+                true
+            }
+        }
+    }
+}
+
 struct ClientLifecycleState {
-    status: MobileClientStatus,
-    active: bool,
+    facade: MobileFacadeState,
     active_workspace: Option<WorkspaceId>,
     next_seq: Arc<AtomicU64>,
     next_doc_handle_id: u64,
-    bridges: Option<AttachedBridges>,
-    event_forwarder: Option<JoinHandle<()>>,
     open_docs: BTreeMap<String, OpenExternalDocEntry>,
 }
 
 impl ClientLifecycleState {
     fn new(initial_workspace_id: Option<WorkspaceId>) -> Self {
         Self {
-            status: MobileClientStatus::Stopped,
-            active: false,
+            facade: MobileFacadeState::Stopped,
             active_workspace: initial_workspace_id,
             next_seq: Arc::new(AtomicU64::new(1)),
             next_doc_handle_id: 1,
-            bridges: None,
-            event_forwarder: None,
             open_docs: BTreeMap::new(),
         }
     }
@@ -502,18 +706,16 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if state.bridges.is_some()
-                && matches!(
-                    state.status,
-                    MobileClientStatus::Degraded { .. } | MobileClientStatus::Starting
-                )
+            if matches!(
+                state.facade,
+                MobileFacadeState::Degraded { .. } | MobileFacadeState::Starting { .. }
+            ) && state.facade.transition_to_running(true)
             {
-                let next = MobileClientStatus::Ready {
-                    active_workspace: state.active_workspace.as_ref().map(|w| w.0.clone()),
-                };
-                state.status = next.clone();
-                state.active = true;
-                Some(next)
+                Some(
+                    state
+                        .facade
+                        .to_mobile_status(state.active_workspace.as_ref()),
+                )
             } else {
                 None
             }
@@ -561,7 +763,7 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            let Some(bridges) = state.bridges.as_ref() else {
+            let Some(bridges) = state.facade.bridges() else {
                 return Ok(());
             };
             (
@@ -694,9 +896,7 @@ impl MobileLodyClient {
             .state
             .lock()
             .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-        if let Some(prev) = state.event_forwarder.replace(task) {
-            prev.abort();
-        }
+        state.facade.replace_event_forwarder(task);
         Ok(())
     }
 
@@ -709,8 +909,8 @@ impl MobileLodyClient {
             .lock()
             .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
         Ok(state
-            .bridges
-            .as_ref()
+            .facade
+            .bridges()
             .map(|bridges| Arc::clone(&bridges.host_bridge) as Arc<dyn ClientHostBridge>))
     }
 
@@ -723,8 +923,8 @@ impl MobileLodyClient {
             .lock()
             .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
         Ok(state
-            .bridges
-            .as_ref()
+            .facade
+            .bridges()
             .and_then(|bridges| bridges.kek_custody.as_ref().map(Arc::clone)))
     }
 
@@ -790,7 +990,7 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            let (l1, l2) = match state.bridges.as_ref() {
+            let (l1, l2) = match state.facade.bridges() {
                 Some(bridges) => (
                     bridges.event_listener.clone(),
                     bridges.event_listener_v2.clone(),
@@ -826,22 +1026,22 @@ impl MobileLodyClient {
             .state
             .lock()
             .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-        match &state.status {
-            MobileClientStatus::Ready { .. } => {
+        match &state.facade {
+            MobileFacadeState::Running { .. } => {
                 drop(state);
                 drop(self.require_client_port()?);
                 Ok(())
             }
-            MobileClientStatus::Stopped => Err(MobileClientError::conflict(
+            MobileFacadeState::Stopped => Err(MobileClientError::conflict(
                 "mobile client is stopped; call start() first",
             )),
-            MobileClientStatus::Starting => Err(MobileClientError::conflict(
+            MobileFacadeState::Starting { .. } => Err(MobileClientError::conflict(
                 "mobile client is still starting",
             )),
-            MobileClientStatus::Suspended => Err(MobileClientError::conflict(
+            MobileFacadeState::Suspended { .. } => Err(MobileClientError::conflict(
                 "mobile client is suspended; call resume() first",
             )),
-            MobileClientStatus::Degraded { reason } => {
+            MobileFacadeState::Degraded { reason, .. } => {
                 if reason.starts_with("unavailable:") {
                     Err(MobileClientError::unavailable(reason.clone()))
                 } else {
@@ -903,19 +1103,61 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if !matches!(state.status, MobileClientStatus::Stopped) {
+            if !state.facade.is_stopped() {
                 return Err(MobileClientError::conflict(
                     "mobile client is already started",
                 ));
             }
-            state.status = MobileClientStatus::Starting;
-            state.bridges = Some(AttachedBridges {
-                host_bridge: Arc::clone(&host_bridge),
-                kek_custody,
-                event_listener,
-                event_listener_v2,
-            });
+            state.facade = MobileFacadeState::Starting {
+                bridges: AttachedBridges {
+                    host_bridge: Arc::clone(&host_bridge),
+                    kek_custody,
+                    event_listener,
+                    event_listener_v2,
+                },
+                event_forwarder: None,
+            };
             state.active_workspace.clone()
+        };
+
+        struct StartRollbackGuard<'a> {
+            client: &'a MobileLodyClient,
+            armed: bool,
+            started_runtime: Option<Arc<LodyClientRuntime>>,
+        }
+
+        impl Drop for StartRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                if let Some(rt) = self.started_runtime.take() {
+                    drop(self.client.tokio_runtime.block_on(rt.stop()));
+                }
+                self.client.today.close_all();
+                if let Ok(mut guard) = self.client.client_port.write() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = self.client.client_runtime.write() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = self.client.mobile_backend.write() {
+                    *guard = None;
+                }
+                if let Ok(mut state) = self.client.state.lock() {
+                    let (_, forwarder, _) = state.facade.take_to_stopped();
+                    if let Some(task) = forwarder {
+                        task.abort();
+                    }
+                }
+            }
+        }
+
+        let mut rollback = StartRollbackGuard {
+            client: self,
+            armed: true,
+            started_runtime: None,
         };
 
         // Ensure RepoEngine and SqliteE2eeStore are resumed if `start()` is called again after `stop()`.
@@ -997,6 +1239,7 @@ impl MobileLodyClient {
                         initial_workspace_id: active_workspace.clone(),
                         read_only_offline: self.read_only_offline,
                     }))?;
+                rollback.started_runtime = Some(Arc::clone(&runtime));
                 let remote_id = if self.read_only_offline {
                     None
                 } else {
@@ -1044,24 +1287,27 @@ impl MobileLodyClient {
                     .state
                     .lock()
                     .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-                state.status = ready_status.clone();
-                state.active = true;
+                state.facade.transition_to_running(true);
             }
+            rollback.armed = false;
+            rollback.started_runtime = None;
             self.emit_status_event(ready_status)
         } else {
             // Audit-3 / Audit-6a: Never emit `Ready` when neither `client_port` nor
             // production storage is attached; enter `Degraded` (`Unavailable`) instead.
+            let reason = "unavailable: client_port or production storage not attached".to_string();
             let degraded_status = MobileClientStatus::Degraded {
-                reason: "unavailable: client_port or production storage not attached".to_string(),
+                reason: reason.clone(),
             };
             {
                 let mut state = self
                     .state
                     .lock()
                     .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-                state.status = degraded_status.clone();
-                state.active = false;
+                state.facade.transition_to_degraded(reason);
             }
+            rollback.armed = false;
+            rollback.started_runtime = None;
             self.emit_status_event(degraded_status)
         }
     }
@@ -1112,12 +1358,21 @@ impl MobileLodyClient {
             .state
             .lock()
             .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-        if matches!(state.status, MobileClientStatus::Stopped) {
-            return Err(MobileClientError::conflict(
-                "mobile client is stopped; call start() first",
-            ));
+        match &mut state.facade {
+            MobileFacadeState::Stopped => {
+                return Err(MobileClientError::conflict(
+                    "mobile client is stopped; call start() first",
+                ));
+            }
+            MobileFacadeState::Running {
+                active: is_active, ..
+            } => {
+                *is_active = active;
+            }
+            MobileFacadeState::Starting { .. }
+            | MobileFacadeState::Suspended { .. }
+            | MobileFacadeState::Degraded { .. } => {}
         }
-        state.active = active;
         Ok(())
     }
 
@@ -1128,7 +1383,7 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if matches!(state.status, MobileClientStatus::Stopped) {
+            if state.facade.is_stopped() {
                 return Err(MobileClientError::conflict(
                     "mobile client is stopped; cannot suspend",
                 ));
@@ -1166,15 +1421,7 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            match &state.status {
-                MobileClientStatus::Stopped => false,
-                MobileClientStatus::Suspended => false,
-                _ => {
-                    state.status = MobileClientStatus::Suspended;
-                    state.active = false;
-                    true
-                }
-            }
+            state.facade.transition_to_suspended()
         };
         if should_emit {
             self.emit_status_event(MobileClientStatus::Suspended)?;
@@ -1189,7 +1436,7 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if matches!(state.status, MobileClientStatus::Stopped) {
+            if state.facade.is_stopped() {
                 return Err(MobileClientError::conflict(
                     "mobile client is stopped; call start() first",
                 ));
@@ -1216,29 +1463,30 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            match &state.status {
-                MobileClientStatus::Stopped => {
+            match &state.facade {
+                MobileFacadeState::Stopped => {
                     return Err(MobileClientError::conflict(
                         "mobile client is stopped; call start() first",
                     ));
                 }
-                MobileClientStatus::Ready { .. } => None,
+                MobileFacadeState::Running { .. } => None,
                 _ if has_port => {
-                    let next = MobileClientStatus::Ready {
-                        active_workspace: state.active_workspace.as_ref().map(|w| w.0.clone()),
-                    };
-                    state.status = next.clone();
-                    state.active = true;
-                    Some(next)
+                    state.facade.transition_to_running(true);
+                    Some(
+                        state
+                            .facade
+                            .to_mobile_status(state.active_workspace.as_ref()),
+                    )
                 }
                 _ => {
-                    let next = MobileClientStatus::Degraded {
-                        reason: "unavailable: client_port or production storage not attached"
-                            .to_string(),
-                    };
-                    state.status = next.clone();
-                    state.active = false;
-                    Some(next)
+                    let reason =
+                        "unavailable: client_port or production storage not attached".to_string();
+                    state.facade.transition_to_degraded(reason);
+                    Some(
+                        state
+                            .facade
+                            .to_mobile_status(state.active_workspace.as_ref()),
+                    )
                 }
             }
         };
@@ -1269,7 +1517,7 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            if matches!(state.status, MobileClientStatus::Stopped) {
+            if state.facade.is_stopped() {
                 return Err(MobileClientError::conflict(
                     "mobile client is stopped; cannot trim memory",
                 ));
@@ -1297,14 +1545,11 @@ impl MobileLodyClient {
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            let was_stopped = matches!(state.status, MobileClientStatus::Stopped);
-            state.status = MobileClientStatus::Stopped;
-            state.active = false;
-            let forwarder = state.event_forwarder.take();
+            let (was_stopped, forwarder, bridges) = state.facade.take_to_stopped();
             let open_docs = std::mem::take(&mut state.open_docs);
             let seq_v1 = state.allocate_seq();
             let seq_v2 = state.allocate_seq();
-            let (l1, l2) = match state.bridges.take() {
+            let (l1, l2) = match bridges {
                 Some(bridges) => (bridges.event_listener, bridges.event_listener_v2),
                 None => (None, None),
             };
@@ -1760,7 +2005,7 @@ impl MobileLodyClient {
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
             let handle_id = state.allocate_doc_handle_id();
-            let (l1, l2) = match state.bridges.as_ref() {
+            let (l1, l2) = match state.facade.bridges() {
                 Some(bridges) => (
                     bridges.event_listener.clone(),
                     bridges.event_listener_v2.clone(),
@@ -1913,7 +2158,9 @@ impl MobileLodyClient {
     /// Returns the current lifecycle status of this mobile client handle.
     pub fn status(&self) -> MobileClientStatus {
         match self.state.lock() {
-            Ok(state) => state.status.clone(),
+            Ok(state) => state
+                .facade
+                .to_mobile_status(state.active_workspace.as_ref()),
             Err(_) => MobileClientStatus::Degraded {
                 reason: "client state lock poisoned".to_string(),
             },
@@ -1923,7 +2170,7 @@ impl MobileLodyClient {
     /// Returns whether the embedding shell currently marks this client as active.
     pub fn is_active(&self) -> bool {
         match self.state.lock() {
-            Ok(state) => state.active,
+            Ok(state) => state.facade.is_active(),
             Err(_) => false,
         }
     }

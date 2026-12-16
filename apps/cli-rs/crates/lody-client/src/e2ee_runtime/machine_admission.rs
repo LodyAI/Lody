@@ -1,6 +1,7 @@
 use super::LoroE2eeRuntimeEngine;
 use super::binding::map_runtime_err;
 use super::s5_ops::ActiveDeviceMaterial;
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use lody_core::e2ee::machine_pairing::LocalE2eePrepareResponseV2;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::clock::OsCryptoRng;
@@ -18,7 +19,6 @@ use loro_e2ee::{
     CustodyContainer, KekCustody, LedgerCheckpointPayload, RotationKind, RuntimeError,
     custody_kek_aad,
 };
-use serde_json::json;
 use sha2::{Digest, Sha256};
 
 fn invalid() -> PortError {
@@ -91,9 +91,13 @@ impl LoroE2eeRuntimeEngine {
             if !active(&snapshot) {
                 return Err(invalid());
             }
-            let result = cloud.call_convex("mutation","e2eeMachinePairing:authorizeExisting",Some(&ws.0),json!({
-               "workspaceId":ws.0, "credential":owner.credential_hex.as_str(), "pairingSessionId":session
-            })).await?;
+            let result = cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
+                    workspace_id: ws.0.clone(),
+                    credential: owner.credential_hex.clone(),
+                    pairing_session_id: session.to_string(),
+                })
+                .await?;
             if !matches!(result["status"].as_str(), Some("admitted" | "ready")) {
                 return Err(invalid());
             }
@@ -126,11 +130,16 @@ impl LoroE2eeRuntimeEngine {
                 &profile,
             )
             .map_err(|_| invalid())?;
-            let result = cloud.call_convex("action","e2eeWorkspaces:appendRecord",Some(&ws.0),json!({
-               "workspaceId":ws.0,"requestId":hex::encode(hash),"recordHex":hex::encode(record),
-               "credentialHash":hex::encode(target.credential_hash),"machinePairingSessionId":session,
-               "evidenceHex":hex::encode(&target.possession_evidence)
-            })).await?;
+            let result = cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    workspace_id: ws.0.clone(),
+                    request_id: hex::encode(hash),
+                    record_hex: hex::encode(record),
+                    credential_hash: Some(hex::encode(target.credential_hash)),
+                    machine_pairing_session_id: Some(session.to_string()),
+                    evidence_hex: Some(hex::encode(&target.possession_evidence)),
+                })
+                .await?;
             if result["status"] != "committed" || result["recordHash"] != hex::encode(hash) {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
@@ -206,15 +215,13 @@ impl LoroE2eeRuntimeEngine {
         id_hasher.update(view.epoch.to_be_bytes());
         let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
         let receipt = cloud
-            .call_convex(
-                "mutation",
-                "e2eeMailbox:put",
-                Some(&ws.0),
-                json!({
-                   "workspaceId":ws.0, "credential":owner.credential_hex.as_str(), "id":mailbox_id,
-                   "frameHex":frame_hex,"includeReceipt":true
-                }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
+                workspace_id: ws.0.clone(),
+                credential: owner.credential_hex.clone(),
+                id: mailbox_id,
+                frame_hex: frame_hex.clone(),
+                include_receipt: true,
+            })
             .await?;
         if receipt["frameHex"] != frame_hex {
             return Err(invalid());

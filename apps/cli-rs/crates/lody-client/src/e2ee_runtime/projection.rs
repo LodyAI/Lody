@@ -3,7 +3,7 @@ use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine, legacy};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
     E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
-    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2, VerifiedNamespaceEncryption,
 };
 use crate::port::E2eeState;
 use crate::rooms::{device_notes_flock_id, flock_put, json_from_wire_value};
@@ -18,8 +18,8 @@ use lody_ports::{
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::Role;
 use loro_e2ee::{LedgerCheckpointPayload, RuntimeStatusSnapshot, WipeReason};
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockOp, FlockScanQuery};
-use loro_repo_client::{NamespaceConfig, ReadMode};
+use loro_repo_client::ReadMode;
+use loro_repo_client::loro_repo_types::{FlockOp, FlockScanQuery};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -90,20 +90,20 @@ async fn load_device_notes(
     workspace_id: &WorkspaceId,
     mode: &WorkspaceSecurityMode,
 ) -> BTreeMap<String, DecryptedDeviceNote> {
-    if !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+    let Ok(verified_enc) = VerifiedNamespaceEncryption::from_security_mode(workspace_id, mode)
+    else {
+        return BTreeMap::new();
+    };
+    if !matches!(verified_enc, VerifiedNamespaceEncryption::Encrypted { .. }) {
         return BTreeMap::new();
     }
     // Unlock and ledger verification precede registration of the new process's
     // grant. Never pull device notes with a stale persisted remote at startup.
-    let online = engine.content_remotes.read().contains(workspace_id);
+    let online = engine.has_content_remote(workspace_id);
     let ns = engine.repo_client.namespace(
         &workspace_id.0,
-        NamespaceConfig {
-            encryption: EncryptionPolicy::Encrypted,
-            writer: Some(super::DEFAULT_WRITER_ID.to_owned()),
-            remote_id: online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
-            ..NamespaceConfig::default()
-        },
+        verified_enc
+            .into_namespace_config(online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string())),
     );
     let flock = ns.flock(device_notes_flock_id(workspace_id));
     let read_mode = if online {
@@ -919,6 +919,10 @@ impl LoroE2eeRuntimeEngine {
         let by = optional_str(payload, "by").unwrap_or("approver");
         let cleaned_label = optional_str(payload, "label").and_then(clean_device_label);
         let mode = self.workspace_security_mode(workspace_id);
+        let verified_enc = VerifiedNamespaceEncryption::from_security_mode(workspace_id, &mode)?;
+        if matches!(verified_enc, VerifiedNamespaceEncryption::Encrypted { .. }) {
+            drop(self.seal_outbound_bytes(workspace_id, &[]).await?);
+        }
         let existing = load_device_notes(self, workspace_id, &mode).await;
 
         let op: FlockOp = match by {
@@ -962,24 +966,19 @@ impl LoroE2eeRuntimeEngine {
             }
         };
 
-        let remote_id = self
-            .control_backend
-            .profile()
-            .streams_sync_url()
-            .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string());
+        let remote_id = match &verified_enc {
+            VerifiedNamespaceEncryption::Encrypted { .. } => self
+                .has_content_remote(workspace_id)
+                .then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
+            VerifiedNamespaceEncryption::Plaintext => self
+                .control_backend
+                .profile()
+                .typed_streams_sync_url()?
+                .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
+        };
         let ns = self.repo_client.namespace(
             &workspace_id.0,
-            NamespaceConfig {
-                encryption: match mode {
-                    WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                    WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                        EncryptionPolicy::Plaintext
-                    }
-                },
-                writer: Some(super::DEFAULT_WRITER_ID.to_owned()),
-                remote_id,
-                ..NamespaceConfig::default()
-            },
+            verified_enc.into_namespace_config(remote_id),
         );
         let flock = ns.flock(device_notes_flock_id(workspace_id));
         flock
@@ -1498,4 +1497,153 @@ fn random_uuid_v4() -> PortResult<String> {
         u16::from_be_bytes([b[8], b[9]]),
         u64::from_be_bytes([0, 0, b[10], b[11], b[12], b[13], b[14], b[15]]),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_bridge::ClientHostBridge;
+    use async_trait::async_trait;
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
+    };
+    use loro_e2ee::MemE2eeStore;
+    use loro_repo_client::loro_repo_types::{ClientEnvelope, decode_json_body};
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, duplex};
+
+    struct TestBackend(ServerProfile);
+
+    #[async_trait]
+    impl AuthAndAccessPort for TestBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for TestBackend {
+        async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+        async fn mint_streams_sync_token_with_host_auth(
+            &self,
+            _w: &WorkspaceId,
+            _tok: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+
+    impl LodyControlBackend for TestBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.0
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    struct TestBridge;
+
+    #[async_trait]
+    impl ClientHostBridge for TestBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn write_device_note_rejects_unknown_security_mode_fail_closed() {
+        let (client_io, server_io) = duplex(16 * 1024);
+        let wire_requests = Arc::new(AtomicUsize::new(0));
+        let wire_requests_srv = Arc::clone(&wire_requests);
+        let srv = tokio::spawn(async move {
+            let (mut reader, _writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut buf = vec![0u8; len];
+                if reader.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                if decode_json_body::<ClientEnvelope>(&buf).is_ok() {
+                    wire_requests_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-dn".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: Some("https://streams.lody.ai".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let engine = LoroE2eeRuntimeEngine::new(
+            repo_client,
+            Arc::new(TestBackend(profile)),
+            Arc::new(TestBridge),
+            Arc::new(MemE2eeStore::new()),
+            Arc::new(VirtualClock::new(1_000)),
+        );
+        let ws = WorkspaceId("ws-unknown-dn".to_string());
+        assert_eq!(
+            engine.workspace_security_mode(&ws),
+            WorkspaceSecurityMode::Unknown
+        );
+
+        let err = engine
+            .handle_write_device_note(
+                &ws,
+                &json!({
+                    "deviceId": "11".repeat(32),
+                    "by": "approver",
+                    "label": "iPhone"
+                }),
+            )
+            .await
+            .expect_err("Unknown security mode must fail closed before opening namespace");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(wire_requests.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
 }

@@ -18,7 +18,7 @@ use loro_repo_client::loro_repo_types::{
     FlockScanQuery, FlockStateEntry, RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId,
 };
 use loro_repo_client::{FlockStateDelta, Namespace, Observed, ReadMode, RepoClient};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -264,7 +264,7 @@ impl WorkspaceCatalogData {
 
 pub(crate) struct WorkspaceCatalogCoordinator {
     workspace_id: WorkspaceId,
-    ns: Namespace,
+    ns: RwLock<Namespace>,
     repo_client: Arc<RepoClient>,
     clock: Arc<dyn ClockPort>,
     event_bus: Arc<ClientEventBus>,
@@ -290,7 +290,7 @@ impl WorkspaceCatalogCoordinator {
         let (change_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             workspace_id,
-            ns,
+            ns: RwLock::new(ns),
             repo_client,
             clock,
             event_bus,
@@ -303,6 +303,22 @@ impl WorkspaceCatalogCoordinator {
             tasks: Mutex::new(Vec::new()),
             machine_tasks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn namespace(&self) -> Namespace {
+        self.ns.read().clone()
+    }
+
+    pub(crate) fn replace_namespace(self: &Arc<Self>, ns: Namespace, remote_configured: bool) {
+        let prev_remote = self
+            .remote_configured
+            .swap(remote_configured, Ordering::AcqRel);
+        *self.ns.write() = ns;
+        if !prev_remote && remote_configured {
+            self.abort_all();
+            self.data.lock().baseline_ready = false;
+        }
+        self.start(remote_configured);
     }
 
     pub(crate) fn subscribe_changes(&self) -> watch::Receiver<u64> {
@@ -490,9 +506,9 @@ impl WorkspaceCatalogCoordinator {
     }
 
     pub(crate) async fn refresh_from_repo(&self, pull_once: bool) -> PortResult<()> {
+        let ns = self.namespace();
         if pull_once && self.remote_configured.load(Ordering::Acquire) {
-            match self
-                .ns
+            match ns
                 .sync_rooms(
                     vec![
                         RoomKey::meta(),
@@ -523,7 +539,7 @@ impl WorkspaceCatalogCoordinator {
         } else {
             ReadMode::LocalOnly
         };
-        if let Err(err) = self.ns.meta().read(read_mode).await {
+        if let Err(err) = ns.meta().read(read_mode).await {
             self.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
             return Err(map_client_err(err));
         }
@@ -538,8 +554,7 @@ impl WorkspaceCatalogCoordinator {
             };
 
         let ws_room = RoomKey::flock(workspace_flock_id(&self.workspace_id));
-        if let Err(err) = self
-            .ns
+        if let Err(err) = ns
             .flock(workspace_flock_id(&self.workspace_id))
             .scan(FlockScanQuery::default(), read_mode)
             .await
@@ -557,8 +572,7 @@ impl WorkspaceCatalogCoordinator {
         let mut machine_scans = BTreeMap::new();
         for mid in &meta_projected.machine_ids {
             let flock_id = machine_flock_id(&self.workspace_id, &MachineId(mid.clone()));
-            if let Ok(_entries) = self
-                .ns
+            if let Ok(_entries) = ns
                 .flock(flock_id.clone())
                 .scan(FlockScanQuery::default(), read_mode)
                 .await
@@ -573,8 +587,7 @@ impl WorkspaceCatalogCoordinator {
             }
         }
 
-        let presence_entries = self
-            .ns
+        let presence_entries = ns
             .ephemeral(RoomKey::meta(), "presence")
             .read()
             .await
@@ -664,9 +677,11 @@ impl WorkspaceCatalogCoordinator {
             }
         }));
 
+        let ns = self.namespace();
+
         // 2. Meta Flock observer (`RoomKey::meta()`)
         let meta_coord = Arc::clone(self);
-        let mut meta_obs = self.ns.meta().observe();
+        let mut meta_obs = ns.meta().observe();
         spawned.push(tokio::spawn(async move {
             while let Some(ev) = meta_obs.next().await {
                 match ev {
@@ -711,8 +726,7 @@ impl WorkspaceCatalogCoordinator {
 
         // 3. Workspace Flock observer (`{ws}:wf:workspace`)
         let ws_coord = Arc::clone(self);
-        let mut ws_obs = self
-            .ns
+        let mut ws_obs = ns
             .flock(workspace_flock_id(&self.workspace_id))
             .observe_state(vec![]);
         spawned.push(tokio::spawn(async move {
@@ -750,7 +764,7 @@ impl WorkspaceCatalogCoordinator {
 
         // 4. Ephemeral machine presence observer (`RoomKey::meta()` / `"presence"`)
         let pres_coord = Arc::clone(self);
-        let mut pres_obs = self.ns.ephemeral(RoomKey::meta(), "presence").observe();
+        let mut pres_obs = ns.ephemeral(RoomKey::meta(), "presence").observe();
         spawned.push(tokio::spawn(async move {
             let mut presence = crate::rooms::PresenceRows::default();
             while let Some(ev) = pres_obs.next().await {
@@ -777,7 +791,8 @@ impl WorkspaceCatalogCoordinator {
         if remote_configured {
             let status_coord = Arc::clone(self);
             spawned.push(tokio::spawn(async move {
-                let Ok(mut obs) = status_coord.ns.subscribe_remote_status(None).await else {
+                let ns = status_coord.namespace();
+                let Ok(mut obs) = ns.subscribe_remote_status(None).await else {
                     return;
                 };
                 while let Some(statuses) = obs.next().await {
@@ -859,8 +874,8 @@ impl WorkspaceCatalogCoordinator {
             }
             let coord = Arc::clone(self);
             let machine_id = mid.clone();
-            let mut obs = self
-                .ns
+            let ns = self.namespace();
+            let mut obs = ns
                 .flock(machine_flock_id(
                     &self.workspace_id,
                     &MachineId(mid.clone()),
@@ -947,19 +962,21 @@ impl CatalogSyncHub {
         remote_configured: bool,
     ) -> Arc<WorkspaceCatalogCoordinator> {
         let mut guard = self.workspaces.lock();
-        let coord = guard
-            .entry(workspace_id.clone())
-            .or_insert_with(|| {
-                WorkspaceCatalogCoordinator::new(
-                    workspace_id.clone(),
-                    ns,
-                    Arc::clone(&self.repo_client),
-                    Arc::clone(&self.clock),
-                    Arc::clone(&self.event_bus),
-                    Arc::clone(&self.runtime_gen),
-                )
-            })
-            .clone();
+        if let Some(existing) = guard.get(workspace_id).cloned() {
+            drop(guard);
+            existing.replace_namespace(ns, remote_configured);
+            return existing;
+        }
+        let coord = WorkspaceCatalogCoordinator::new(
+            workspace_id.clone(),
+            ns,
+            Arc::clone(&self.repo_client),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.event_bus),
+            Arc::clone(&self.runtime_gen),
+        );
+        guard.insert(workspace_id.clone(), Arc::clone(&coord));
+        drop(guard);
         coord.start(remote_configured);
         coord
     }
@@ -982,5 +999,119 @@ impl CatalogSyncHub {
         for (_ws, coord) in removed {
             coord.abort_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::VirtualClock;
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, FlockReadPage, RpcResult, ServerMessage, TxId,
+        decode_json_body, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn attach_workspace_rebinds_coordinator_to_promoted_namespace_on_online_upgrade() {
+        let (client_io, server_io) = duplex(256 * 1024);
+        let saw_remote_sync = Arc::new(AtomicBool::new(false));
+        let saw_remote_sync_srv = Arc::clone(&saw_remote_sync);
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let data = match env.request {
+                    ClientRequest::SyncRooms { remote_id, .. } => {
+                        if remote_id.as_deref() == Some(DEFAULT_REMOTE_ID) {
+                            saw_remote_sync_srv.store(true, Ordering::SeqCst);
+                        }
+                        RpcResult::SyncReport {
+                            tx_id: TxId(0),
+                            pushed_frames: 0,
+                            pulled_frames: 0,
+                            blocked_rooms: 0,
+                        }
+                    }
+                    ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(0),
+                        entries: Vec::new(),
+                    },
+                    ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(0),
+                        page: FlockReadPage {
+                            entries: Vec::new(),
+                            cursor: None,
+                            eof: true,
+                            examined_rows: 0,
+                            examined_bytes: 0,
+                        },
+                    },
+                    _ => RpcResult::Ack {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(0),
+                    },
+                };
+                let msg = ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data,
+                };
+                if let Ok(frame) = encode_length_prefixed(&msg) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+        let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
+        let hub = CatalogSyncHub::new(Arc::clone(&repo_client), clock, bus);
+        let ws = WorkspaceId("ws-promote-cat".to_string());
+
+        let offline_ns = repo_client.namespace(
+            &ws.0,
+            NamespaceConfig {
+                remote_id: None,
+                ..NamespaceConfig::default()
+            },
+        );
+        let coord = hub.attach_workspace(&ws, offline_ns, false);
+        coord.ensure_snapshot(true).await.expect("offline snapshot");
+        assert!(!saw_remote_sync.load(Ordering::SeqCst));
+
+        let promoted_ns = repo_client.namespace(
+            &ws.0,
+            NamespaceConfig {
+                remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+                ..NamespaceConfig::default()
+            },
+        );
+        let promoted_coord = hub.attach_workspace(&ws, promoted_ns, true);
+        assert!(Arc::ptr_eq(&coord, &promoted_coord));
+        promoted_coord
+            .ensure_snapshot(true)
+            .await
+            .expect("promoted online snapshot");
+        assert!(
+            saw_remote_sync.load(Ordering::SeqCst),
+            "promoted coordinator must switch to promoted_ns and sync remote"
+        );
+
+        hub.stop_all();
+        srv_task.abort();
     }
 }

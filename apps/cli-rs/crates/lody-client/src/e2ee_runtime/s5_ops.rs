@@ -3,14 +3,17 @@
 
 use super::LoroE2eeRuntimeEngine;
 use super::binding::{decode_hex_32, map_runtime_err};
+use super::pins::VerifiedPinProof;
 use super::projection::{format_safety_number_from_bytes, sample_state_event};
 use super::{DEFAULT_KEK_ID, s5_members_and_recovery};
 use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort};
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::{KeyInit as HmacKeyInit, Mac};
+use lody_core::GenesisHash;
 use lody_core::e2ee::machine_pairing::{
     LocalE2eePrepareResponseV2, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
     RemoteMachineOfferV2, UnsignedRemoteMachineOfferV2, remote_machine_summary_v2,
@@ -46,14 +49,33 @@ pub(super) const MACHINE_OFFER_TTL_MS: u64 = 30 * 60 * 1_000;
 const AUTO_PAIR_TTL_MS: u64 = 5 * 60 * 1_000;
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum MachineOfferLifecycle {
+    Offered,
+    ClaimVerified {
+        displayed_mac: String,
+        displayed_summary: String,
+    },
+    Admitting {
+        displayed_mac: String,
+        displayed_summary: String,
+    },
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingMachineOfferState {
     pub(crate) workspace_id: String,
     pub(crate) offer: RemoteMachineOfferV2,
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
-    pub(crate) displayed_mac: Option<String>,
-    pub(crate) displayed_summary: Option<String>,
     pub(crate) expires_at: u64,
+    pub(crate) lifecycle: MachineOfferLifecycle,
+}
+
+fn is_retryable_machine_admit_error(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    ) || err.disposition.is_retryable()
 }
 
 fn normalize_summary(summary: &str) -> String {
@@ -664,20 +686,15 @@ impl LoroE2eeRuntimeEngine {
         };
 
         let created = cloud
-            .call_convex(
-                "action",
-                "e2eeWorkspaces:create",
-                None,
-                json!({
-                    "accountId": account_id,
-                    "name": trimmed,
-                    "slug": slug,
-                    "requestId": request_id,
-                    "genesisRecordHex": genesis_record_hex,
-                    "deviceCredentialHash": cred_hash_hex,
-                    "developerMode": true,
-                }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesCreate {
+                account_id,
+                name: trimmed,
+                slug,
+                request_id,
+                genesis_record_hex,
+                device_credential_hash: cred_hash_hex,
+                developer_mode: true,
+            })
             .await?;
 
         let workspace_id = created
@@ -705,16 +722,14 @@ impl LoroE2eeRuntimeEngine {
                 })?;
             drop(
                 cloud
-                    .call_convex(
-                        "action",
-                        "e2eeWorkspaces:appendRecord",
-                        Some(&workspace_id),
-                        json!({
-                            "workspaceId": workspace_id,
-                            "requestId": hex::encode(rec_hash),
-                            "recordHex": hex::encode(&ev.signed_event_cbor),
-                        }),
-                    )
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                        workspace_id: workspace_id.clone(),
+                        request_id: hex::encode(rec_hash),
+                        record_hex: hex::encode(&ev.signed_event_cbor),
+                        credential_hash: None,
+                        machine_pairing_session_id: None,
+                        evidence_hex: None,
+                    })
                     .await?,
             );
         }
@@ -726,12 +741,10 @@ impl LoroE2eeRuntimeEngine {
             .rewrap_kek(&real_kek, DEFAULT_KEK_ID)
             .await
             .map_err(|e| map_runtime_err(&e))?;
-        self.verify_and_pin_mode(
-            &real_ws,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis_hash.clone(),
-            },
-        )?;
+        self.commit_verified_pin(VerifiedPinProof::from_verified_workspace_create(
+            real_ws.clone(),
+            GenesisHash::from_bytes(gid),
+        ))?;
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
@@ -798,16 +811,12 @@ impl LoroE2eeRuntimeEngine {
                 let id = format!("autopair-{}", hex::encode(random_bytes::<12>()?));
                 let rec = if let Some(rpc) = cloud {
                     let reply = rpc
-                        .call_convex(
-                            "mutation",
-                            "e2eeAutomaticPairing:exchange",
-                            Some(&ws),
-                            json!({
-                                "operation": "announce",
-                                "workspaceId": ws,
-                                "genesisHash": genesis_hash,
-                                "deviceName": device_name,
-                            }),
+                        .call_e2ee_endpoint(
+                            E2eeConvexEndpoint::E2eeAutomaticPairingExchangeAnnounce {
+                                workspace_id: ws.clone(),
+                                genesis_hash: genesis_hash.clone(),
+                                device_name: device_name.clone(),
+                            },
                         )
                         .await?;
                     E2eeAutoPairRecord {
@@ -871,12 +880,9 @@ impl LoroE2eeRuntimeEngine {
                     .collect();
                 if let Some(rpc) = cloud
                     && let Ok(remote) = rpc
-                        .call_convex(
-                            "query",
-                            "e2eeAutomaticPairing:pending",
-                            p.workspace_id.as_deref(),
-                            json!({}),
-                        )
+                        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeAutomaticPairingPending {
+                            workspace_id: p.workspace_id.clone(),
+                        })
                         .await
                     && let Some(arr) = remote.get("records").and_then(Value::as_array)
                 {
@@ -908,12 +914,10 @@ impl LoroE2eeRuntimeEngine {
                 })?;
                 if let Some(rpc) = cloud {
                     let remote = rpc
-                        .call_convex(
-                            "query",
-                            "e2eeAutomaticPairing:read",
-                            p.workspace_id.as_deref(),
-                            json!({ "id": id }),
-                        )
+                        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeAutomaticPairingRead {
+                            workspace_id: p.workspace_id.clone(),
+                            id: id.clone(),
+                        })
                         .await?;
                     if let Some(st) = remote.get("state").and_then(Value::as_str).and_then(|s| {
                         serde_json::from_value::<E2eeAutoPairState>(Value::String(s.to_string()))
@@ -966,15 +970,12 @@ impl LoroE2eeRuntimeEngine {
                 })?;
                 if let Some(rpc) = cloud {
                     drop(
-                        rpc.call_convex(
-                            "mutation",
-                            "e2eeAutomaticPairing:exchange",
-                            p.workspace_id.as_deref(),
-                            json!({
-                                "operation": "respond",
-                                "id": id,
-                                "terminal": terminal,
-                            }),
+                        rpc.call_e2ee_endpoint(
+                            E2eeConvexEndpoint::E2eeAutomaticPairingExchangeRespond {
+                                workspace_id: p.workspace_id.clone(),
+                                id: id.clone(),
+                                terminal,
+                            },
                         )
                         .await?,
                     );
@@ -1189,7 +1190,7 @@ impl LoroE2eeRuntimeEngine {
     async fn s5_e2ee_pair_list_pending(&self, _params: Value) -> PortResult<Value> {
         let cloud = self.require_cloud_rpc()?;
         let val = cloud
-            .call_convex("query", "e2eeAccountPairing:pending", None, json!({}))
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeAccountPairingPending)
             .await?;
         let items = val
             .as_array()
@@ -1391,7 +1392,12 @@ impl LoroE2eeRuntimeEngine {
                     None => DEFAULT_MACHINE_OFFER_TTL_MS,
                 };
                 let expires_at_ms = now_ms.saturating_add(ttl_ms);
-                let default_origin = self.control_backend.profile().server_origin.clone();
+                let default_origin = self
+                    .control_backend
+                    .profile()
+                    .server_origin_typed()?
+                    .as_str()
+                    .to_string();
                 let deployment_url = p
                     .deployment_url
                     .as_deref()
@@ -1451,16 +1457,11 @@ impl LoroE2eeRuntimeEngine {
 
                 drop(
                     cloud
-                        .call_convex(
-                            "mutation",
-                            "e2eeMachinePairing:begin",
-                            Some(&p.workspace_id),
-                            json!({
-                                "workspaceId": p.workspace_id,
-                                "credential": mat.credential_hex.as_str(),
-                                "offer": signed_offer,
-                            }),
-                        )
+                        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingBegin {
+                            workspace_id: p.workspace_id.clone(),
+                            credential: mat.credential_hex.clone(),
+                            offer: Box::new(signed_offer.clone()),
+                        })
                         .await?,
                 );
 
@@ -1479,9 +1480,8 @@ impl LoroE2eeRuntimeEngine {
                         workspace_id: p.workspace_id.clone(),
                         offer: signed_offer,
                         claim_secret: claim_secret_bytes,
-                        displayed_mac: None,
-                        displayed_summary: None,
                         expires_at: expires_at_ms,
+                        lifecycle: MachineOfferLifecycle::Offered,
                     },
                 );
 
@@ -1538,16 +1538,11 @@ impl LoroE2eeRuntimeEngine {
                 }
                 let mat = self.unseal_active_device_material(&ws).await?;
                 let reply = cloud
-                    .call_convex(
-                        "query",
-                        "e2eeMachinePairing:inspect",
-                        Some(&p.workspace_id),
-                        json!({
-                            "workspaceId": p.workspace_id,
-                            "credential": mat.credential_hex.as_str(),
-                            "pairingSessionId": offer_id,
-                        }),
-                    )
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingInspect {
+                        workspace_id: p.workspace_id.clone(),
+                        credential: mat.credential_hex.clone(),
+                        pairing_session_id: offer_id.clone(),
+                    })
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending").to_string();
                 let machine_id = extract_claimed_machine_id(&reply);
@@ -1592,17 +1587,34 @@ impl LoroE2eeRuntimeEngine {
                     let current = offers
                         .get_mut(&offer_id)
                         .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "offer closed"))?;
-                    if current.displayed_mac.get_or_insert_with(|| mac.to_owned()) != mac
-                        || current
-                            .displayed_summary
-                            .get_or_insert_with(|| summary.clone())
-                            != &summary
-                        || self.clock.now_epoch_ms().as_u64() >= current.expires_at
-                    {
+                    if self.clock.now_epoch_ms().as_u64() >= current.expires_at {
                         return Err(PortError::new(
                             PortErrorKind::Conflict,
                             "machine claim changed or expired",
                         ));
+                    }
+                    match &current.lifecycle {
+                        MachineOfferLifecycle::Offered => {
+                            current.lifecycle = MachineOfferLifecycle::ClaimVerified {
+                                displayed_mac: mac.to_owned(),
+                                displayed_summary: summary.clone(),
+                            };
+                        }
+                        MachineOfferLifecycle::ClaimVerified {
+                            displayed_mac,
+                            displayed_summary,
+                        }
+                        | MachineOfferLifecycle::Admitting {
+                            displayed_mac,
+                            displayed_summary,
+                        } => {
+                            if displayed_mac != mac || displayed_summary != &summary {
+                                return Err(PortError::new(
+                                    PortErrorKind::Conflict,
+                                    "machine claim changed or expired",
+                                ));
+                            }
+                        }
                     }
                     return encode_s5(
                         "e2eeMachineOffer",
@@ -1632,7 +1644,12 @@ impl LoroE2eeRuntimeEngine {
                         | "ready"
                         | "approved"
                 ) {
-                    self.pending_machine_offers.lock().await.remove(&offer_id);
+                    let mut offers = self.pending_machine_offers.lock().await;
+                    if offers.get(&offer_id).is_some_and(|entry| {
+                        !matches!(entry.lifecycle, MachineOfferLifecycle::Admitting { .. })
+                    }) {
+                        offers.remove(&offer_id);
+                    }
                 }
                 let final_status = match status_str.as_str() {
                     "admitted" | "ready" | "approved" => "approved".to_string(),
@@ -1660,36 +1677,35 @@ impl LoroE2eeRuntimeEngine {
                 let offer_id = p.offer_id.ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "offerId is required")
                 })?;
-                let pending = self
-                    .pending_machine_offers
-                    .lock()
-                    .await
-                    .get(&offer_id)
-                    .cloned()
-                    .ok_or_else(|| {
+                let pending = {
+                    let offers = self.pending_machine_offers.lock().await;
+                    let entry = offers.get(&offer_id).ok_or_else(|| {
                         PortError::new(
                             PortErrorKind::Conflict,
                             "claim_secret_lost: machine offer claim secret is unavailable",
                         )
                     })?;
-                if pending.workspace_id != p.workspace_id {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "machine offer workspaceId mismatch",
-                    ));
-                }
+                    if entry.workspace_id != p.workspace_id {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "machine offer workspaceId mismatch",
+                        ));
+                    }
+                    if matches!(entry.lifecycle, MachineOfferLifecycle::Admitting { .. }) {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "machine offer approval already in progress",
+                        ));
+                    }
+                    entry.clone()
+                };
                 let mat = self.unseal_active_device_material(&ws).await?;
                 let reply = cloud
-                    .call_convex(
-                        "query",
-                        "e2eeMachinePairing:inspect",
-                        Some(&p.workspace_id),
-                        json!({
-                            "workspaceId": p.workspace_id,
-                            "credential": mat.credential_hex.as_str(),
-                            "pairingSessionId": offer_id,
-                        }),
-                    )
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingInspect {
+                        workspace_id: p.workspace_id.clone(),
+                        credential: mat.credential_hex.clone(),
+                        pairing_session_id: offer_id.clone(),
+                    })
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending");
                 if status_str != "claimed" {
@@ -1762,24 +1778,83 @@ impl LoroE2eeRuntimeEngine {
                         "confirmation_summary_mismatch: machine confirmation summary does not match",
                     ));
                 }
-                let now = self.clock.now_epoch_ms().as_u64();
-                if now >= pending.expires_at
-                    || expires_at.is_some_and(|t| now >= t)
-                    || pending.displayed_mac.as_deref() != reply["claimMac"].as_str()
-                    || pending
-                        .displayed_summary
-                        .as_deref()
-                        .is_some_and(|s| s != summary)
-                    || target.machine_id != resolved_machine_id
-                    || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
                 {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "machine claim changed or expired",
-                    ));
+                    let mut offers = self.pending_machine_offers.lock().await;
+                    let current = offers.get_mut(&offer_id).ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            "claim_secret_lost: machine offer claim secret is unavailable",
+                        )
+                    })?;
+                    let now = self.clock.now_epoch_ms().as_u64();
+                    if now >= current.expires_at
+                        || expires_at.is_some_and(|t| now >= t)
+                        || target.machine_id != resolved_machine_id
+                        || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "machine claim changed or expired",
+                        ));
+                    }
+                    let next_lifecycle = match &current.lifecycle {
+                        MachineOfferLifecycle::ClaimVerified {
+                            displayed_mac,
+                            displayed_summary,
+                        } => {
+                            if Some(displayed_mac.as_str()) != reply["claimMac"].as_str()
+                                || displayed_summary != &summary
+                            {
+                                return Err(PortError::new(
+                                    PortErrorKind::Conflict,
+                                    "machine claim changed or expired",
+                                ));
+                            }
+                            MachineOfferLifecycle::Admitting {
+                                displayed_mac: displayed_mac.clone(),
+                                displayed_summary: displayed_summary.clone(),
+                            }
+                        }
+                        MachineOfferLifecycle::Admitting { .. } => {
+                            return Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "machine offer approval already in progress",
+                            ));
+                        }
+                        MachineOfferLifecycle::Offered => {
+                            return Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "machine claim changed or expired",
+                            ));
+                        }
+                    };
+                    current.lifecycle = next_lifecycle;
                 }
-                Box::pin(self.admit_machine(&ws, &mat, &offer_id, &target)).await?;
-                self.pending_machine_offers.lock().await.remove(&offer_id);
+
+                match Box::pin(self.admit_machine(&ws, &mat, &offer_id, &target)).await {
+                    Ok(()) => {
+                        self.pending_machine_offers.lock().await.remove(&offer_id);
+                    }
+                    Err(err) => {
+                        let mut offers = self.pending_machine_offers.lock().await;
+                        if is_retryable_machine_admit_error(&err) {
+                            if let Some(entry) = offers.get_mut(&offer_id)
+                                && let MachineOfferLifecycle::Admitting {
+                                    displayed_mac,
+                                    displayed_summary,
+                                } = &entry.lifecycle
+                            {
+                                entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
+                                    displayed_mac: displayed_mac.clone(),
+                                    displayed_summary: displayed_summary.clone(),
+                                };
+                            }
+                        } else {
+                            offers.remove(&offer_id);
+                        }
+                        return Err(err);
+                    }
+                }
                 encode_s5(
                     "e2eeMachineOffer",
                     E2eeMachineOfferResult {
@@ -1804,16 +1879,11 @@ impl LoroE2eeRuntimeEngine {
                 let mat = self.unseal_active_device_material(&ws).await?;
                 drop(
                     cloud
-                        .call_convex(
-                            "mutation",
-                            "e2eeMachinePairing:cancel",
-                            Some(&p.workspace_id),
-                            json!({
-                                "workspaceId": p.workspace_id,
-                                "credential": mat.credential_hex.as_str(),
-                                "pairingSessionId": offer_id,
-                            }),
-                        )
+                        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingCancel {
+                            workspace_id: p.workspace_id.clone(),
+                            credential: mat.credential_hex.clone(),
+                            pairing_session_id: offer_id.clone(),
+                        })
                         .await?,
                 );
                 let removed = self.pending_machine_offers.lock().await.remove(&offer_id);
@@ -1936,7 +2006,7 @@ async fn resolve_requester_pairing_context(
     let account_id = engine.current_account_id().await.ok();
     let cloud = engine.require_cloud_rpc()?;
     if let Ok(list_val) = cloud
-        .call_convex("query", "e2eeMembers:workspaces", None, json!({}))
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersWorkspaces)
         .await
     {
         let items = list_val
@@ -1983,12 +2053,9 @@ async fn resolve_requester_pairing_context(
     if let Some(ws_id) = requested_ws {
         let ws = WorkspaceId(ws_id.to_string());
         if let Ok(desc) = cloud
-            .call_convex(
-                "query",
-                "e2eeWorkspaces:describe",
-                Some(ws_id),
-                json!({ "workspaceId": ws_id }),
-            )
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
+                workspace_id: ws_id.to_string(),
+            })
             .await
             && let Some(genesis_hex) = desc["genesisHash"].as_str()
             && let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash")
@@ -2058,4 +2125,518 @@ pub(super) fn encode_s5<T: serde::Serialize>(method: &str, val: T) -> PortResult
             format!("serialize {method} result: {err}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::e2ee::E2eeCloudRpcPort;
+    use crate::host_bridge::{ClientHostBridge, KekCustodyPort};
+    use async_trait::async_trait;
+    use lody_core::e2ee::machine_pairing::{
+        LocalE2eePrepareResponseV2, MachineKeyProtection, remote_machine_claim_mac_v1,
+    };
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken,
+        UserId as PortUserId, VirtualClock,
+    };
+    use loro_e2ee::MemE2eeStore;
+    use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee::loro_e2ee_core::pq_sig::SignatureSeed;
+    use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+    use loro_e2ee::loro_e2ee_core::protocol::pairing::KeyBundle;
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, FlockReadPage, KEYRING_SECRET_FRAME_TAG, RpcResult,
+        ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+    use parking_lot::Mutex as SyncMutex;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::sync::Notify;
+
+    struct OfferTestBackend(ServerProfile);
+
+    #[async_trait]
+    impl AuthAndAccessPort for OfferTestBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<PortUserId>> {
+            Ok(Some(PortUserId("user-race-owner".to_string())))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for OfferTestBackend {
+        async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+        async fn mint_streams_sync_token_with_host_auth(
+            &self,
+            _w: &WorkspaceId,
+            _tok: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+
+    impl LodyControlBackend for OfferTestBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.0
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct TestKekPort {
+        wrapped: SyncMutex<BTreeMap<(String, String), Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl KekCustodyPort for TestKekPort {
+        async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .wrapped
+                .lock()
+                .get(&(namespace.to_string(), key_id.to_string()))
+                .cloned())
+        }
+
+        async fn store_kek(
+            &self,
+            namespace: &str,
+            key_id: &str,
+            wrapped_kek: &[u8],
+        ) -> PortResult<()> {
+            self.wrapped.lock().insert(
+                (namespace.to_string(), key_id.to_string()),
+                wrapped_kek.to_vec(),
+            );
+            Ok(())
+        }
+
+        async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
+            self.wrapped
+                .lock()
+                .remove(&(namespace.to_string(), key_id.to_string()));
+            Ok(())
+        }
+
+        async fn wrap_kek(
+            &self,
+            namespace: &str,
+            key_id: &str,
+            plaintext_kek: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            let mut out = vec![0x5Au8];
+            out.extend_from_slice(plaintext_kek);
+            self.wrapped
+                .lock()
+                .insert((namespace.to_string(), key_id.to_string()), out.clone());
+            Ok(Some(out))
+        }
+
+        async fn unwrap_kek(
+            &self,
+            namespace: &str,
+            key_id: &str,
+            wrapped_kek: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            let key = (namespace.to_string(), key_id.to_string());
+            if self.wrapped.lock().get(&key).map(Vec::as_slice) != Some(wrapped_kek)
+                || wrapped_kek.first() != Some(&0x5Au8)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "wrapped kek mismatch",
+                ));
+            }
+            Ok(Some(wrapped_kek[1..].to_vec()))
+        }
+    }
+
+    struct OfferTestBridge {
+        kek: TestKekPort,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for OfferTestBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("host-tok".to_string()))
+        }
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(&self.kek)
+        }
+    }
+
+    struct RaceCloudRpc {
+        cloud: Arc<SimControlCloud>,
+        gid: SyncMutex<Option<[u8; 32]>>,
+        expected_offer_id: SyncMutex<Option<String>>,
+        fail_next_append_retryable: AtomicBool,
+        admit_calls: AtomicUsize,
+        admit_started: Arc<Notify>,
+        admit_release: Arc<Notify>,
+        claimed_reply: SyncMutex<Option<Value>>,
+    }
+
+    #[async_trait]
+    impl E2eeCloudRpcPort for RaceCloudRpc {
+        async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+            match endpoint {
+                E2eeConvexEndpoint::E2eeMachinePairingBegin { offer, .. } => {
+                    *self.expected_offer_id.lock() = Some(hex::encode(offer.pairing_session_id));
+                    Ok(json!({ "ok": true }))
+                }
+                E2eeConvexEndpoint::E2eeMachinePairingInspect {
+                    pairing_session_id, ..
+                } => {
+                    assert_eq!(
+                        self.expected_offer_id.lock().as_deref(),
+                        Some(pairing_session_id.as_str())
+                    );
+                    Ok(self
+                        .claimed_reply
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| json!({ "status": "pending" })))
+                }
+                E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    request_id,
+                    record_hex,
+                    ..
+                } => {
+                    if self
+                        .fail_next_append_retryable
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        return Err(PortError::retryable("transient network failure", None));
+                    }
+                    self.admit_calls.fetch_add(1, Ordering::SeqCst);
+                    self.admit_started.notify_one();
+                    self.admit_release.notified().await;
+                    let gid = self
+                        .gid
+                        .lock()
+                        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing gid"))?;
+                    let page = self
+                        .cloud
+                        .fetch_ledger_events(&gid, 0, 128)
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    let head_seq = page.events.last().map_or(0, |e| e.seq);
+                    let raw = hex::decode(&record_hex)
+                        .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
+                    let _receipt = self
+                        .cloud
+                        .append_ledger_event(&gid, head_seq, raw)
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    Ok(json!({ "status": "committed", "recordHash": request_id }))
+                }
+                E2eeConvexEndpoint::E2eeMailboxPut { frame_hex, .. } => {
+                    Ok(json!({ "frameHex": frame_hex }))
+                }
+                other => Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("unexpected endpoint in RaceCloudRpc: {}", other.path()),
+                )),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn e2ee_machine_offer_concurrent_double_approve_allows_only_one_after_retryable_rollback()
+    {
+        let (client_io, server_io) = duplex(64 * 1024);
+        let wire_srv = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if payload.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                    if let Ok((k_env, _secret)) = decode_keyring_secret_frame(&payload) {
+                        let reply = ServerMessage::Ok {
+                            req_id: k_env.req_id,
+                            data: RpcResult::Ack {
+                                tx_id: TxId(0),
+                                room_tx_id: TxId(0),
+                            },
+                        };
+                        if let Ok(frame) = encode_length_prefixed(&reply)
+                            && (writer.write_all(&frame).await.is_err()
+                                || writer.flush().await.is_err())
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                    continue;
+                };
+                let data = match env.request {
+                    ClientRequest::SyncRooms { .. } | ClientRequest::SyncNamespace { .. } => {
+                        RpcResult::SyncReport {
+                            tx_id: TxId(0),
+                            pushed_frames: 0,
+                            pulled_frames: 0,
+                            blocked_rooms: 0,
+                        }
+                    }
+                    ClientRequest::FlockScan { .. } | ClientRequest::FlockReadMany { .. } => {
+                        RpcResult::FlockEntries {
+                            tx_id: TxId(0),
+                            room_tx_id: TxId(0),
+                            entries: Vec::new(),
+                        }
+                    }
+                    ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(0),
+                        page: FlockReadPage {
+                            entries: Vec::new(),
+                            cursor: None,
+                            eof: true,
+                            examined_rows: 0,
+                            examined_bytes: 0,
+                        },
+                    },
+                    _ => RpcResult::Ack {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(0),
+                    },
+                };
+                let msg = ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data,
+                };
+                if let Ok(frame) = encode_length_prefixed(&msg)
+                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+                {
+                    break;
+                }
+            }
+        });
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let cloud = Arc::new(SimControlCloud::default());
+        let race_cloud = Arc::new(RaceCloudRpc {
+            cloud: Arc::clone(&cloud),
+            gid: SyncMutex::new(None),
+            expected_offer_id: SyncMutex::new(None),
+            fail_next_append_retryable: AtomicBool::new(true),
+            admit_calls: AtomicUsize::new(0),
+            admit_started: Arc::new(Notify::new()),
+            admit_release: Arc::new(Notify::new()),
+            claimed_reply: SyncMutex::new(None),
+        });
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-race".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let ws = WorkspaceId("ws-offer-race".to_string());
+        let membership_id = [0x33u8; 16];
+        let engine = Arc::new(
+            LoroE2eeRuntimeEngine::new(
+                repo_client,
+                Arc::new(OfferTestBackend(profile)),
+                Arc::new(OfferTestBridge {
+                    kek: TestKekPort::default(),
+                }),
+                Arc::new(MemE2eeStore::new()),
+                Arc::new(VirtualClock::new(1_760_000_000_000)),
+            )
+            .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
+            .with_cloud_rpc(Arc::clone(&race_cloud) as Arc<dyn E2eeCloudRpcPort>),
+        );
+
+        let created_group = engine
+            .handle_create_group(
+                &ws,
+                &json!({
+                    "userId": "user-race-owner",
+                    "membershipId": hex::encode(membership_id)
+                }),
+            )
+            .await
+            .expect("create group");
+        let gid_hex = created_group["genesisHash"].as_str().expect("genesisHash");
+        let gid: [u8; 32] = hex::decode(gid_hex)
+            .expect("hex")
+            .try_into()
+            .expect("32B gid");
+        *race_cloud.gid.lock() = Some(gid);
+
+        let created = engine
+            .s5_e2ee_machine_offer(json!({
+                "operation": "create",
+                "workspaceId": ws.0,
+                "machineId": "m-race"
+            }))
+            .await
+            .expect("create offer");
+        let offer_id = created["offerId"].as_str().expect("offerId").to_string();
+        let claim_secret_hex = created["claimSecret"].as_str().expect("claimSecret");
+        let claim_secret: [u8; 32] = hex::decode(claim_secret_hex)
+            .expect("secret hex")
+            .try_into()
+            .expect("32B claim secret");
+        let psid: [u8; 16] = hex::decode(&offer_id)
+            .expect("offer hex")
+            .try_into()
+            .expect("16B psid");
+
+        let machine_secrets = NodeDeviceSecrets {
+            transport_seed: [0x11; 32],
+            encryption_seed: [0x22; 32],
+            signature_seed: [0x33; 32],
+        };
+        let machine_profile = ProtocolProfile::LODY_V1;
+        let machine_identity = machine_secrets
+            .derive_identity(&machine_profile)
+            .expect("derive identity");
+        let material = LocalE2eePrepareResponseV2::build_signed(
+            "m-race".to_string(),
+            gid,
+            membership_id,
+            psid,
+            KeyBundle {
+                control_public_key: machine_identity.control_public_key,
+                signing_public_key: machine_identity.signing_public_key,
+                encryption_public_key: machine_identity.encryption_public_key,
+                transport_public_key: machine_identity.transport_public_key,
+            },
+            [0x42u8; 32],
+            MachineKeyProtection::OsKeystore,
+            &SignatureSeed::from_bytes(machine_secrets.signature_seed),
+            &machine_profile,
+        )
+        .expect("build signed prepare material");
+        let claim_mac =
+            remote_machine_claim_mac_v1(&claim_secret, &psid, &gid, &material).expect("claim mac");
+        *race_cloud.claimed_reply.lock() = Some(json!({
+            "status": "claimed",
+            "machineId": "m-race",
+            "claimMac": hex::encode(claim_mac),
+            "material": material,
+            "expiresAt": 1_760_000_600_000u64,
+        }));
+
+        let polled = engine
+            .s5_e2ee_machine_offer(json!({
+                "operation": "poll",
+                "workspaceId": ws.0,
+                "offerId": offer_id
+            }))
+            .await
+            .expect("poll offer");
+        assert_eq!(polled["status"], "claimed");
+        assert_eq!(polled["autoApproved"], false);
+        let summary = polled["confirmationSummary"]
+            .as_str()
+            .expect("confirmationSummary")
+            .to_string();
+
+        // Retryable admit failure must roll Admitting back to ClaimVerified.
+        let retry_err = engine
+            .s5_e2ee_machine_offer(json!({
+                "operation": "approve",
+                "workspaceId": ws.0,
+                "offerId": offer_id,
+                "machineId": "m-race",
+                "confirmationSummary": summary
+            }))
+            .await
+            .expect_err("transient append error should fail first approve");
+        assert_eq!(retry_err.kind, PortErrorKind::Unavailable);
+        {
+            let offers = engine.pending_machine_offers.lock().await;
+            let state = offers
+                .get(&offer_id)
+                .expect("offer kept after retryable error");
+            assert!(matches!(
+                state.lifecycle,
+                MachineOfferLifecycle::ClaimVerified { .. }
+            ));
+        }
+
+        // Concurrent double approve: task 1 pauses in Admitting; task 2 must reject immediately.
+        let engine1 = Arc::clone(&engine);
+        let approve_params = json!({
+            "operation": "approve",
+            "workspaceId": ws.0,
+            "offerId": offer_id,
+            "machineId": "m-race",
+            "confirmationSummary": summary
+        });
+        let p1 = approve_params.clone();
+        let mut t1 = tokio::spawn(async move { engine1.s5_e2ee_machine_offer(p1).await });
+        tokio::select! {
+            () = race_cloud.admit_started.notified() => {}
+            res = &mut t1 => panic!("first approve exited before reaching admit stage: {res:?}"),
+        }
+
+        let second_err = engine
+            .s5_e2ee_machine_offer(approve_params)
+            .await
+            .expect_err("second concurrent approve must fail closed");
+        assert_eq!(second_err.kind, PortErrorKind::Conflict);
+        assert!(second_err.message.contains("already in progress"));
+
+        race_cloud.admit_release.notify_one();
+        let first_ok = t1
+            .await
+            .expect("join approve task 1")
+            .expect("first approve should succeed");
+        assert_eq!(first_ok["status"], "approved");
+        assert_eq!(first_ok["autoApproved"], false);
+        assert_eq!(race_cloud.admit_calls.load(Ordering::SeqCst), 1);
+        assert!(engine.pending_machine_offers.lock().await.is_empty());
+        wire_srv.abort();
+    }
 }

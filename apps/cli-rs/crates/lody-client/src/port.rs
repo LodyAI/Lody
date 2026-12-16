@@ -1,7 +1,7 @@
 use crate::doc_bridge::ExternalDocBridgePort;
 use crate::e2ee::ClientE2eeEngine;
 use async_trait::async_trait;
-use lody_core::ServerProfile;
+use lody_core::{ServerProfile, StreamsSyncUrl};
 use lody_ports::{
     EpochMs, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     WorkspaceId, WorkspaceSecurityMode,
@@ -11,6 +11,45 @@ use serde_json::Value;
 use std::path::PathBuf;
 use tokio::sync::broadcast;
 
+/// Orthogonal network connectivity policy (`R02`).
+///
+/// Decoupled from [`WorkspaceRolePolicy`] so offline-local mode never silently
+/// changes workspace role permissions and read-only roles (`viewer`/`guest`)
+/// keep online Streams sync and E2EE unlock capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectivityMode {
+    Online {
+        streams_sync_url: Option<StreamsSyncUrl>,
+    },
+    OfflineLocalOnly,
+}
+
+impl ConnectivityMode {
+    /// Returns the configured [`StreamsSyncUrl`] only when online.
+    pub fn streams_sync_url(&self) -> Option<&StreamsSyncUrl> {
+        match self {
+            Self::Online { streams_sync_url } => streams_sync_url.as_ref(),
+            Self::OfflineLocalOnly => None,
+        }
+    }
+
+    /// Returns `true` when operating in local-only offline mode.
+    pub const fn is_offline(&self) -> bool {
+        matches!(self, Self::OfflineLocalOnly)
+    }
+}
+
+/// Orthogonal workspace role write policy (`R02`).
+///
+/// Enforced identically regardless of [`ConnectivityMode`] so `viewer`/`guest`
+/// roles get the exact same write rejections online and offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceRolePolicy {
+    #[default]
+    ReadWrite,
+    ReadOnlyRole,
+}
+
 /// Startup configuration passed to [`LodyClientPort::start`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +58,20 @@ pub struct ClientStartConfig {
     pub base_data_dir: PathBuf,
     pub initial_workspace_id: Option<WorkspaceId>,
     pub read_only_offline: bool,
+}
+
+impl ClientStartConfig {
+    /// Resolves the strongly-typed [`ConnectivityMode`] from `read_only_offline`
+    /// and `server_profile.typed_streams_sync_url()`.
+    pub fn connectivity_mode(&self) -> PortResult<ConnectivityMode> {
+        if self.read_only_offline {
+            Ok(ConnectivityMode::OfflineLocalOnly)
+        } else {
+            Ok(ConnectivityMode::Online {
+                streams_sync_url: self.server_profile.typed_streams_sync_url()?,
+            })
+        }
+    }
 }
 
 /// Unified client command enum covering the nine core client domains plus a
