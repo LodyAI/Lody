@@ -570,7 +570,9 @@ export interface MobileSelfhostServer {
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 function isAllowedOrigin(origin: string): boolean {
-  return /^(?:capacitor:\/\/localhost|lody:\/\/\S*|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
+  // Electron main's Better Auth requests carry `Origin: lody:/`, which Chromium sends as
+  // the opaque origin `null` and then enforces CORS on the response.
+  return /^(?:null|capacitor:\/\/localhost|lody:\/\/\S*|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
     origin
   );
 }
@@ -606,6 +608,8 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
       'Producer-Seq',
       'If-None-Match',
       'Stream-TTL',
+      'User-Agent',
+      'X-Skip-Oauth-Proxy',
     ].join(', ')
   );
   res.setHeader(

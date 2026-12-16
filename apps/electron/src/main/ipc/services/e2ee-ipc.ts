@@ -3265,6 +3265,13 @@ export class E2eeIpc extends ProductWindowIpcService {
           ? 'e2ee_member_management_conflict'
           : 'e2ee_management_conflict'
       )
+    // The publishing device distributes a newly published epoch to remaining recipients
+    // (machines included). Publication already succeeded, so a failed round leaves the
+    // command's result unchanged.
+    if (command.type === 'rotate' || command.type === 'revokeAndRotate')
+      await this.refreshLedger(workspaceId, { keyMode: 'distribute' }).catch((error) => {
+        console.warn('[e2ee] post-rotation key distribution failed', error)
+      })
   }
   @IpcMethod()
   async updateKeys(workspaceId: string) {

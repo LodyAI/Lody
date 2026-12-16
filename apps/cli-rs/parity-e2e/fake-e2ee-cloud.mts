@@ -648,6 +648,8 @@ export async function startFakeE2eeCloud(options: {
         }
         if (url.pathname === '/__audit/violations' && req.method === 'GET')
           return json(200, audit.getViolations());
+        if (url.pathname === '/__audit/plaintext-attachment-hits' && req.method === 'GET')
+          return json(200, [...plaintextAttachmentHits]);
         if (url.pathname === '/__control/upgrade-record' && req.method === 'POST') {
           const input = JSON.parse(body.toString('utf8')) as {
             workspaceId: string;
