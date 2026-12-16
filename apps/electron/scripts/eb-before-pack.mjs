@@ -11,6 +11,7 @@ import {
   installEmbeddedSqliteBinding
 } from './cli-native-deps.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
+import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
 
 // electron-builder Arch enum (electron-builder/out/index Arch).
@@ -56,4 +57,8 @@ export default async function beforePack(context) {
   installEmbeddedEsbuildBinary({ platform, arch: archName })
   installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })
+  const rustStage = stageRustCliBinaryForTarget({ platform, arch: archName })
+  if (rustStage.staged) {
+    console.log(`[rust-cli] staged ${rustStage.binaryName} (${platform}-${archName})`)
+  }
 }
