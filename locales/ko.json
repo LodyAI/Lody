@@ -5179,6 +5179,7 @@
   "machinePairing.cancelFailed": "이 요청을 취소할 수 없습니다",
   "machinePairing.cancelled": "이 연결 요청이 취소되었습니다.",
   "machinePairing.claimed": "머신 로그인 중",
+  "machinePairing.claimedSlowHint": "예상보다 오래 걸리나요? 원격 머신의 터미널을 확인하거나 재설치 없이 `lody daemon restart`를 실행해 다시 시도하세요.",
   "machinePairing.cliOptionDescription": "연결하려는 머신에서 이 명령을 실행하세요.",
   "machinePairing.cliOptionTitle": "명령줄",
   "machinePairing.commandCopied": "명령이 복사되었습니다",

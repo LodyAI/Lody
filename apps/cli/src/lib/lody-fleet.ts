@@ -1288,25 +1288,28 @@ export class LodyFleet {
       else await this.stopWorkspace(workspaceId);
     }
 
-    // Workspace repos are independent SQLite databases. Start a small bounded
-    // batch concurrently so one slow workspace does not serialize fleet readiness.
+    // Workspace repos are independent SQLite databases. Start up to
+    // FLEET_WORKSPACE_START_CONCURRENCY workspaces via a sliding worker pool so
+    // one slow workspace never head-of-line blocks remaining workspaces from
+    // starting and registering machine access.
     const workspacesToStart = next.filter(
       (workspace) =>
         !this.runtimes.has(workspace.id) &&
         !this.waitingForPairing.has(workspace.id) &&
         !this.quarantinedWorkspaceIds.has(workspace.id)
     );
-    for (
-      let index = 0;
-      index < workspacesToStart.length;
-      index += FLEET_WORKSPACE_START_CONCURRENCY
-    ) {
-      await Promise.all(
-        workspacesToStart
-          .slice(index, index + FLEET_WORKSPACE_START_CONCURRENCY)
-          .map(async (workspace) => await this.startWorkspace(workspace))
-      );
-    }
+    let nextWorkspaceIndex = 0;
+    const workerCount = Math.min(FLEET_WORKSPACE_START_CONCURRENCY, workspacesToStart.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!this.stopped && nextWorkspaceIndex < workspacesToStart.length) {
+          const workspace = workspacesToStart[nextWorkspaceIndex++];
+          if (workspace) {
+            await this.startWorkspace(workspace);
+          }
+        }
+      })
+    );
 
     this.runtimeStateReporter.clearIssue('workspace_list_apply_failed');
     this.refreshRuntimeState();

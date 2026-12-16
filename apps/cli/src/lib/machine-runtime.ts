@@ -213,7 +213,6 @@ export class MachineRuntime {
   private resourceMonitor: CliResourceMonitor | null = null;
   private initialized = false;
   private remoteBridgeAttached = false;
-  private remoteServicesActivated = false;
   // Serialize attach, detach and revoke. Attach must not wait for meta sync and delay revocation.
   private bridgeTransitionQueue: Promise<unknown> = Promise.resolve();
 
@@ -354,16 +353,19 @@ export class MachineRuntime {
   }
 
   private activateRemoteServices(handler: MessageHandler): void {
-    if (this.remoteServicesActivated) {
-      return;
-    }
-    this.remoteServicesActivated = true;
-    void handler.activateRemoteServices();
+    void Promise.resolve(handler.activateRemoteServices()).catch((error: unknown) => {
+      this.options.logger.warn(
+        `Failed to activate remote services: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
   }
 
   async detachRemoteBridge(): Promise<void> {
     await this.runBridgeTransition(async () => {
       this.remoteBridgeAttached = false;
+      this.handler?.pauseMachineAccessRegistration?.();
       this.handler?.disableRemoteBackfill();
       await this.options.workspaceDocument.detachRemoteStreamsTransport();
     });
@@ -374,6 +376,7 @@ export class MachineRuntime {
     await this.runBridgeTransition(async () => {
       this.remoteBridgeAttached = false;
       const handler = this.requireHandler();
+      handler.pauseMachineAccessRegistration?.();
       handler.disableRemoteBackfill();
       await this.options.workspaceDocument.detachRemoteStreamsTransport();
       await handler.cancelActiveTurnsForRemoteRevocation();

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { fetchCliRuntimeState } from '@lody/cli-supervisor';
+import { MACHINE_PAIRING_TOKEN_PREFIX, type CliRuntimeState } from '@lody/shared';
 import {
   inspectLocalCliHost,
   requestLocalCliHostUpgrade,
@@ -85,10 +87,18 @@ export type InstallHostPorts = {
   terminate: (pid: number) => Promise<void>;
   /** The process runs as this OS user, so ending it cannot reach another account. */
   ownedByCurrentUser: (pid: number) => Promise<boolean>;
+  /** Local probe reader used to confirm cloud readiness after a pairing install. */
+  fetchRuntimeState?: () => Promise<CliRuntimeState | null>;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  pairingCloudTimeoutMs?: number;
+  pairingCloudPollIntervalMs?: number;
 };
 
 // The daemon Supervisor drains its Worker for 30 seconds, then confirms exit within 5.
 const TERMINATION_POLICY = { graceMs: 36_000, killWaitMs: 5_000 };
+const PAIRING_CLOUD_CONNECTION_TIMEOUT_MS = 15_000;
+const PAIRING_CLOUD_CONNECTION_POLL_MS = 500;
 
 const defaultHostPorts: InstallHostPorts = {
   interactive: !!process.stdin.isTTY && !!process.stdout.isTTY,
@@ -215,6 +225,49 @@ async function checkE2eeOffer(options: InstallOptions & { e2eeOffer: string }): 
     );
 }
 
+async function waitForPairingCloudConnection(
+  ports: InstallHostPorts
+): Promise<
+  | { status: 'connected' }
+  | { status: 'rejected'; detail?: string }
+  | { status: 'pending'; detail?: string }
+> {
+  const fetchState = ports.fetchRuntimeState ?? (() => fetchCliRuntimeState({ timeoutMs: 1_000 }));
+  const now = ports.now ?? Date.now;
+  const sleep =
+    ports.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }));
+  const timeoutMs = ports.pairingCloudTimeoutMs ?? PAIRING_CLOUD_CONNECTION_TIMEOUT_MS;
+  const pollIntervalMs = ports.pairingCloudPollIntervalMs ?? PAIRING_CLOUD_CONNECTION_POLL_MS;
+  const deadline = now() + timeoutMs;
+  let lastState: CliRuntimeState | null = null;
+
+  for (;;) {
+    lastState = await fetchState().catch(() => null);
+    if (
+      lastState?.backend?.authorization === 'authorized' &&
+      lastState.backend.connection === 'connected'
+    ) {
+      return { status: 'connected' };
+    }
+    if (lastState?.backend?.authorization === 'rejected') {
+      const authIssue = lastState.issues.find((issue) => issue.code === 'auth_token_invalid');
+      return { status: 'rejected', detail: authIssue?.message };
+    }
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      const subscriptionIssue = lastState?.issues.find(
+        (issue) => issue.code === 'workspace_subscription_error'
+      );
+      return { status: 'pending', detail: subscriptionIssue?.message };
+    }
+    await sleep(Math.min(pollIntervalMs, remaining));
+  }
+}
+
 /** Returns the exit code; only encrypted pairing can end non-zero without throwing. */
 export async function installManagedDaemon(
   options: InstallOptions,
@@ -305,9 +358,32 @@ export async function installManagedDaemon(
         );
       }
     }
-    if (options.start)
-      await runInstallCommand(service, ['daemon', 'start', '--skip-auth-check'], 240000);
-    else console.log(`Start this fixed entry with: "${service}" daemon start`);
+    const commandLabel = shimPath ? 'lody' : `"${service}"`;
+    if (options.start) {
+      try {
+        await runInstallCommand(service, ['daemon', 'start', '--skip-auth-check'], 240000);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new InstallActionRequiredError(
+          `Installed${options.auth ? ' and signed in' : ''}, but the daemon did not finish starting: ${detail}\nCheck \`${commandLabel} daemon logs\`, then retry with \`${commandLabel} daemon restart\`.`
+        );
+      }
+      if (
+        options.auth?.trim().startsWith(MACHINE_PAIRING_TOKEN_PREFIX) &&
+        getCliPlatformKind() === 'cloud'
+      ) {
+        const cloudReadiness = await waitForPairingCloudConnection(ports);
+        if (cloudReadiness.status === 'rejected') {
+          console.warn(
+            `The daemon started locally, but Lody Cloud rejected the machine credential${cloudReadiness.detail ? ` (${cloudReadiness.detail})` : ''}. Create a new pairing command in Lody and run \`${commandLabel} daemon restart --auth <token>\`.`
+          );
+        } else if (cloudReadiness.status === 'pending') {
+          console.warn(
+            `The daemon started locally, but has not finished connecting to Lody Cloud yet${cloudReadiness.detail ? ` (${cloudReadiness.detail})` : ''}. It keeps retrying in the background; if the Lody app stays on "Machine is signing in", check outbound HTTPS/WebSocket connectivity and run \`${commandLabel} daemon status\`, \`${commandLabel} daemon logs\`, or \`${commandLabel} daemon restart\`.`
+          );
+        }
+      }
+    } else console.log(`Start this fixed entry with: "${service}" daemon start`);
     if (!options.autostart)
       console.log(
         'Use the installed absolute executable with daemon-runner in your user service; preserve LODY_DATA_DIR.'
@@ -320,7 +396,7 @@ export async function installManagedDaemon(
         `  Command:   ${shimPath ?? `"${service}" (no lody command shim)`}`,
         `  Data:      ${getLodyDataDir()}`,
         `  Autostart: ${autostart}`,
-        `To uninstall: ${shimPath ? 'lody' : `"${service}"`} uninstall  (keeps your data; add --purge to delete it)`,
+        `To uninstall: ${commandLabel} uninstall  (keeps your data; add --purge to delete it)`,
       ].join('\n')
     );
   }

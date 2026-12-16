@@ -5180,6 +5180,7 @@
   "machinePairing.cancelFailed": "Impossible d'annuler cette demande",
   "machinePairing.cancelled": "Cette demande de connexion a été annulée.",
   "machinePairing.claimed": "Connexion de la machine en cours",
+  "machinePairing.claimedSlowHint": "Cela prend plus de temps que prévu ? Vérifiez le terminal de la machine distante ou exécutez `lody daemon restart` pour réessayer sans réinstaller.",
   "machinePairing.cliOptionDescription": "Exécutez cette commande sur la machine que vous souhaitez connecter.",
   "machinePairing.cliOptionTitle": "Ligne de commande",
   "machinePairing.commandCopied": "Commande copiée",
