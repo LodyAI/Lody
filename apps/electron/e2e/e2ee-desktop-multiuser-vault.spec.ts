@@ -27,8 +27,7 @@ async function launch(
   server: MobileSelfhostServer,
   site: string,
   cleanups: Array<() => Promise<void>>,
-  credentials = server.readyInfo.testAccount,
-  seed = false,
+  credentials = { ...server.readyInfo.testAccount, cliToken: server.cliToken },
   preview = false
 ) {
   const h = await harness()
@@ -39,8 +38,7 @@ async function launch(
   expect(await readdir(profile)).toEqual([])
   expect(await readdir(sandbox.dataDir)).toEqual([])
   const machineId = randomUUID()
-  if (seed)
-    h.seedCliAccount(sandbox.dataDir, { ...credentials, cliToken: server.cliToken, machineId })
+  h.seedCliAccount(sandbox.dataDir, { ...credentials, machineId })
   const env = sandbox.env({
     ...(await h.allocateE2eeHostEndpoint()),
     LODY_E2E_SELFHOST_URL: server.httpsOrigin,
@@ -184,7 +182,9 @@ async function journey(
     owner: Profile,
     id: string,
     server: MobileSelfhostServer,
-    fresh: (account?: typeof server.readyInfo.testAccount) => Promise<Profile>
+    fresh: (
+      account?: typeof server.readyInfo.testAccount & { cliToken: string }
+    ) => Promise<Profile>
   ) => Promise<void>,
   preview = false
 ) {
@@ -240,14 +240,7 @@ async function journey(
     })
     const site = await h.desktopAuthSite(server.httpsOrigin)
     cleanups.push(site.close)
-    const owner = await launch(
-      server,
-      site.url,
-      cleanups,
-      server.readyInfo.testAccount,
-      true,
-      preview
-    )
+    const owner = await launch(server, site.url, cleanups, undefined, preview)
     const id = await createWorkspace(owner, server)
     await body(owner, id, server, (account) => launch(server, site.url, cleanups, account))
   } catch (e) {
@@ -339,9 +332,24 @@ test('E6-MultiUser approved member reads history and loses access on removal and
       body: JSON.stringify({ email, password, name: 'Desktop member' })
     })
     expect(signup.ok).toBe(true)
-    const { user } = await signup.json()
+    const { user, token: memberSession } = await signup.json()
     expect(user.id).not.toBe(owner.userId)
-    const member = await fresh({ userId: user.id, email, password })
+    const code = await fetch(server.httpsOrigin + '/api/auth/device/code', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_id: 'lody-cli' })
+    })
+    expect(code.ok).toBe(true)
+    const approval = await fetch(server.httpsOrigin + '/api/cli/device/approve', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + memberSession, 'content-type': 'application/json' },
+      body: JSON.stringify({ userCode: (await code.json()).user_code })
+    })
+    expect(approval.ok).toBe(true)
+    const { apiKey: cliToken } = await approval.json()
+    expect(cliToken).toBeTruthy()
+    expect(cliToken).not.toBe(server.cliToken)
+    const member = await fresh({ userId: user.id, email, password, cliToken })
     const accepted = await member.ipc('auth.acceptInvitation', { invitationId: invitation.data.id })
     expect(accepted.error).toBeFalsy()
     const token = await member.ipc('auth.convexToken')
@@ -468,14 +476,14 @@ test('E4 encrypted schedule dispatches signed intent and rejects a changed signa
   })
 })
 
-test('Web Preview reads an encrypted candidate and renders it through the local endpoint', async () => {
+test('Web Preview verifies remote encrypted session/preview-status and renders the local endpoint', async () => {
   const html = randomUUID(),
-    message = randomUUID()
+    message = randomUUID(),
+    sid = randomUUID()
   await journey(
-    { html, message },
+    { html, message, rpcSession: `"sessionId":"${sid}"`, rpcMethod: 'session/preview-status' },
     async (owner, id, server) => {
       const h = await harness()
-      const sid = randomUUID()
       const { machineId, userId, ipc } = owner
       await h.session(ipc, id, sid, message)
       await h.previewSession(owner.sandbox.dataDir, id, machineId, userId, sid)
@@ -505,6 +513,10 @@ test('Web Preview reads an encrypted candidate and renders it through the local 
           })
           expect(remote.frames.length).toBeGreaterThan(0)
         }).toPass({ timeout: 15000 })
+        expect(await h.remotePreviewStatus(ipc, id, machineId, sid, userId)).toMatchObject({
+          ok: true,
+          result: { type: 'session/preview-status_response', sessionId: sid, success: true }
+        })
         const acquired = await local('session/preview-endpoint-acquire', {
           requestedByUserId: userId,
           target: site.target

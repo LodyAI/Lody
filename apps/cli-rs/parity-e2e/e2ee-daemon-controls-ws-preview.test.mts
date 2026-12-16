@@ -324,6 +324,7 @@ async function sendEncryptedRpcEx(opts: {
   signer?: any;
   signIntent?: boolean;
   tamperIntentSignature?: boolean;
+  intentMethod?: string;
   intentRig?: {
     workspaceId: string;
     genesis: Bytes.GenesisHash;
@@ -379,7 +380,7 @@ async function sendEncryptedRpcEx(opts: {
         ? params.sessionId
         : machineId);
     const contentDigest = createHash('sha256')
-      .update(canonicalIntentJson({ v: 1, method, params }))
+      .update(canonicalIntentJson({ v: 1, method: opts.intentMethod ?? method, params }))
       .digest();
     const signature = await Effect.runPromise(
       signExecutionIntent({
@@ -515,7 +516,14 @@ async function sendEncryptedRpcEx(opts: {
     })
   );
   const decoded = decodeE2eeRpcResponseBody(opened);
+  assert.equal(hex(decoded.requestId), reqIdHex);
   if (opts.feature) {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(sealed.length);
+    assert.equal(
+      hex(decoded.requestDigest),
+      createHash('sha256').update(length).update(sealed).digest('hex')
+    );
     const view = new DataView(
       decoded.payload.buffer,
       decoded.payload.byteOffset,
@@ -858,10 +866,10 @@ test(
           invalidVectors.push(
             { label: `${method}:unsigned`, method, params, extra: { signIntent: false } },
             {
-              label: `${method}:unsigned-feature`,
+              label: `${method}:malformed-feature-intent`,
               method,
-              params,
-              extra: { signIntent: false, feature: true },
+              params: { ...params, e2eeIntent: null },
+              extra: { feature: true },
             },
             {
               label: `${method}:tampered-sig`,
@@ -882,6 +890,27 @@ test(
               extra: { signIntent: true, intentRig: foreignRig },
             }
           );
+        }
+        invalidVectors.push({
+          label: 'session/preview-status:ambiguous-session',
+          method: 'session/preview-status',
+          params: { sessionId: targetSid, sourceSessionId: ctrlSid, requestedByUserId: rig.accountId },
+          extra: { feature: true },
+        });
+        for (const [label, extra] of Object.entries({
+          signature: { tamperIntentSignature: true },
+          expired: { expiresAtMs: Date.now() - 60_000 },
+          expiredWithoutIntent: { signIntent: false, expiresAtMs: Date.now() - 60_000 },
+          workspace: { intentRig: { ...rig, workspaceId: foreignRig.workspaceId } },
+          action: { intentMethod: 'session/preview-revoke' },
+          subject: { scope: ctrlSid },
+        })) {
+          invalidVectors.push({
+            label: `session/preview-status:${label}`,
+            method: 'session/preview-status',
+            params: { sessionId: targetSid, requestedByUserId: rig.accountId },
+            extra: { feature: true, signIntent: true, ...extra },
+          });
         }
         invalidVectors.push({
           label: 'session/cancel:wrong-workspace-seal',
@@ -944,10 +973,11 @@ test(
             sessionId: targetSid,
             turnId: turn1Id,
           },
-          signIntent: true,
+          feature: true,
         });
-        assert.equal(cancelRes.payload?.type, 'session/cancel_response');
-        assert.equal(cancelRes.payload?.success, true);
+        assert.equal(cancelRes.payload?.ok, true);
+        assert.equal(cancelRes.payload.result.type, 'session/cancel_response');
+        assert.equal(cancelRes.payload.result.success, true);
 
         await journeyDeps.waitFor(
           () => {
@@ -1352,7 +1382,7 @@ test(
               method: 'session/preview-status',
               params: { sessionId: targetSid, requestedByUserId: rig.accountId },
               signer: peerDev,
-              signIntent: true,
+              signIntent: false,
               feature: true,
               waitForResponse: false,
             });
@@ -1421,6 +1451,8 @@ test(
           `peerDev preview-status failed: ${JSON.stringify(peerPreviewOk)}`
         );
         assert.equal(peerPreviewOk?.result?.success, true);
+        assert.equal(peerPreviewOk.result.type, 'session/preview-status_response');
+        assert.equal(peerPreviewOk.result.sessionId, targetSid);
 
         function machineIdFrom(r: Rig) {
           return r.ownerMachineId;
@@ -1441,7 +1473,7 @@ test(
           method: 'session/preview-status',
           params: { sessionId: targetSid, requestedByUserId: rig.accountId },
           signer: intruderDev,
-          signIntent: true,
+          signIntent: false,
           feature: true,
           waitForResponse: false,
         });
@@ -1453,7 +1485,7 @@ test(
           method: 'session/preview-status',
           params: { sessionId: targetSid, requestedByUserId: 'spoofed-user-id' },
           signer: peerDev,
-          signIntent: true,
+          signIntent: false,
           feature: true,
         });
         assert.equal(
@@ -1528,7 +1560,7 @@ test(
           method: 'session/preview-status',
           params: { sessionId: targetSid, requestedByUserId: rig.accountId },
           signer: peerDev,
-          signIntent: true,
+          signIntent: false,
           feature: true,
           waitForResponse: false,
         });
@@ -1539,7 +1571,7 @@ test(
           method: 'session/preview-revoke',
           params: { sessionId: targetSid, requestedByUserId: rig.accountId },
           signer: peerDev,
-          signIntent: true,
+          signIntent: false,
           feature: true,
           waitForResponse: false,
         });

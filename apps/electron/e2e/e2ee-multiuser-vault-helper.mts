@@ -43,6 +43,10 @@ import {
 } from '../../../packages/shared/src/schedule-registry.ts'
 import type { ScheduleDocument } from '../../../packages/shared/src/schedule-types.ts'
 import { build } from '../../cli/node_modules/esbuild/lib/main.js'
+import { Effect } from '../../cli/node_modules/effect/dist/index.js'
+import { makeEncryptedStreamsChannel } from '../../../packages/loro-streams-rpc/src/e2ee-streams.ts'
+import { createLoroStreamsJsonStreamClient } from '../../../packages/loro-streams-rpc/src/rpc.ts'
+import { E2eeFeatureInputSchema } from '../../../packages/shared/src/e2ee-rpc.ts'
 
 export { startMobileSelfhostServer } from '../../cli-rs/parity-e2e/mobile-selfhost-server.mts'
 export {
@@ -373,6 +377,55 @@ export async function previewBinary(root: string, binary: string) {
     }
   })
   return staged
+}
+
+/** Electron owns the retained original and verifies the response from the Streams channel. */
+export async function remotePreviewStatus(
+  ipc: Invoke,
+  workspaceId: string,
+  machineId: string,
+  sessionId: string,
+  requestedByUserId: string
+) {
+  const input = E2eeFeatureInputSchema.parse({
+    requestId: randomUUID().replaceAll('-', ''),
+    request: {
+      workspaceId,
+      machineId,
+      method: 'session/preview-status',
+      params: { sessionId, requestedByUserId }
+    }
+  })
+  const prepared = await ipc('e2ee.prepareFeatureRpc', workspaceId, input)
+  assert.equal(prepared.requestId, input.requestId)
+  assert.equal(prepared.targetMachineId, machineId)
+  assert.equal(prepared.e2eeIntent, undefined)
+  const { token, gatewayBaseUrl } = await ipc(
+    'e2ee.contentStreamsToken',
+    workspaceId,
+    undefined,
+    true
+  )
+  const client = createLoroStreamsJsonStreamClient({
+    bucketId: 'lody-ec',
+    baseUrl: gatewayBaseUrl,
+    getToken: async () => token
+  })
+  return Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const channel = yield* makeEncryptedStreamsChannel({
+          workspaceId,
+          requesterDevice: prepared.requesterDevice,
+          requesterDeviceId: prepared.requesterDeviceId,
+          client,
+          acceptResponse: async (_, original, frame) =>
+            (await ipc('e2ee.acceptFeatureRpcResponse', workspaceId, original, frame)) ?? undefined
+        })
+        return yield* channel.send(prepared, input, 15000)
+      })
+    )
+  )
 }
 
 export async function previewSession(
