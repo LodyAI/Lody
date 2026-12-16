@@ -17,9 +17,7 @@ use lody_mobile_projection::{
     session_event_envelope, session_subscriptions_envelope,
 };
 use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::{
-    EphemeralEntryWire, RoomKey, RoomKind, RoostQuery, TxId, WireValue,
-};
+use loro_repo_client::loro_repo_types::{RoomKey, RoomKind, RoostQuery, TxId, WireValue};
 use loro_repo_client::{Namespace, Observed, ReadMode};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
@@ -835,7 +833,7 @@ impl WorkspaceSessionCoordinator {
             .ephemeral(session_presence_room(session_id), "presence")
             .read()
             .await
-            .map(|e| wire_entries_to_ephemeral(&e))
+            .map(|e| crate::rooms::PresenceRows::from_wire_entries(&e))
             .unwrap_or_default();
 
         {
@@ -1545,19 +1543,6 @@ impl SessionSyncHub {
             coord.abort_all();
         }
     }
-}
-
-fn wire_entries_to_ephemeral(entries: &[EphemeralEntryWire]) -> Vec<(String, Value)> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .value
-                .clone()
-                .and_then(|wire| json_from_wire_value(wire).ok())
-                .map(|val| (entry.key.clone(), val))
-        })
-        .collect()
 }
 
 fn doc_is_working_quick(st: &TrackedSession) -> bool {

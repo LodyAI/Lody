@@ -1,12 +1,17 @@
-use super::binding::{decode_hex_32, map_runtime_err, optional_str, require_str};
-use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine, legacy};
+use super::lifecycle::{LEGACY_PHASE, LEGACY_REASON, WorkspaceE2eeSlot, map_runtime_err};
+use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
     E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
-    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2, VerifiedNamespaceEncryption,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2, ExportedNotificationKey, ListedDeviceEntry,
+    VerifiedNamespaceEncryption,
 };
 use crate::port::E2eeState;
 use crate::rooms::{device_notes_flock_id, flock_put, json_from_wire_value};
+use crate::util::{
+    decode_hex_32, is_lowercase_hex_64, open_guarded_namespace, optional_str, random_uuid_v4,
+    require_str,
+};
 use lody_core::{
     RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2,
     RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2,
@@ -20,7 +25,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::types::Role;
 use loro_e2ee::{LedgerCheckpointPayload, RuntimeStatusSnapshot, WipeReason};
 use loro_repo_client::ReadMode;
 use loro_repo_client::loro_repo_types::{FlockOp, FlockScanQuery};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -78,33 +83,25 @@ pub(super) fn clean_device_label(raw: &str) -> Option<String> {
     (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
 }
 
-fn is_device_hex_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
 async fn load_device_notes(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     mode: &WorkspaceSecurityMode,
 ) -> BTreeMap<String, DecryptedDeviceNote> {
-    let Ok(verified_enc) = VerifiedNamespaceEncryption::from_security_mode(workspace_id, mode)
-    else {
-        return BTreeMap::new();
-    };
-    if !matches!(verified_enc, VerifiedNamespaceEncryption::Encrypted { .. }) {
+    if !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
         return BTreeMap::new();
     }
     // Unlock and ledger verification precede registration of the new process's
     // grant. Never pull device notes with a stale persisted remote at startup.
     let online = engine.has_content_remote(workspace_id);
-    let ns = engine.repo_client.namespace(
-        &workspace_id.0,
-        verified_enc
-            .into_namespace_config(online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string())),
-    );
+    let Ok(ns) = open_guarded_namespace(
+        &engine.repo_client,
+        workspace_id,
+        mode,
+        online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
+    ) else {
+        return BTreeMap::new();
+    };
     let flock = ns.flock(device_notes_flock_id(workspace_id));
     let read_mode = if online {
         ReadMode::PullOnce
@@ -134,7 +131,7 @@ async fn load_device_notes(
         let Ok(Value::String(device_id)) = json_from_wire_value(entry.key[1].clone()) else {
             continue;
         };
-        if !is_device_hex_id(&device_id) {
+        if !is_lowercase_hex_64(&device_id) {
             continue;
         }
         let Ok(val) = json_from_wire_value(entry.value) else {
@@ -176,6 +173,7 @@ struct ProjectedSnapshot {
     v2_state: E2eeStateV2,
     state_event: E2eeStateEvent,
     json_state: Value,
+    devices: Vec<ListedDeviceEntry>,
     should_emit_v1_unlocked: bool,
     active_epoch: Option<u32>,
 }
@@ -211,19 +209,18 @@ async fn sample_runtime_and_project(
     };
 
     let (runtime_opt, has_pending_pairing, pending_channel, entry_revoked_reason, key_id) = {
-        let guard = engine.workspaces.lock().await;
+        let guard = engine.workspaces.read();
         match guard.get(workspace_id) {
-            Some(entry) => (
-                Some(Arc::clone(&entry.runtime)),
-                entry.pending_pairing.is_some(),
-                entry
-                    .pending_pairing
+            Some(WorkspaceE2eeSlot::Encrypted(slot)) => (
+                Some(Arc::clone(&slot.runtime)),
+                slot.pending_pairing.is_some(),
+                slot.pending_pairing
                     .as_ref()
                     .map(|p| p.session.channel_id.clone()),
-                entry.revoked_reason,
-                entry.key_id.clone(),
+                slot.revoked_reason,
+                slot.key_id.clone(),
             ),
-            None => (None, false, None, None, DEFAULT_KEK_ID.to_string()),
+            _ => (None, false, None, None, DEFAULT_KEK_ID.to_string()),
         }
     };
 
@@ -288,6 +285,7 @@ async fn sample_runtime_and_project(
             v2_state,
             state_event,
             json_state,
+            devices: Vec::new(),
             should_emit_v1_unlocked: false,
             active_epoch: None,
         });
@@ -343,6 +341,7 @@ async fn sample_runtime_and_project(
             v2_state,
             state_event,
             json_state,
+            devices: Vec::new(),
             should_emit_v1_unlocked: false,
             active_epoch: None,
         });
@@ -425,7 +424,7 @@ async fn sample_runtime_and_project(
     } else if snap.upgrade_required.is_some() {
         "upgrade_required"
     } else if local_data_incompatible {
-        legacy::PHASE
+        LEGACY_PHASE
     } else if !initialized && genesis_hash.is_none() {
         "uninitialized"
     } else if !initialized || snap.locked {
@@ -537,13 +536,13 @@ async fn sample_runtime_and_project(
                 false,
             )
         }
-        legacy::PHASE => (
+        LEGACY_PHASE => (
             E2eeState::Locked {
                 workspace_id: workspace_id.clone(),
             },
             E2eeStateV2::LocalDataIncompatible {
                 workspace_id: workspace_id.clone(),
-                reason: legacy::REASON.to_string(),
+                reason: LEGACY_REASON.to_string(),
             },
             false,
         ),
@@ -603,37 +602,38 @@ async fn sample_runtime_and_project(
                 .collect()
         })
         .unwrap_or_default();
-    let active_devices: Vec<Value> = ledger_snap
+    let active_devices: Vec<ListedDeviceEntry> = ledger_snap
         .as_ref()
         .map(|s| {
             s.devices
                 .iter()
                 .map(|(did, d)| {
                     let dev_hex = hex::encode(did);
-                    let mut obj = Map::new();
-                    obj.insert("deviceId".to_string(), json!(dev_hex));
-                    obj.insert(
-                        "membershipId".to_string(),
-                        json!(hex::encode(d.membership_id)),
-                    );
-                    obj.insert("machineId".to_string(), json!(d.machine_id));
-                    if let Some(note_entry) = notes.get(&dev_hex)
-                        && let Some(ref text) = note_entry.label
-                    {
-                        obj.insert("note".to_string(), json!(text));
-                        obj.insert("noteUnverified".to_string(), json!(true));
-                        if let Some(by) = note_entry.label_by {
-                            obj.insert("noteBy".to_string(), json!(by));
-                        }
-                        if let Some(at) = note_entry.approved_at {
-                            obj.insert("approvedAt".to_string(), json!(at));
-                        }
+                    let note_entry = notes.get(&dev_hex);
+                    let note = note_entry.and_then(|e| e.label.clone());
+                    let has_note = note.is_some();
+                    ListedDeviceEntry {
+                        device_id: dev_hex,
+                        membership_id: hex::encode(d.membership_id),
+                        machine_id: d.machine_id.clone(),
+                        note,
+                        note_unverified: has_note,
+                        note_by: if has_note {
+                            note_entry.and_then(|e| e.label_by.map(ToOwned::to_owned))
+                        } else {
+                            None
+                        },
+                        approved_at: if has_note {
+                            note_entry.and_then(|e| e.approved_at)
+                        } else {
+                            None
+                        },
                     }
-                    Value::Object(obj)
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let active_devices_json = serde_json::to_value(&active_devices).unwrap_or(Value::Array(vec![]));
 
     let security_code = persisted_ckpt.as_ref().map(|ckpt| {
         let head_hex = hex::encode(ckpt.head);
@@ -665,7 +665,7 @@ async fn sample_runtime_and_project(
         "securityMode": mode,
         "phase": phase,
         "initialized": initialized,
-        "locked": phase == "locked" || phase == legacy::PHASE || snap.locked,
+        "locked": phase == "locked" || phase == LEGACY_PHASE || snap.locked,
         "upgradeRequired": snap.upgrade_required.is_some(),
         "upgradeDetail": upgrade_detail,
         "pendingWipe": snap.pending_wipe.is_some(),
@@ -693,12 +693,12 @@ async fn sample_runtime_and_project(
         "ledgerHead": persisted_ckpt.as_ref().map(|c| hex::encode(c.head)),
         "pendingRotations": pending_rotations,
         "activeMembers": active_members,
-        "activeDevices": active_devices,
+        "activeDevices": active_devices_json,
         "securityCode": security_code,
     });
 
-    if phase == legacy::PHASE {
-        json_state["reason"] = json!(legacy::REASON);
+    if phase == LEGACY_PHASE {
+        json_state["reason"] = json!(LEGACY_REASON);
     }
 
     let safety_number = device_id.as_deref().and_then(safety_number_from_hex);
@@ -721,6 +721,7 @@ async fn sample_runtime_and_project(
         v2_state,
         state_event,
         json_state,
+        devices: active_devices,
         should_emit_v1_unlocked,
         active_epoch: snap.active_epoch,
     })
@@ -762,9 +763,9 @@ fn build_e2ee_state_event(
             upgrade_detail.map(ToOwned::to_owned),
             None,
         ),
-        legacy::PHASE => (
+        LEGACY_PHASE => (
             E2eeWorkspaceStateKind::Error,
-            Some(legacy::REASON.to_string()),
+            Some(LEGACY_REASON.to_string()),
             Some(true),
         ),
         "uninitialized" => (
@@ -855,6 +856,30 @@ impl LoroE2eeRuntimeEngine {
         Ok(projected.json_state)
     }
 
+    pub(super) async fn export_notification_keys_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        max_count: usize,
+    ) -> PortResult<(Vec<ExportedNotificationKey>, Value)> {
+        let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
+        let keys = rt
+            .derive_recent_notification_keys(max_count)
+            .await
+            .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+        let typed = keys
+            .into_iter()
+            .map(|k| {
+                let subkey = Zeroizing::new(k.subkey);
+                ExportedNotificationKey {
+                    epoch: k.epoch,
+                    subkey_hex: hex::encode(*subkey),
+                }
+            })
+            .collect();
+        let state = self.refresh_and_emit_status(workspace_id).await?;
+        Ok((typed, state))
+    }
+
     /// Exports `notification-v1` derived subkeys for recent installed epochs (`export_notification_keys`).
     pub(super) async fn handle_export_notification_keys(
         &self,
@@ -866,27 +891,31 @@ impl LoroE2eeRuntimeEngine {
             .and_then(Value::as_u64)
             .map(|n| usize::try_from(n).unwrap_or(3))
             .unwrap_or(3);
-        let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let keys = rt
-            .derive_recent_notification_keys(max_count)
-            .await
-            .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
-        let entries: Vec<Value> = keys
+        let (typed, state) = self
+            .export_notification_keys_typed(workspace_id, max_count)
+            .await?;
+        let entries: Vec<Value> = typed
             .into_iter()
-            .map(|k| {
-                let subkey = Zeroizing::new(k.subkey);
-                json!({
-                    "epoch": k.epoch,
-                    "subkeyHex": hex::encode(*subkey),
-                })
-            })
+            .map(|k| json!({ "epoch": k.epoch, "subkeyHex": k.subkey_hex }))
             .collect();
-        let state = self.refresh_and_emit_status(workspace_id).await?;
         Ok(json!({
             "workspaceId": workspace_id.0,
             "keys": entries,
             "state": state,
         }))
+    }
+
+    pub(super) async fn list_devices_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<(Vec<ListedDeviceEntry>, Value)> {
+        let projected = sample_runtime_and_project(self, workspace_id).await?;
+        let devices = projected.devices;
+        let state = projected.json_state;
+        self.emit_state(projected.v1_state);
+        self.emit_state_v2(projected.v2_state);
+        self.emit_runtime_state_event(projected.state_event);
+        Ok((devices, state))
     }
 
     /// Lists devices from the verified ledger enriched with decrypted `${workspaceId}:dn` notes
@@ -895,29 +924,30 @@ impl LoroE2eeRuntimeEngine {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Value> {
-        let state = self.refresh_and_emit_status(workspace_id).await?;
+        let (devices, state) = self.list_devices_typed(workspace_id).await?;
         Ok(json!({
             "workspaceId": workspace_id.0,
-            "devices": state["activeDevices"].clone(),
+            "devices": devices,
             "state": state,
         }))
     }
 
-    /// Writes a single-write device note into the encrypted `${workspaceId}:dn` Flock document.
-    pub(super) async fn handle_write_device_note(
+    pub(super) async fn write_device_note_typed(
         &self,
         workspace_id: &WorkspaceId,
-        payload: &Value,
-    ) -> PortResult<Value> {
-        let device_id = require_str(payload, "deviceId")?.to_ascii_lowercase();
-        if !is_device_hex_id(&device_id) {
+        raw_device_id: &str,
+        raw_label: Option<&str>,
+        by: &str,
+        explicit_at: Option<u64>,
+    ) -> PortResult<(String, Option<String>, bool, Option<Value>)> {
+        let device_id = raw_device_id.trim().to_ascii_lowercase();
+        if !is_lowercase_hex_64(&device_id) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "payload.deviceId must be 64 lowercase hex characters",
             ));
         }
-        let by = optional_str(payload, "by").unwrap_or("approver");
-        let cleaned_label = optional_str(payload, "label").and_then(clean_device_label);
+        let cleaned_label = raw_label.and_then(clean_device_label);
         let mode = self.workspace_security_mode(workspace_id);
         let verified_enc = VerifiedNamespaceEncryption::from_security_mode(workspace_id, &mode)?;
         if matches!(verified_enc, VerifiedNamespaceEncryption::Encrypted { .. }) {
@@ -931,11 +961,9 @@ impl LoroE2eeRuntimeEngine {
                     .get(&device_id)
                     .is_some_and(|n| n.approved_at.is_some())
                 {
-                    return Ok(json!({ "workspaceId": workspace_id.0, "written": false }));
+                    return Ok((device_id, cleaned_label, false, None));
                 }
-                let at = payload
-                    .get("at")
-                    .and_then(Value::as_u64)
+                let at = explicit_at
                     .filter(|&v| v > 0)
                     .unwrap_or_else(|| self.clock.now_epoch_ms().as_u64());
                 let mut val = json!({ "v": 1, "at": at });
@@ -954,7 +982,7 @@ impl LoroE2eeRuntimeEngine {
                     ));
                 };
                 if existing.get(&device_id).is_some_and(|n| n.label.is_some()) {
-                    return Ok(json!({ "workspaceId": workspace_id.0, "written": false }));
+                    return Ok((device_id, cleaned_label, false, None));
                 }
                 flock_put(&["self", &device_id], &json!({ "v": 1, "label": lbl }))?
             }
@@ -976,16 +1004,36 @@ impl LoroE2eeRuntimeEngine {
                 .typed_streams_sync_url()?
                 .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
         };
-        let ns = self.repo_client.namespace(
-            &workspace_id.0,
-            verified_enc.into_namespace_config(remote_id),
-        );
+        let ns = open_guarded_namespace(&self.repo_client, workspace_id, &mode, remote_id)?;
         let flock = ns.flock(device_notes_flock_id(workspace_id));
         flock
             .batch(vec![op], None)
             .await
             .map_err(crate::error::map_client_err)?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
+        Ok((device_id, cleaned_label, true, Some(state)))
+    }
+
+    /// Writes a single-write device note into the encrypted `${workspaceId}:dn` Flock document.
+    pub(super) async fn handle_write_device_note(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let raw_device_id = require_str(payload, "deviceId")?;
+        let by = optional_str(payload, "by").unwrap_or("approver");
+        let (device_id, cleaned_label, written, state) = self
+            .write_device_note_typed(
+                workspace_id,
+                raw_device_id,
+                optional_str(payload, "label"),
+                by,
+                payload.get("at").and_then(Value::as_u64),
+            )
+            .await?;
+        if !written {
+            return Ok(json!({ "workspaceId": workspace_id.0, "written": false }));
+        }
         Ok(json!({
             "workspaceId": workspace_id.0,
             "deviceId": device_id,
@@ -1023,17 +1071,26 @@ impl LoroE2eeRuntimeEngine {
         Ok(())
     }
 
-    /// Sends an `rpc-secret v2` prepare/execute encrypted RPC (`rpc_secret_send`), strictly
-    /// X-Wing only with zero P-256 fallback, failing with `rpc_secret_peer_unsupported` on legacy peers.
-    pub(super) async fn handle_rpc_secret_send(
+    pub(super) async fn rpc_secret_send_typed(
         &self,
         workspace_id: &WorkspaceId,
+        raw_machine_id: &str,
+        raw_method: &str,
+        raw_secret: &str,
         payload: &Value,
     ) -> PortResult<Value> {
+        let machine_id_trimmed = raw_machine_id.trim();
+        let method = raw_method.trim();
+        let secret_trimmed = raw_secret.trim();
+        if machine_id_trimmed.is_empty() || method.is_empty() || secret_trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "machineId, method, and secret must be non-empty strings",
+            ));
+        }
         self.ensure_v2_peer_supported(payload)?;
-        let machine_id = MachineId(require_str(payload, "machineId")?.to_string());
-        let method = require_str(payload, "method")?;
-        let secret = Zeroizing::new(require_str(payload, "secret")?.to_string());
+        let machine_id = MachineId(machine_id_trimmed.to_string());
+        let secret = Zeroizing::new(secret_trimmed.to_string());
         let secret_field = optional_str(payload, "secretField").unwrap_or("apiKey");
         let request_id = match optional_str(payload, "requestId") {
             Some(s) => s.to_string(),
@@ -1121,16 +1178,34 @@ impl LoroE2eeRuntimeEngine {
         }))
     }
 
-    /// Executes `machine/agent-config` over two-step `rpc-secret v2` prepare/execute exchange,
-    /// computing owner-only `agentBlock` (`not-owner`/`outdated`/`encrypted`) and supporting
-    /// `list`, `save`, `delete`, `setup_retry`/`setup-retry`, `setup_cancel`/`setup-cancel`,
-    /// `review` (`needsReview` `keep`/`remove`), `approvals`, `approve`, and `revoke`.
-    pub(super) async fn handle_agent_config(
+    pub(super) async fn handle_rpc_secret_send(
         &self,
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
-        let machine_id = MachineId(require_str(payload, "machineId")?.to_string());
+        let machine_id = require_str(payload, "machineId")?;
+        let method = require_str(payload, "method")?;
+        let secret = require_str(payload, "secret")?;
+        self.rpc_secret_send_typed(workspace_id, machine_id, method, secret, payload)
+            .await
+    }
+
+    pub(super) async fn agent_config_rpc_typed(
+        &self,
+        workspace_id: &WorkspaceId,
+        raw_machine_id: &str,
+        raw_op: &str,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let machine_trimmed = raw_machine_id.trim();
+        let op_trimmed = raw_op.trim();
+        if machine_trimmed.is_empty() || op_trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "machineId and operation must be non-empty strings",
+            ));
+        }
+        let machine_id = MachineId(machine_trimmed.to_string());
         let is_owner = payload
             .get("isOwner")
             .and_then(Value::as_bool)
@@ -1165,8 +1240,7 @@ impl LoroE2eeRuntimeEngine {
             }));
         }
 
-        let op_raw = require_str(payload, "operation")?;
-        let op_canonical = match op_raw {
+        let op_canonical = match op_trimmed {
             "setup_retry" => "setup-retry",
             "setup_cancel" => "setup-cancel",
             other => other,
@@ -1203,6 +1277,17 @@ impl LoroE2eeRuntimeEngine {
             "operationId": operation_id,
             "outcome": outcome,
         }))
+    }
+
+    pub(super) async fn handle_agent_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let machine_id = require_str(payload, "machineId")?;
+        let op_raw = require_str(payload, "operation")?;
+        self.agent_config_rpc_typed(workspace_id, machine_id, op_raw, payload)
+            .await
     }
 
     async fn run_agent_config_exchange(
@@ -1481,22 +1566,6 @@ fn build_agent_config_operation(
             format!("unsupported agent_config operation '{other}'"),
         )),
     }
-}
-
-fn random_uuid_v4() -> PortResult<String> {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("CSPRNG failed: {e}")))?;
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    Ok(format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
-        u16::from_be_bytes([b[4], b[5]]),
-        u16::from_be_bytes([b[6], b[7]]),
-        u16::from_be_bytes([b[8], b[9]]),
-        u64::from_be_bytes([0, 0, b[10], b[11], b[12], b[13], b[14], b[15]]),
-    ))
 }
 
 #[cfg(test)]

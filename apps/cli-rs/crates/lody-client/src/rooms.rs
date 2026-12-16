@@ -385,6 +385,20 @@ mod tests {
 pub(crate) struct PresenceRows(BTreeMap<(EphemeralOrigin, String), Value>);
 
 impl PresenceRows {
+    /// Decodes a wire ephemeral snapshot/list directly into `(key, json_value)` pairs.
+    pub(crate) fn from_wire_entries(entries: &[EphemeralEntryWire]) -> Vec<(String, Value)> {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .value
+                    .clone()
+                    .and_then(|wire| json_from_wire_value(wire).ok())
+                    .map(|val| (entry.key.clone(), val))
+            })
+            .collect()
+    }
+
     pub(crate) fn apply(
         &mut self,
         event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,

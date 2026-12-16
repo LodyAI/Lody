@@ -3,7 +3,6 @@ mod session_queue;
 use crate::port::{
     CatalogEvent, ClientCommand, ClientEventKind, ClientReply, ClientStatus, SessionEvent,
 };
-use crate::projection::collect_search_terms;
 use crate::rooms::{
     automation_flock_id, flock_delete, flock_entry_key_strings, flock_key, flock_put,
     is_path_not_found_client_error, json_from_wire_value, machine_flock_id, preview_comment_doc_id,
@@ -603,14 +602,17 @@ async fn execute_workspace(
         "status" | "get" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
             let mode = runtime.e2ee_engine().workspace_security_mode(&ws_id);
-            let proj = runtime.projection_snapshot(&ws_id);
+            let (stale, session_count) = runtime
+                .catalog_sync()
+                .get_workspace(&ws_id)
+                .map_or((false, 0), |c| c.status_summary());
             json_reply(json!({
                 "workspaceId": ws_id.0,
                 "securityMode": mode,
                 "activeWorkspace": runtime.active_workspace(),
                 "readOnlyOffline": runtime.read_only_offline(),
-                "stale": proj.as_ref().is_some_and(|p| p.stale),
-                "sessionCount": proj.as_ref().map_or(0, |p| p.active_sessions().len()),
+                "stale": stale,
+                "sessionCount": session_count,
             }))
         }
         "sync" => {
@@ -631,18 +633,19 @@ async fn execute_workspace(
         }
         "list_sessions" | "list_catalog" | "snapshot" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
-            let proj = runtime.load_or_refresh_projection(&ws_id).await?;
-            let sessions: Vec<_> = proj.active_sessions().into_iter().cloned().collect();
+            let (_ws, _ns, coord) = runtime.ensure_s1_workspace(&ws_id).await?;
+            coord.refresh_from_repo(true).await?;
+            let snap = coord.legacy_catalog_snapshot();
             json_reply(json!({
                 "workspaceId": ws_id.0,
-                "sessions": sessions,
-                "projects": proj.projects,
-                "mcpServers": proj.mcp_servers,
-                "agentRoles": proj.agent_roles,
-                "pinSections": proj.pin_sections,
-                "gitIdentities": proj.git_identities,
-                "projectMcpDefaults": proj.project_mcp_defaults,
-                "stale": proj.stale,
+                "sessions": snap.sessions,
+                "projects": snap.projects,
+                "mcpServers": snap.mcp_servers,
+                "agentRoles": snap.agent_roles,
+                "pinSections": snap.pin_sections,
+                "gitIdentities": snap.git_identities,
+                "projectMcpDefaults": snap.project_mcp_defaults,
+                "stale": snap.stale,
             }))
         }
         "set_pin_section" => {
@@ -762,11 +765,12 @@ async fn execute_session(
     let ns = runtime.open_namespace(&workspace_id).await?;
     match action {
         "list" => {
-            let proj = runtime.load_or_refresh_projection(&workspace_id).await?;
-            let sessions: Vec<_> = proj.active_sessions().into_iter().cloned().collect();
+            let (_ws, _ns, coord) = runtime.ensure_s1_workspace(&workspace_id).await?;
+            coord.refresh_from_repo(true).await?;
+            let snap = coord.legacy_catalog_snapshot();
             json_reply(json!({
                 "workspaceId": workspace_id.0,
-                "sessions": sessions,
+                "sessions": snap.sessions,
             }))
         }
         "create" => {
@@ -804,7 +808,6 @@ async fn execute_session(
                 .unwrap_or_default();
             let doc_json =
                 json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(doc_snap.value))?;
-            runtime.ensure_session_observers(&workspace_id, &sid, &ns);
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
@@ -816,7 +819,6 @@ async fn execute_session(
         }
         "subscribe" | "watch" => {
             let sid = require_session_id(session_id, &payload)?;
-            runtime.ensure_session_observers(&workspace_id, &sid, &ns);
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
@@ -2229,10 +2231,10 @@ async fn execute_search(
                 )
                 .await
                 .map_err(crate::error::map_client_err)?;
-            let proj = runtime.projection_snapshot(&ws_id);
-            let session_matches = proj
-                .as_ref()
-                .map(|p| collect_search_terms(&p.active_sessions(), query))
+            let session_matches = runtime
+                .catalog_sync()
+                .get_workspace(&ws_id)
+                .map(|c| c.search_session_ids(query))
                 .unwrap_or_default();
             json_reply(json!({
                 "workspaceId": ws_id.0,

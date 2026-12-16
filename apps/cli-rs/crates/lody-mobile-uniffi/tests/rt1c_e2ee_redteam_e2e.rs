@@ -20,9 +20,9 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEventKindV2, MobileClientEventV2,
-    MobileEventListenerV2, MobileExternalDocUpdate, MobileKekCustodyBridge, MobileLodyClient,
-    MobileProductionConfig, open_mobile_lody_client_production,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileEventListener, MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
+    open_encrypted_attachment, open_mobile_lody_client_production, seal_encrypted_attachment,
 };
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::loro_e2ee_core::pq_sig::SignatureSeed;
@@ -81,27 +81,25 @@ impl MobileKekCustodyBridge for MemoryKekBridge {
 }
 
 #[derive(Default)]
-struct NoopEventsV2;
+struct NoopEvents;
 
-impl MobileEventListenerV2 for NoopEventsV2 {
-    fn on_client_event_v2(&self, _event: MobileClientEventV2) {}
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
+impl MobileEventListener for NoopEvents {
+    fn on_client_event(&self, _event: MobileClientEvent) {}
 }
 
 #[derive(Default)]
-struct CaptureEventsV2 {
+struct CaptureEvents {
     events: Mutex<Vec<Value>>,
 }
 
-impl MobileEventListenerV2 for CaptureEventsV2 {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
-        if let MobileClientEventKindV2::Runtime { event_json } = event.kind
+impl MobileEventListener for CaptureEvents {
+    fn on_client_event(&self, event: MobileClientEvent) {
+        if let MobileClientEventKind::Runtime { event_json } = event.kind
             && let Ok(v) = serde_json::from_str::<Value>(&event_json)
         {
             self.events.lock().expect("events lock").push(v);
         }
     }
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 struct MockWorkspaceLedger {
@@ -1070,13 +1068,13 @@ fn open_and_start_client(
     })
     .expect("open prod client");
     client
-        .start_v2(
+        .start(
             Box::new(StaticAuthBridge(format!("tok-{user_id}"))),
             Some(Box::new(MemoryKekBridge)),
             None,
-            Box::new(NoopEventsV2),
+            Box::new(NoopEvents),
         )
-        .expect("start_v2 prod client");
+        .expect("start prod client");
     client
 }
 
@@ -1493,24 +1491,22 @@ fn p0_4_invite_vectors_tamper_cold_restart_claim_and_r33_plaintext_guard() {
 
     // Cross-client encryption check: admin seals attachment, joiner opens it!
     let secret_payload = b"wave-rt1c-cross-member-e2ee-roundtrip-ok".to_vec();
-    let sealed = admin
-        .seal_encrypted_attachment(
-            ws_id.clone(),
-            "sess-inv-1".to_string(),
-            "file".to_string(),
-            "proof.txt".to_string(),
-            "text/plain".to_string(),
-            secret_payload.clone(),
-        )
-        .expect("admin seal attachment");
-    let opened = joiner_restarted
-        .open_encrypted_attachment(
-            ws_id,
-            "sess-inv-1".to_string(),
-            sealed.manifest_json,
-            sealed.chunks,
-        )
-        .expect("cold-restarted joiner decrypts admin attachment");
+    let sealed = seal_encrypted_attachment(
+        ws_id.clone(),
+        "sess-inv-1".to_string(),
+        "file".to_string(),
+        "proof.txt".to_string(),
+        "text/plain".to_string(),
+        secret_payload.clone(),
+    )
+    .expect("admin seal attachment");
+    let opened = open_encrypted_attachment(
+        ws_id,
+        "sess-inv-1".to_string(),
+        sealed.manifest_json,
+        sealed.chunks,
+    )
+    .expect("cold-restarted joiner decrypts admin attachment");
     assert_eq!(opened, secret_payload);
 
     admin.stop().expect("stop admin");
@@ -1860,7 +1856,7 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
     let _guard = handle;
 
     let admin_tmp = TempDir::new().expect("admin tmpdir");
-    let events = Arc::new(CaptureEventsV2::default());
+    let events = Arc::new(CaptureEvents::default());
     let admin = open_mobile_lody_client_production(MobileProductionConfig {
         server_id: "srv-rt1c".to_string(),
         base_data_dir: admin_tmp.path().to_string_lossy().to_string(),
@@ -1874,7 +1870,7 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
     })
     .expect("open admin");
     admin
-        .start_v2(
+        .start(
             Box::new(StaticAuthBridge("tok-admin".to_string())),
             Some(Box::new(MemoryKekBridge)),
             None,
@@ -2418,24 +2414,22 @@ fn p1_account_pairing_r09_dual_device_roundtrip() {
     assert_eq!(polled["safetyNumber"].as_str(), Some(req_safety.as_str()));
 
     let msg = b"dual-device-paired-e2ee-secret".to_vec();
-    let sealed = admin
-        .seal_encrypted_attachment(
-            ws_id.clone(),
-            "sess-pair".to_string(),
-            "file".to_string(),
-            "pair.bin".to_string(),
-            "application/octet-stream".to_string(),
-            msg.clone(),
-        )
-        .expect("admin seal");
-    let decrypted = peer
-        .open_encrypted_attachment(
-            ws_id,
-            "sess-pair".to_string(),
-            sealed.manifest_json,
-            sealed.chunks,
-        )
-        .expect("paired peer must decrypt admin attachment");
+    let sealed = seal_encrypted_attachment(
+        ws_id.clone(),
+        "sess-pair".to_string(),
+        "file".to_string(),
+        "pair.bin".to_string(),
+        "application/octet-stream".to_string(),
+        msg.clone(),
+    )
+    .expect("admin seal");
+    let decrypted = open_encrypted_attachment(
+        ws_id,
+        "sess-pair".to_string(),
+        sealed.manifest_json,
+        sealed.chunks,
+    )
+    .expect("paired peer must decrypt admin attachment");
     assert_eq!(decrypted, msg);
 
     admin.stop().expect("stop admin");
@@ -2724,13 +2718,10 @@ fn p0_static_scan_convex_action_kinds_and_crockford_vectors() {
     }
 }
 
-struct RecordingEventsProxy(Arc<CaptureEventsV2>);
+struct RecordingEventsProxy(Arc<CaptureEvents>);
 
-impl MobileEventListenerV2 for RecordingEventsProxy {
-    fn on_client_event_v2(&self, event: MobileClientEventV2) {
-        self.0.on_client_event_v2(event);
-    }
-    fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-        self.0.on_external_doc_update(update);
+impl MobileEventListener for RecordingEventsProxy {
+    fn on_client_event(&self, event: MobileClientEvent) {
+        self.0.on_client_event(event);
     }
 }

@@ -9,11 +9,9 @@ use lody_core::{
 };
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileClientEventKind, MobileClientEventKindV2, MobileClientEventV2, MobileE2eeState,
-    MobileE2eeStateV2, MobileEventListener, MobileEventListenerV2, MobileExternalDocUpdate,
-    MobileKekCustodyBridge, MobileLoroKekCustody, MobilePasskeyAssertionOutcome,
-    MobilePasskeyBridge, MobilePasskeyBridgeV2, MobilePasskeyRegistrationOutcome,
-    create_mobile_lody_client,
+    MobileClientEventKind, MobileE2eeState, MobileEventListener, MobileKekCustodyBridge,
+    MobileLoroKekCustody, MobilePasskeyAssertionOutcome, MobilePasskeyBridge,
+    MobilePasskeyRegistrationOutcome, create_mobile_lody_client,
 };
 use lody_ports::{
     ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortResult, StreamsSyncToken,
@@ -85,17 +83,32 @@ impl MobilePasskeyBridge for MockPasskey {
         challenge: Vec<u8>,
         _rp_id: String,
         _user_id: String,
-    ) -> Result<Vec<u8>, MobileClientError> {
-        Ok(challenge)
+    ) -> Result<MobilePasskeyRegistrationOutcome, MobileClientError> {
+        Ok(MobilePasskeyRegistrationOutcome {
+            credential_id: challenge,
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some(vec![0x55u8; 32]),
+            attestation_object: None,
+            client_data_json: None,
+        })
     }
 
     fn get_assertion(
         &self,
-        challenge: Vec<u8>,
+        _challenge: Vec<u8>,
         _rp_id: String,
-        _allow_credential_ids: Vec<Vec<u8>>,
-    ) -> Result<Vec<u8>, MobileClientError> {
-        Ok(challenge)
+        allow_credential_ids: Vec<Vec<u8>>,
+    ) -> Result<MobilePasskeyAssertionOutcome, MobileClientError> {
+        Ok(MobilePasskeyAssertionOutcome {
+            credential_id: allow_credential_ids.into_iter().next().unwrap_or_default(),
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some(vec![0x55u8; 32]),
+            authenticator_data: None,
+            client_data_json: None,
+            signature: None,
+        })
     }
 }
 
@@ -128,8 +141,6 @@ impl MobileEventListener for RecordingListener {
         self.events.lock().expect("events").push(event);
         self.notify.notify_all();
     }
-
-    fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
 }
 
 struct BackendAuth;
@@ -410,9 +421,6 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
         fn on_client_event(&self, event: MobileClientEvent) {
             self.0.on_client_event(event);
         }
-        fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
-            self.0.on_external_doc_update(update);
-        }
     }
 
     mobile_a
@@ -493,26 +501,21 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
 
     assert!(matches!(
         mobile_a
-            .e2ee_state_v2(ws.to_string())
+            .e2ee_state(ws.to_string())
             .expect("fresh Rust state"),
-        Some(MobileE2eeStateV2::Unlocked { epoch: Some(0), .. })
+        Some(MobileE2eeState::Unlocked { epoch: Some(0), .. })
     ));
 
-    // Active workspace + raw external doc bridge & Today engine work on unlocked encrypted workspace!
+    // Active workspace works on unlocked encrypted workspace!
     mobile_a
         .execute_json(format!(
             r#"{{"schemaVersion":1,"command":{{"domain":"workspace","action":"set_active","workspace_id":"{ws}","payload":{{}}}}}}"#
         ))
         .expect("set_active");
-    let opened = mobile_a
-        .open_external_doc(ws.to_string(), "today-mobile-u1-2026-12-11".to_string())
-        .expect("open encrypted external doc");
-    mobile_a
-        .apply_external_doc_update(opened.handle_id.clone(), vec![0x01, 0x02, 0x03])
-        .expect("apply encrypted external doc update");
-    mobile_a
-        .close_external_doc(opened.handle_id)
-        .expect("close external doc");
+    let exported = mobile_a
+        .export_notification_keys(ws.to_string(), Some(2))
+        .expect("unlocked workspace can export notification keys");
+    assert_eq!(exported.len(), 1);
 
     mobile_b
         .execute_json(format!(
@@ -523,8 +526,8 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
         .mark_legacy_ts_e2ee_workspace(ws.to_string())
         .expect("supply the host marker");
     assert!(matches!(
-        mobile_b.e2ee_state_v2(ws.to_string()).expect("legacy state"),
-        Some(MobileE2eeStateV2::LocalDataIncompatible { workspace_id, reason })
+        mobile_b.e2ee_state(ws.to_string()).expect("legacy state"),
+        Some(MobileE2eeState::LocalDataIncompatible { workspace_id, reason })
             if workspace_id == ws && reason.contains("Recovery Vault")
     ));
     let blocked = exec_mobile_e2ee(&mobile_b, ws, "unlock", json!({}))
@@ -565,9 +568,9 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     assert_eq!(completed["genesisHash"], genesis_hash);
     assert!(matches!(
         mobile_b
-            .e2ee_state_v2(ws.to_string())
+            .e2ee_state(ws.to_string())
             .expect("paired Rust state"),
-        Some(MobileE2eeStateV2::Unlocked { epoch: Some(0), .. })
+        Some(MobileE2eeState::Unlocked { epoch: Some(0), .. })
     ));
 
     // 3. Rotate epoch, lock, unlock, rewrap KEK, and revoke device!
@@ -586,13 +589,14 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     .expect("mobile rewrap_kek");
 
     let _locked = exec_mobile_e2ee(&mobile_b, ws, "lock", json!({})).expect("mobile lock");
-    let locked_doc = mobile_b
-        .open_external_doc(ws.to_string(), "today-mobile-u1-2026-12-11".to_string())
-        .expect_err("locked mobile workspace must block external doc");
     assert!(matches!(
-        locked_doc,
-        MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"
+        mobile_b.e2ee_state(ws.to_string()).expect("locked state"),
+        Some(MobileE2eeState::Locked { .. })
     ));
+    let locked_err = mobile_b
+        .export_notification_keys(ws.to_string(), Some(1))
+        .expect_err("locked mobile workspace must block key export");
+    assert!(matches!(locked_err, MobileClientError::Failed { .. }));
 
     let unlocked = exec_mobile_e2ee(&mobile_b, ws, "unlock", json!({})).expect("mobile unlock");
     assert_eq!(unlocked["locked"], false);
@@ -620,11 +624,7 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
                 match state {
                     MobileE2eeState::Unlocked { .. } => saw_unlocked = true,
                     MobileE2eeState::Locked { .. } => saw_locked = true,
-                    MobileE2eeState::PinRejected { reason, .. }
-                        if reason.starts_with("pending_wipe:") =>
-                    {
-                        saw_pending_wipe = true;
-                    }
+                    MobileE2eeState::PendingWipe { .. } => saw_pending_wipe = true,
                     _ => {}
                 }
             }
@@ -698,9 +698,9 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         }
     }
 
-    struct V2Passkey;
-    impl MobilePasskeyBridgeV2 for V2Passkey {
-        fn create_credential_v2(
+    struct PasskeyBridge;
+    impl MobilePasskeyBridge for PasskeyBridge {
+        fn create_credential(
             &self,
             challenge: Vec<u8>,
             _rp_id: String,
@@ -716,7 +716,7 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
             })
         }
 
-        fn get_assertion_v2(
+        fn get_assertion(
             &self,
             _challenge: Vec<u8>,
             _rp_id: String,
@@ -734,17 +734,6 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         }
     }
 
-    #[derive(Default)]
-    struct V2Listener {
-        events: Mutex<Vec<MobileClientEventV2>>,
-    }
-    impl MobileEventListenerV2 for V2Listener {
-        fn on_client_event_v2(&self, event: MobileClientEventV2) {
-            self.events.lock().expect("v2").push(event);
-        }
-        fn on_external_doc_update(&self, _update: MobileExternalDocUpdate) {}
-    }
-
     // Boot 1: Create encrypted group on real SqliteE2eeStore.
     let (repo_1, task_1) = spawn_repo_client(&rt);
     let mobile_1 = create_mobile_lody_client(MobileClientConfig {
@@ -754,24 +743,21 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         read_only_offline: false,
     })
     .expect("create mobile_1");
-    let listener_1 = Arc::new(V2Listener::default());
-    struct ArcV2(Arc<V2Listener>);
-    impl MobileEventListenerV2 for ArcV2 {
-        fn on_client_event_v2(&self, ev: MobileClientEventV2) {
-            self.0.on_client_event_v2(ev);
-        }
-        fn on_external_doc_update(&self, u: MobileExternalDocUpdate) {
-            self.0.on_external_doc_update(u);
+    let listener_1 = Arc::new(RecordingListener::default());
+    struct ArcEvt(Arc<RecordingListener>);
+    impl MobileEventListener for ArcEvt {
+        fn on_client_event(&self, ev: MobileClientEvent) {
+            self.0.on_client_event(ev);
         }
     }
     mobile_1
-        .start_v2(
+        .start(
             Box::new(MockAuth),
             Some(Box::new(ArcKek(Arc::clone(&kek)))),
-            Some(Box::new(V2Passkey)),
-            Box::new(ArcV2(Arc::clone(&listener_1))),
+            Some(Box::new(PasskeyBridge)),
+            Box::new(ArcEvt(Arc::clone(&listener_1))),
         )
-        .expect("start_v2");
+        .expect("start");
     let store_1 = Arc::new(SqliteE2eeStore::open(&db_path).expect("sqlite open 1"));
     let host_1 = mobile_1
         .host_bridge_adapter()
@@ -828,28 +814,26 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
     assert_eq!(subkeys[0].epoch, 0);
     assert_eq!(subkeys[0].subkey_hex.len(), 64);
 
-    let devices = mobile_1
-        .list_devices_v2(ws.to_string())
-        .expect("list_devices_v2");
+    let devices = mobile_1.list_devices(ws.to_string()).expect("list_devices");
     assert_eq!(devices.len(), 1);
-    let v2_state = mobile_1
-        .e2ee_state_v2(ws.to_string())
-        .expect("state_v2")
+    let e2ee_state = mobile_1
+        .e2ee_state(ws.to_string())
+        .expect("e2ee_state")
         .expect("some state");
     assert!(matches!(
-        v2_state,
-        MobileE2eeStateV2::Unlocked { epoch: Some(0), .. }
+        e2ee_state,
+        MobileE2eeState::Unlocked { epoch: Some(0), .. }
     ));
     assert!(
         listener_1
             .events
             .lock()
-            .expect("v2")
+            .expect("events")
             .iter()
             .any(|e| matches!(
                 e.kind,
-                MobileClientEventKindV2::E2ee {
-                    state: MobileE2eeStateV2::Unlocked { epoch: Some(0), .. }
+                MobileClientEventKind::E2ee {
+                    state: MobileE2eeState::Unlocked { epoch: Some(0), .. }
                 }
             ))
     );
@@ -867,15 +851,15 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         read_only_offline: false,
     })
     .expect("create mobile_2");
-    let listener_2 = Arc::new(V2Listener::default());
+    let listener_2 = Arc::new(RecordingListener::default());
     mobile_2
-        .start_v2(
+        .start(
             Box::new(MockAuth),
             Some(Box::new(ArcKek(Arc::clone(&kek)))),
-            Some(Box::new(V2Passkey)),
-            Box::new(ArcV2(Arc::clone(&listener_2))),
+            Some(Box::new(PasskeyBridge)),
+            Box::new(ArcEvt(Arc::clone(&listener_2))),
         )
-        .expect("start_v2 2");
+        .expect("start 2");
     let store_2 = Arc::new(SqliteE2eeStore::open(&db_path).expect("sqlite open 2"));
     let host_2 = mobile_2
         .host_bridge_adapter()
@@ -925,14 +909,21 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         .mark_legacy_ts_e2ee_workspace(legacy_ws.to_string())
         .expect("supply legacy marker");
     exec_mobile_e2ee(&mobile_2, legacy_ws, "status", json!({})).expect("legacy status");
-    assert!(listener_2.events.lock().expect("v2").iter().any(|event| {
-        matches!(
-            &event.kind,
-            MobileClientEventKindV2::E2ee {
-                state: MobileE2eeStateV2::LocalDataIncompatible { workspace_id, .. },
-            } if workspace_id == legacy_ws
-        )
-    }));
+    assert!(
+        listener_2
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|event| {
+                matches!(
+                    &event.kind,
+                    MobileClientEventKind::E2ee {
+                        state: MobileE2eeState::LocalDataIncompatible { workspace_id, .. },
+                    } if workspace_id == legacy_ws
+                )
+            })
+    );
 
     // Re-seed persisted encrypted workspace pin on cold start (as catalog metadata does on boot).
     mobile_2
@@ -945,13 +936,13 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
         .mark_legacy_ts_e2ee_workspace(ws.to_string())
         .expect("supply legacy marker on cold start");
     let cold_state = mobile_2
-        .e2ee_state_v2(ws.to_string())
-        .expect("cold state_v2")
+        .e2ee_state(ws.to_string())
+        .expect("cold state")
         .expect("some cold state");
     assert!(
         matches!(
             cold_state,
-            MobileE2eeStateV2::Locked {
+            MobileE2eeState::Locked {
                 genesis_hash: Some(ref g),
                 ..
             } if g == &genesis_hash
@@ -960,13 +951,13 @@ fn sqlite_store_cold_start_encrypted_pin_reports_locked_and_v2_exports_work() {
     );
     let _unlocked =
         exec_mobile_e2ee(&mobile_2, ws, "unlock", json!({})).expect("unlock after cold boot");
-    let unlocked_v2 = mobile_2
-        .e2ee_state_v2(ws.to_string())
-        .expect("unlocked state_v2")
+    let unlocked_state = mobile_2
+        .e2ee_state(ws.to_string())
+        .expect("unlocked state")
         .expect("some unlocked state");
     assert!(matches!(
-        unlocked_v2,
-        MobileE2eeStateV2::Unlocked { epoch: Some(0), .. }
+        unlocked_state,
+        MobileE2eeState::Unlocked { epoch: Some(0), .. }
     ));
 
     let pending = mobile_2

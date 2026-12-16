@@ -2,8 +2,8 @@
 //! high-frequency core mobile ABI (decision 2A).
 
 use lody_client::{
-    CatalogEvent, ClientEvent, ClientEventKind, ClientStatus, E2EE_REASON_AWAITING_APPROVAL,
-    E2EE_REASON_PAIRING, E2EE_REASON_UPGRADE_REQUIRED, E2eeState, E2eeStateV2, SessionEvent,
+    CatalogEvent, ClientStatus, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_PAIRING,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeState, E2eeStateV2, SessionEvent,
 };
 use lody_ports::{ErrorCode, PortError, PortErrorKind, WorkspaceSecurityMode};
 use std::fmt;
@@ -197,83 +197,10 @@ impl From<MobileWorkspaceSecurityMode> for WorkspaceSecurityMode {
     }
 }
 
-/// Encrypted workspace lock, pairing, approval, and upgrade-blocking state.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
-pub enum MobileE2eeState {
-    Locked {
-        workspace_id: String,
-    },
-    Unlocked {
-        workspace_id: String,
-        genesis_hash: String,
-    },
-    Pairing {
-        workspace_id: String,
-        lookup_id: Option<String>,
-    },
-    PendingApproval {
-        workspace_id: String,
-        request_id: Option<String>,
-    },
-    UpgradeBlocked {
-        workspace_id: String,
-        required_at_ms: Option<u64>,
-        reason: String,
-    },
-    PinRejected {
-        workspace_id: String,
-        reason: String,
-    },
-}
-
-impl From<E2eeState> for MobileE2eeState {
-    fn from(state: E2eeState) -> Self {
-        match state {
-            E2eeState::Locked { workspace_id } => Self::Locked {
-                workspace_id: workspace_id.0,
-            },
-            E2eeState::Unlocked {
-                workspace_id,
-                genesis_hash,
-            } => Self::Unlocked {
-                workspace_id: workspace_id.0,
-                genesis_hash,
-            },
-            E2eeState::PinRejected {
-                workspace_id,
-                reason,
-            } => {
-                if let Some(detail) = reason.strip_prefix(E2EE_REASON_UPGRADE_REQUIRED) {
-                    Self::UpgradeBlocked {
-                        workspace_id: workspace_id.0,
-                        required_at_ms: None,
-                        reason: detail.to_string(),
-                    }
-                } else if let Some(lookup) = reason.strip_prefix(E2EE_REASON_PAIRING) {
-                    Self::Pairing {
-                        workspace_id: workspace_id.0,
-                        lookup_id: (!lookup.trim().is_empty()).then(|| lookup.to_string()),
-                    }
-                } else if let Some(req) = reason.strip_prefix(E2EE_REASON_AWAITING_APPROVAL) {
-                    Self::PendingApproval {
-                        workspace_id: workspace_id.0,
-                        request_id: (!req.trim().is_empty()).then(|| req.to_string()),
-                    }
-                } else {
-                    Self::PinRejected {
-                        workspace_id: workspace_id.0,
-                        reason,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Strongly typed V2 E2EE workspace state carrying explicit `epoch`, `wiped_reason`,
+/// Strongly typed E2EE workspace state carrying explicit `epoch`, `wiped_reason`,
 /// and `upgrade_required` variants projected directly from `E2eeRuntime::status_snapshot()`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
-pub enum MobileE2eeStateV2 {
+pub enum MobileE2eeState {
     Plaintext {
         workspace_id: String,
     },
@@ -320,7 +247,65 @@ pub enum MobileE2eeStateV2 {
     },
 }
 
-impl From<E2eeStateV2> for MobileE2eeStateV2 {
+impl From<E2eeState> for MobileE2eeState {
+    fn from(state: E2eeState) -> Self {
+        match state {
+            E2eeState::Locked { workspace_id } => Self::Locked {
+                workspace_id: workspace_id.0,
+                genesis_hash: None,
+            },
+            E2eeState::Unlocked {
+                workspace_id,
+                genesis_hash,
+            } => Self::Unlocked {
+                workspace_id: workspace_id.0,
+                genesis_hash,
+                epoch: None,
+                can_seal_writes: true,
+                installed_epochs: Vec::new(),
+                write_grace_deadline_ms: None,
+            },
+            E2eeState::PinRejected {
+                workspace_id,
+                reason,
+            } => {
+                if let Some(detail) = reason.strip_prefix(E2EE_REASON_UPGRADE_REQUIRED) {
+                    Self::UpgradeRequired {
+                        workspace_id: workspace_id.0,
+                        upgrade_required: detail.to_string(),
+                    }
+                } else if let Some(lookup) = reason.strip_prefix(E2EE_REASON_PAIRING) {
+                    Self::AwaitingApproval {
+                        workspace_id: workspace_id.0,
+                        channel_id: lookup.to_string(),
+                    }
+                } else if let Some(req) = reason.strip_prefix(E2EE_REASON_AWAITING_APPROVAL) {
+                    Self::AwaitingApproval {
+                        workspace_id: workspace_id.0,
+                        channel_id: req.to_string(),
+                    }
+                } else if let Some(rest) = reason.strip_prefix("pending_wipe:") {
+                    Self::PendingWipe {
+                        workspace_id: workspace_id.0,
+                        wiped_reason: rest.to_string(),
+                    }
+                } else if let Some(rest) = reason.strip_prefix("revoked:") {
+                    Self::Wiped {
+                        workspace_id: workspace_id.0,
+                        wiped_reason: rest.to_string(),
+                    }
+                } else {
+                    Self::Locked {
+                        workspace_id: workspace_id.0,
+                        genesis_hash: None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl From<E2eeStateV2> for MobileE2eeState {
     fn from(state: E2eeStateV2) -> Self {
         match state {
             E2eeStateV2::Plaintext { workspace_id } => Self::Plaintext {
@@ -442,7 +427,7 @@ pub struct MobilePendingPairing {
     pub expires_at_ms: u64,
 }
 
-/// Device metadata entry returned by `list_devices_v2` including decrypted `${workspaceId}:dn` notes.
+/// Device metadata entry returned by `list_devices` including decrypted `${workspaceId}:dn` notes.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileDeviceInfo {
     pub device_id: String,
@@ -454,7 +439,7 @@ pub struct MobileDeviceInfo {
     pub approved_at: Option<u64>,
 }
 
-/// Result returned by `trim_memory_v2`.
+/// Result returned by `trim_memory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct MobileMemoryTrimResult {
     pub evicted_rooms: u64,
@@ -535,7 +520,7 @@ impl From<SessionEvent> for MobileSessionEvent {
     }
 }
 
-/// Typed body of a [`MobileClientEvent`].
+/// Typed event body emitting [`MobileE2eeState`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileClientEventKind {
     Catalog { event: MobileCatalogEvent },
@@ -545,26 +530,6 @@ pub enum MobileClientEventKind {
     Runtime { event_json: String },
 }
 
-impl From<ClientEventKind> for MobileClientEventKind {
-    fn from(kind: ClientEventKind) -> Self {
-        match kind {
-            ClientEventKind::Catalog(event) => Self::Catalog {
-                event: event.into(),
-            },
-            ClientEventKind::Session(event) => Self::Session {
-                event: event.into(),
-            },
-            ClientEventKind::E2ee(state) => Self::E2ee {
-                state: state.into(),
-            },
-            ClientEventKind::Status(status) => Self::Status {
-                status: status.into(),
-            },
-            ClientEventKind::Runtime { event_json } => Self::Runtime { event_json },
-        }
-    }
-}
-
 /// Strictly ordered core event envelope emitted to [`crate::MobileEventListener`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileClientEvent {
@@ -572,55 +537,4 @@ pub struct MobileClientEvent {
     pub seq: u64,
     pub timestamp_ms: u64,
     pub kind: MobileClientEventKind,
-}
-
-impl From<ClientEvent> for MobileClientEvent {
-    fn from(event: ClientEvent) -> Self {
-        Self {
-            seq: event.seq,
-            timestamp_ms: event.timestamp_ms.as_u64(),
-            kind: event.kind.into(),
-        }
-    }
-}
-
-/// Typed V2 event body emitting [`MobileE2eeStateV2`].
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
-pub enum MobileClientEventKindV2 {
-    Catalog { event: MobileCatalogEvent },
-    Session { event: MobileSessionEvent },
-    E2ee { state: MobileE2eeStateV2 },
-    Status { status: MobileClientStatus },
-    Runtime { event_json: String },
-}
-
-/// Strictly ordered V2 core event envelope emitted to [`crate::MobileEventListenerV2`].
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct MobileClientEventV2 {
-    pub seq: u64,
-    pub timestamp_ms: u64,
-    pub kind: MobileClientEventKindV2,
-}
-
-/// Result returned when opening an external Today `LoroDoc` bridge handle.
-///
-/// Snapshot payloads cross FFI strictly as raw `Vec<u8>` bytes (never base64 or JSON).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct MobileOpenedDoc {
-    pub handle_id: String,
-    pub workspace_id: String,
-    pub doc_id: String,
-    pub snapshot_bytes: Vec<u8>,
-}
-
-/// Raw-bytes incremental CRDT update frame pushed for an open external Today `LoroDoc`.
-///
-/// Update payloads cross FFI strictly as raw `Vec<u8>` bytes (never base64 or JSON).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct MobileExternalDocUpdate {
-    pub handle_id: String,
-    pub workspace_id: String,
-    pub doc_id: String,
-    pub seq: u64,
-    pub update_bytes: Vec<u8>,
 }

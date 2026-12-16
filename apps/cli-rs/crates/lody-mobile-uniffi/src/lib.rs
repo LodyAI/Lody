@@ -17,9 +17,10 @@ pub mod today;
 pub mod types;
 
 pub use attachments_ffi::{MobileEncryptedAttachmentChunk, MobileSealedAttachment};
+pub use attachments_ffi::{open_encrypted_attachment, seal_encrypted_attachment};
 pub use callbacks::{
-    MobileAuthBridge, MobileEventListener, MobileEventListenerV2, MobileKekCustodyBridge,
-    MobileLoroKekCustody, MobilePasskeyBridge, MobilePasskeyBridgeV2,
+    MobileAuthBridge, MobileEventListener, MobileKekCustodyBridge, MobileLoroKekCustody,
+    MobilePasskeyBridge,
 };
 pub use command_json::{
     MOBILE_JSON_SCHEMA_VERSION, MobileJsonCommandEnvelope, MobileJsonReplyEnvelope,
@@ -34,18 +35,17 @@ pub use today::{
 };
 pub use types::{
     MobileCatalogEvent, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileClientEventKind, MobileClientEventKindV2, MobileClientEventV2, MobileClientStatus,
-    MobileDeviceInfo, MobileE2eeState, MobileE2eeStateV2, MobileExternalDocUpdate,
-    MobileMemoryTrimResult, MobileNotificationSubkey, MobileOpenedDoc,
-    MobilePasskeyAssertionOutcome, MobilePasskeyRegistrationOutcome, MobilePendingPairing,
-    MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
+    MobileClientEventKind, MobileClientStatus, MobileDeviceInfo, MobileE2eeState,
+    MobileMemoryTrimResult, MobileNotificationSubkey, MobilePasskeyAssertionOutcome,
+    MobilePasskeyRegistrationOutcome, MobilePendingPairing, MobileProductionConfig,
+    MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
 use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
 use command_json::{encode_reply_envelope, parse_command_envelope};
 use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
-    ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
+    ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge,
     ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime, StreamsRemoteMachineRpc,
 };
 use lody_core::{
@@ -64,7 +64,6 @@ use loro_repo_engine::{
 };
 use prod_backend::{MobileConvexControlBackend, build_production_e2ee_engine};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
@@ -99,7 +98,6 @@ struct AttachedBridges {
     host_bridge: Arc<MobileHostBridgeAdapter>,
     kek_custody: Option<Arc<dyn MobileKekCustodyBridge>>,
     event_listener: Option<Arc<dyn MobileEventListener>>,
-    event_listener_v2: Option<Arc<dyn MobileEventListenerV2>>,
 }
 
 struct ProductionStoragePlan {
@@ -108,12 +106,6 @@ struct ProductionStoragePlan {
     repo_client: Arc<RepoClient>,
     #[cfg(feature = "sqlite-store")]
     e2ee_store: Arc<SqliteE2eeStore>,
-}
-
-struct OpenExternalDocEntry {
-    workspace_id: WorkspaceId,
-    doc_id: String,
-    forwarder_task: Option<JoinHandle<()>>,
 }
 
 enum MobileFacadeState {
@@ -325,8 +317,6 @@ struct ClientLifecycleState {
     facade: MobileFacadeState,
     active_workspace: Option<WorkspaceId>,
     next_seq: Arc<AtomicU64>,
-    next_doc_handle_id: u64,
-    open_docs: BTreeMap<String, OpenExternalDocEntry>,
 }
 
 impl ClientLifecycleState {
@@ -335,19 +325,11 @@ impl ClientLifecycleState {
             facade: MobileFacadeState::Stopped,
             active_workspace: initial_workspace_id,
             next_seq: Arc::new(AtomicU64::new(1)),
-            next_doc_handle_id: 1,
-            open_docs: BTreeMap::new(),
         }
     }
 
     fn allocate_seq(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn allocate_doc_handle_id(&mut self) -> String {
-        let id = self.next_doc_handle_id;
-        self.next_doc_handle_id = self.next_doc_handle_id.saturating_add(1);
-        format!("extdoc-{id}")
     }
 }
 
@@ -585,85 +567,22 @@ pub fn open_mobile_lody_client_production(
     }))
 }
 
-fn client_event_kind_to_v2(
+fn map_client_event_kind(
     kind: ClientEventKind,
     include_e2ee_v1: bool,
-) -> Option<MobileClientEventKindV2> {
+) -> Option<MobileClientEventKind> {
     match kind {
-        ClientEventKind::Catalog(ev) => Some(MobileClientEventKindV2::Catalog { event: ev.into() }),
-        ClientEventKind::Session(ev) => Some(MobileClientEventKindV2::Session { event: ev.into() }),
-        ClientEventKind::Status(status) => Some(MobileClientEventKindV2::Status {
+        ClientEventKind::Catalog(ev) => Some(MobileClientEventKind::Catalog { event: ev.into() }),
+        ClientEventKind::Session(ev) => Some(MobileClientEventKind::Session { event: ev.into() }),
+        ClientEventKind::Status(status) => Some(MobileClientEventKind::Status {
             status: status.into(),
         }),
         ClientEventKind::Runtime { event_json } => {
-            Some(MobileClientEventKindV2::Runtime { event_json })
+            Some(MobileClientEventKind::Runtime { event_json })
         }
-        ClientEventKind::E2ee(state) => {
-            if !include_e2ee_v1 {
-                return None;
-            }
-            let mapped = match MobileE2eeState::from(state) {
-                MobileE2eeState::Locked { workspace_id } => MobileE2eeStateV2::Locked {
-                    workspace_id,
-                    genesis_hash: None,
-                },
-                MobileE2eeState::Unlocked {
-                    workspace_id,
-                    genesis_hash,
-                } => MobileE2eeStateV2::Unlocked {
-                    workspace_id,
-                    genesis_hash,
-                    epoch: None,
-                    can_seal_writes: true,
-                    installed_epochs: Vec::new(),
-                    write_grace_deadline_ms: None,
-                },
-                MobileE2eeState::Pairing {
-                    workspace_id,
-                    lookup_id,
-                } => MobileE2eeStateV2::AwaitingApproval {
-                    workspace_id,
-                    channel_id: lookup_id.unwrap_or_default(),
-                },
-                MobileE2eeState::PendingApproval {
-                    workspace_id,
-                    request_id,
-                } => MobileE2eeStateV2::AwaitingApproval {
-                    workspace_id,
-                    channel_id: request_id.unwrap_or_default(),
-                },
-                MobileE2eeState::UpgradeBlocked {
-                    workspace_id,
-                    reason,
-                    ..
-                } => MobileE2eeStateV2::UpgradeRequired {
-                    workspace_id,
-                    upgrade_required: reason,
-                },
-                MobileE2eeState::PinRejected {
-                    workspace_id,
-                    reason,
-                } => {
-                    if let Some(rest) = reason.strip_prefix("pending_wipe:") {
-                        MobileE2eeStateV2::PendingWipe {
-                            workspace_id,
-                            wiped_reason: rest.to_string(),
-                        }
-                    } else if let Some(rest) = reason.strip_prefix("revoked:") {
-                        MobileE2eeStateV2::Wiped {
-                            workspace_id,
-                            wiped_reason: rest.to_string(),
-                        }
-                    } else {
-                        MobileE2eeStateV2::Locked {
-                            workspace_id,
-                            genesis_hash: None,
-                        }
-                    }
-                }
-            };
-            Some(MobileClientEventKindV2::E2ee { state: mapped })
-        }
+        ClientEventKind::E2ee(state) => include_e2ee_v1.then(|| MobileClientEventKind::E2ee {
+            state: state.into(),
+        }),
     }
 }
 
@@ -674,16 +593,6 @@ fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileCli
         return MobileClientError::unsupported_method(err.message);
     }
     err.into()
-}
-
-fn json_string_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str))
-}
-
-fn json_u64_field(obj: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
 }
 
 impl MobileLodyClient {
@@ -758,7 +667,7 @@ impl MobileLodyClient {
         &self,
         port: &Arc<dyn LodyClientPort>,
     ) -> Result<(), MobileClientError> {
-        let (listener_v1, listener_v2, seq_counter) = {
+        let (listener, seq_counter) = {
             let state = self
                 .state
                 .lock()
@@ -766,25 +675,21 @@ impl MobileLodyClient {
             let Some(bridges) = state.facade.bridges() else {
                 return Ok(());
             };
-            (
-                bridges.event_listener.clone(),
-                bridges.event_listener_v2.clone(),
-                Arc::clone(&state.next_seq),
-            )
+            (bridges.event_listener.clone(), Arc::clone(&state.next_seq))
         };
 
-        let has_e2ee_v2_sink = if let Some(ref l2) = listener_v2
+        let has_e2ee_v2_sink = if let Some(ref listener_arc) = listener
             && let Some(e2ee) = port.e2ee_engine()
         {
-            let l2_cb = Arc::clone(l2);
+            let l_cb = Arc::clone(listener_arc);
             let clock_cb = Arc::clone(&self.clock);
             let seq_cb = Arc::clone(&seq_counter);
             e2ee.attach_event_sink_v2(Arc::new(move |state_v2: E2eeStateV2| {
                 let seq = seq_cb.fetch_add(1, Ordering::Relaxed);
-                l2_cb.on_client_event_v2(MobileClientEventV2 {
+                l_cb.on_client_event(MobileClientEvent {
                     seq,
                     timestamp_ms: clock_cb.now_epoch_ms().as_u64(),
-                    kind: MobileClientEventKindV2::E2ee {
+                    kind: MobileClientEventKind::E2ee {
                         state: state_v2.into(),
                     },
                 });
@@ -827,20 +732,14 @@ impl MobileLodyClient {
                             }
                             _ => {}
                         }
-                        if let Some(ref l1) = listener_v1 {
-                            l1.on_client_event(MobileClientEvent {
-                                seq: seq_counter.fetch_add(1, Ordering::Relaxed),
-                                timestamp_ms: timestamp_ms.as_u64(),
-                                kind: kind.clone().into(),
-                            });
-                        }
-                        if let Some(ref l2) = listener_v2
-                            && let Some(kind_v2) = client_event_kind_to_v2(kind, !has_e2ee_v2_sink)
+                        if let Some(ref listener_arc) = listener
+                            && let Some(mapped_kind) =
+                                map_client_event_kind(kind, !has_e2ee_v2_sink)
                         {
-                            l2.on_client_event_v2(MobileClientEventV2 {
+                            listener_arc.on_client_event(MobileClientEvent {
                                 seq: seq_counter.fetch_add(1, Ordering::Relaxed),
                                 timestamp_ms: timestamp_ms.as_u64(),
-                                kind: kind_v2,
+                                kind: mapped_kind,
                             });
                         }
                     }
@@ -850,36 +749,29 @@ impl MobileLodyClient {
                             "mobile client event listener lagged; re-emitting status snapshot to self-heal"
                         );
                         let now_ms = clock_for_lag.now_epoch_ms().as_u64();
-                        let status_kind = lody_client::ClientEventKind::Status(
-                            lody_client::ClientStatus::Ready {
-                                active_workspace: active_workspace.clone(),
-                            },
-                        );
-                        if let Some(ref l1) = listener_v1 {
-                            l1.on_client_event(MobileClientEvent {
-                                seq: seq_counter.fetch_add(1, Ordering::Relaxed),
-                                timestamp_ms: now_ms,
-                                kind: status_kind.clone().into(),
-                            });
-                        }
-                        if let Some(ref l2) = listener_v2 {
-                            if let Some(kind_v2) =
-                                client_event_kind_to_v2(status_kind, !has_e2ee_v2_sink)
+                        if let Some(ref listener_arc) = listener {
+                            let status_kind = lody_client::ClientEventKind::Status(
+                                lody_client::ClientStatus::Ready {
+                                    active_workspace: active_workspace.clone(),
+                                },
+                            );
+                            if let Some(mapped_kind) =
+                                map_client_event_kind(status_kind, !has_e2ee_v2_sink)
                             {
-                                l2.on_client_event_v2(MobileClientEventV2 {
+                                listener_arc.on_client_event(MobileClientEvent {
                                     seq: seq_counter.fetch_add(1, Ordering::Relaxed),
                                     timestamp_ms: now_ms,
-                                    kind: kind_v2,
+                                    kind: mapped_kind,
                                 });
                             }
                             if let Some(ref ws) = active_workspace
                                 && let Some(e2ee) = port_for_lag.e2ee_engine()
                                 && let Ok(Some(state_v2)) = e2ee.state_v2(ws).await
                             {
-                                l2.on_client_event_v2(MobileClientEventV2 {
+                                listener_arc.on_client_event(MobileClientEvent {
                                     seq: seq_counter.fetch_add(1, Ordering::Relaxed),
                                     timestamp_ms: now_ms,
-                                    kind: MobileClientEventKindV2::E2ee {
+                                    kind: MobileClientEventKind::E2ee {
                                         state: state_v2.into(),
                                     },
                                 });
@@ -985,37 +877,22 @@ impl MobileLodyClient {
     }
 
     fn emit_status_event(&self, status: MobileClientStatus) -> Result<(), MobileClientError> {
-        let (listener_v1, listener_v2, seq_v1, seq_v2) = {
+        let (listener, seq) = {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            let (l1, l2) = match state.facade.bridges() {
-                Some(bridges) => (
-                    bridges.event_listener.clone(),
-                    bridges.event_listener_v2.clone(),
-                ),
-                None => (None, None),
-            };
-            let s1 = state.allocate_seq();
-            let s2 = state.allocate_seq();
-            (l1, l2, s1, s2)
+            let listener = state
+                .facade
+                .bridges()
+                .and_then(|bridges| bridges.event_listener.clone());
+            (listener, state.allocate_seq())
         };
-        let ts = self.clock.now_epoch_ms().as_u64();
-        if let Some(l1) = listener_v1 {
-            l1.on_client_event(MobileClientEvent {
-                seq: seq_v1,
-                timestamp_ms: ts,
-                kind: MobileClientEventKind::Status {
-                    status: status.clone(),
-                },
-            });
-        }
-        if let Some(l2) = listener_v2 {
-            l2.on_client_event_v2(MobileClientEventV2 {
-                seq: seq_v2,
-                timestamp_ms: ts,
-                kind: MobileClientEventKindV2::Status { status },
+        if let Some(listener) = listener {
+            listener.on_client_event(MobileClientEvent {
+                seq,
+                timestamp_ms: self.clock.now_epoch_ms().as_u64(),
+                kind: MobileClientEventKind::Status { status },
             });
         }
         Ok(())
@@ -1053,12 +930,15 @@ impl MobileLodyClient {
         }
     }
 
-    fn execute_e2ee_action(
+    fn with_ready_e2ee_engine<T>(
         &self,
         workspace_id: &str,
-        action: &str,
-        payload: Value,
-    ) -> Result<Value, MobileClientError> {
+        op: impl FnOnce(
+            &tokio::runtime::Runtime,
+            &WorkspaceId,
+            &dyn ClientE2eeEngine,
+        ) -> lody_ports::PortResult<T>,
+    ) -> Result<T, MobileClientError> {
         if workspace_id.trim().is_empty() {
             return Err(MobileClientError::invalid_input(
                 "workspace_id must not be empty",
@@ -1066,36 +946,29 @@ impl MobileLodyClient {
         }
         self.ensure_ready()?;
         let port = self.require_client_port()?;
-        let reply = self
-            .tokio_runtime
-            .block_on(port.execute(ClientCommand::E2ee {
-                workspace_id: WorkspaceId(workspace_id.to_string()),
-                action: action.to_string(),
-                payload,
-            }))?;
-        match reply {
-            ClientReply::Json { data, .. } => Ok(data),
-            other => Err(MobileClientError::internal(format!(
-                "unexpected non-json reply for e2ee action '{action}': {other:?}"
-            ))),
-        }
+        let engine = port.e2ee_engine().ok_or_else(|| {
+            MobileClientError::unavailable("e2ee_engine is not available on attached client_port")
+        })?;
+        op(
+            &self.tokio_runtime,
+            &WorkspaceId(workspace_id.to_string()),
+            engine,
+        )
+        .map_err(Into::into)
     }
 
     fn start_inner(
         &self,
         auth_bridge: Arc<dyn MobileAuthBridge>,
         kek_custody: Option<Arc<dyn MobileKekCustodyBridge>>,
-        passkey_v1: Option<Arc<dyn MobilePasskeyBridge>>,
-        passkey_v2: Option<Arc<dyn MobilePasskeyBridgeV2>>,
+        passkey_bridge: Option<Arc<dyn MobilePasskeyBridge>>,
         event_listener: Option<Arc<dyn MobileEventListener>>,
-        event_listener_v2: Option<Arc<dyn MobileEventListenerV2>>,
     ) -> Result<(), MobileClientError> {
         ensure_rustls_crypto_provider();
         let host_bridge = Arc::new(MobileHostBridgeAdapter::new(
             auth_bridge,
             kek_custody.clone(),
-            passkey_v1,
-            passkey_v2,
+            passkey_bridge,
         ));
 
         let active_workspace = {
@@ -1113,7 +986,6 @@ impl MobileLodyClient {
                     host_bridge: Arc::clone(&host_bridge),
                     kek_custody,
                     event_listener,
-                    event_listener_v2,
                 },
                 event_forwarder: None,
             };
@@ -1315,7 +1187,8 @@ impl MobileLodyClient {
 
 #[uniffi::export]
 impl MobileLodyClient {
-    /// Starts the mobile client facade using V1 host callback bridges.
+    /// Starts the mobile client facade with typed Passkey & Event bridges
+    /// (carrying explicit `user_verified`, `prf_enabled`, `prf_output`, and [`MobileE2eeState`]).
     pub fn start(
         &self,
         auth_bridge: Box<dyn MobileAuthBridge>,
@@ -1327,28 +1200,7 @@ impl MobileLodyClient {
             Arc::from(auth_bridge),
             kek_custody.map(Arc::from),
             passkey_bridge.map(Arc::from),
-            None,
             Some(Arc::from(event_listener)),
-            None,
-        )
-    }
-
-    /// Starts the mobile client facade with typed V2 Passkey & Event bridges
-    /// (carrying explicit `user_verified`, `prf_enabled`, `prf_output`, and [`MobileE2eeStateV2`]).
-    pub fn start_v2(
-        &self,
-        auth_bridge: Box<dyn MobileAuthBridge>,
-        kek_custody: Option<Box<dyn MobileKekCustodyBridge>>,
-        passkey_bridge_v2: Option<Box<dyn MobilePasskeyBridgeV2>>,
-        event_listener_v2: Box<dyn MobileEventListenerV2>,
-    ) -> Result<(), MobileClientError> {
-        self.start_inner(
-            Arc::from(auth_bridge),
-            kek_custody.map(Arc::from),
-            None,
-            passkey_bridge_v2.map(Arc::from),
-            None,
-            Some(Arc::from(event_listener_v2)),
         )
     }
 
@@ -1496,18 +1348,9 @@ impl MobileLodyClient {
         Ok(())
     }
 
-    /// Releases non-essential in-memory rooms on the underlying `RepoEngine`.
-    pub fn trim_memory(&self) -> Result<(), MobileClientError> {
-        let _trimmed = self.trim_memory_v2(
-            SuspendMemoryBudget::MOBILE_BACKGROUND.max_rooms as u32,
-            SuspendMemoryBudget::MOBILE_BACKGROUND.max_bytes as u64,
-        )?;
-        Ok(())
-    }
-
     /// Trims in-memory rooms on the underlying `RepoEngine` according to explicit budgets
     /// and returns the number of evicted rooms.
-    pub fn trim_memory_v2(
+    pub fn trim_memory(
         &self,
         max_rooms: u32,
         max_bytes: u64,
@@ -1537,46 +1380,24 @@ impl MobileLodyClient {
         })
     }
 
-    /// Gracefully stops the mobile client facade, closes open external docs, detaches listeners,
+    /// Gracefully stops the mobile client facade, detaches listeners,
     /// and suspends the underlying `RepoEngine` so `files.lock` and SQLite handles are released.
     pub fn stop(&self) -> Result<(), MobileClientError> {
-        let (was_stopped, forwarder, open_docs, listener_v1, listener_v2, seq_v1, seq_v2) = {
+        let (was_stopped, forwarder, listener, seq) = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
             let (was_stopped, forwarder, bridges) = state.facade.take_to_stopped();
-            let open_docs = std::mem::take(&mut state.open_docs);
-            let seq_v1 = state.allocate_seq();
-            let seq_v2 = state.allocate_seq();
-            let (l1, l2) = match bridges {
-                Some(bridges) => (bridges.event_listener, bridges.event_listener_v2),
-                None => (None, None),
-            };
-            (was_stopped, forwarder, open_docs, l1, l2, seq_v1, seq_v2)
+            let seq = state.allocate_seq();
+            let listener = bridges.and_then(|b| b.event_listener);
+            (was_stopped, forwarder, listener, seq)
         };
 
         if let Some(task) = forwarder {
             task.abort();
         }
-        let attached_port = self.attached_port()?;
-        for (_, entry) in open_docs {
-            if let Some(task) = entry.forwarder_task {
-                task.abort();
-            }
-            if let Some(port) = &attached_port
-                && let Err(err) = self
-                    .tokio_runtime
-                    .block_on(port.doc_bridge().close_doc(&entry.doc_id))
-            {
-                tracing::warn!(
-                    doc_id = %entry.doc_id,
-                    error = %err,
-                    "failed to close external doc during stop"
-                );
-            }
-        }
-        if let Some(port) = attached_port {
+        if let Some(port) = self.attached_port()? {
             self.tokio_runtime.block_on(port.stop())?;
         }
         if let Ok(mut guard) = self.client_runtime.write() {
@@ -1633,21 +1454,11 @@ impl MobileLodyClient {
         if was_stopped {
             return Ok(());
         }
-        let ts = self.clock.now_epoch_ms().as_u64();
-        if let Some(listener) = listener_v1 {
+        if let Some(listener) = listener {
             listener.on_client_event(MobileClientEvent {
-                seq: seq_v1,
-                timestamp_ms: ts,
+                seq,
+                timestamp_ms: self.clock.now_epoch_ms().as_u64(),
                 kind: MobileClientEventKind::Status {
-                    status: MobileClientStatus::Stopped,
-                },
-            });
-        }
-        if let Some(listener_v2) = listener_v2 {
-            listener_v2.on_client_event_v2(MobileClientEventV2 {
-                seq: seq_v2,
-                timestamp_ms: ts,
-                kind: MobileClientEventKindV2::Status {
                     status: MobileClientStatus::Stopped,
                 },
             });
@@ -1718,40 +1529,18 @@ impl MobileLodyClient {
         &self,
         workspace_id: String,
     ) -> Result<(), MobileClientError> {
-        if workspace_id.trim().is_empty() {
-            return Err(MobileClientError::invalid_input(
-                "workspace_id must not be empty",
-            ));
-        }
-        self.ensure_ready()?;
-        let port = self.require_client_port()?;
-        let engine = port.e2ee_engine().ok_or_else(|| {
-            MobileClientError::unavailable("e2ee_engine is not available on attached client_port")
-        })?;
-        engine.mark_legacy_ts_e2ee_workspace(WorkspaceId(workspace_id))?;
-        Ok(())
+        self.with_ready_e2ee_engine(&workspace_id, |_, ws, e| {
+            e.mark_legacy_ts_e2ee_workspace(ws.clone())
+        })
     }
 
-    /// Returns the current single-oracle V2 E2EE state snapshot for `workspace_id`.
-    pub fn e2ee_state_v2(
+    /// Returns the current single-oracle E2EE state snapshot for `workspace_id`.
+    pub fn e2ee_state(
         &self,
         workspace_id: String,
-    ) -> Result<Option<MobileE2eeStateV2>, MobileClientError> {
-        if workspace_id.trim().is_empty() {
-            return Err(MobileClientError::invalid_input(
-                "workspace_id must not be empty",
-            ));
-        }
-        self.ensure_ready()?;
-        let port = self.require_client_port()?;
-        let Some(engine) = port.e2ee_engine() else {
-            return Err(MobileClientError::unavailable(
-                "e2ee_engine is not available on attached client_port",
-            ));
-        };
-        let state = self
-            .tokio_runtime
-            .block_on(engine.state_v2(&WorkspaceId(workspace_id)))?;
+    ) -> Result<Option<MobileE2eeState>, MobileClientError> {
+        let state =
+            self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| rt.block_on(e.state_v2(ws)))?;
         Ok(state.map(Into::into))
     }
 
@@ -1761,31 +1550,17 @@ impl MobileLodyClient {
         workspace_id: String,
         count: Option<u32>,
     ) -> Result<Vec<MobileNotificationSubkey>, MobileClientError> {
-        let mut payload = json!({});
-        if let Some(c) = count
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("maxCount".to_string(), json!(c));
-        }
-        let data = self.execute_e2ee_action(&workspace_id, "export_notification_keys", payload)?;
-        let arr = data.get("keys").and_then(Value::as_array).ok_or_else(|| {
-            MobileClientError::internal("export_notification_keys missing keys array")
+        let max_count = usize::try_from(count.unwrap_or(3)).unwrap_or(3);
+        let keys = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.export_notification_keys_typed(ws, max_count))
         })?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let epoch = json_u64_field(item, &["epoch"])
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| {
-                    MobileClientError::internal("notification subkey entry missing epoch")
-                })?;
-            let subkey_hex = json_string_field(item, &["subkeyHex", "subkey_hex"])
-                .ok_or_else(|| {
-                    MobileClientError::internal("notification subkey entry missing subkeyHex")
-                })?
-                .to_string();
-            out.push(MobileNotificationSubkey { epoch, subkey_hex });
-        }
-        Ok(out)
+        Ok(keys
+            .into_iter()
+            .map(|k| MobileNotificationSubkey {
+                epoch: k.epoch,
+                subkey_hex: k.subkey_hex,
+            })
+            .collect())
     }
 
     /// Sends an encrypted `rpc-secret v2` (X-Wing) request to `target_machine_id` (no P-256 fallback).
@@ -1797,18 +1572,19 @@ impl MobileLodyClient {
         secret: String,
         payload_json: String,
     ) -> Result<String, MobileClientError> {
-        let mut body: Value = if payload_json.trim().is_empty() {
+        let body: Value = if payload_json.trim().is_empty() {
             json!({})
         } else {
             serde_json::from_str(&payload_json)?
         };
-        let obj = body.as_object_mut().ok_or_else(|| {
-            MobileClientError::invalid_input("payload_json must be a JSON object")
+        if !body.is_object() {
+            return Err(MobileClientError::invalid_input(
+                "payload_json must be a JSON object",
+            ));
+        }
+        let data = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.rpc_secret_send_typed(ws, &target_machine_id, &method, &secret, body))
         })?;
-        obj.insert("machineId".to_string(), json!(target_machine_id));
-        obj.insert("method".to_string(), json!(method));
-        obj.insert("secret".to_string(), json!(secret));
-        let data = self.execute_e2ee_action(&workspace_id, "rpc_secret_send", body)?;
         serde_json::to_string(&data).map_err(Into::into)
     }
 
@@ -1820,17 +1596,19 @@ impl MobileLodyClient {
         operation: String,
         payload_json: String,
     ) -> Result<String, MobileClientError> {
-        let mut body: Value = if payload_json.trim().is_empty() {
+        let body: Value = if payload_json.trim().is_empty() {
             json!({})
         } else {
             serde_json::from_str(&payload_json)?
         };
-        let obj = body.as_object_mut().ok_or_else(|| {
-            MobileClientError::invalid_input("payload_json must be a JSON object")
+        if !body.is_object() {
+            return Err(MobileClientError::invalid_input(
+                "payload_json must be a JSON object",
+            ));
+        }
+        let data = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.agent_config_rpc_typed(ws, &machine_id, &operation, body))
         })?;
-        obj.insert("machineId".to_string(), json!(machine_id));
-        obj.insert("operation".to_string(), json!(operation));
-        let data = self.execute_e2ee_action(&workspace_id, "agent_config", body)?;
         serde_json::to_string(&data).map_err(Into::into)
     }
 
@@ -1839,41 +1617,20 @@ impl MobileLodyClient {
         &self,
         workspace_id: String,
     ) -> Result<Vec<MobilePendingPairing>, MobileClientError> {
-        let data = self.execute_e2ee_action(&workspace_id, "pair_list_pending", json!({}))?;
-        let arr = data
-            .get("pending")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                MobileClientError::internal("pair_list_pending missing pending array")
-            })?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let request_id = json_string_field(item, &["requestId", "request_id"])
-                .unwrap_or_default()
-                .to_string();
-            let status = json_string_field(item, &["status"])
-                .unwrap_or("pending")
-                .to_string();
-            let device_name = json_string_field(item, &["deviceName", "device_name"])
-                .unwrap_or_default()
-                .to_string();
-            let approximate_location =
-                json_string_field(item, &["approximateLocation", "approximate_location"])
-                    .map(ToOwned::to_owned);
-            let requested_at_ms =
-                json_u64_field(item, &["requestedAt", "createdAtMs", "created_at_ms"]).unwrap_or(0);
-            let expires_at_ms =
-                json_u64_field(item, &["expiresAt", "expiresAtMs", "expires_at_ms"]).unwrap_or(0);
-            out.push(MobilePendingPairing {
-                request_id,
-                status,
-                device_name,
-                approximate_location,
-                requested_at_ms,
-                expires_at_ms,
-            });
-        }
-        Ok(out)
+        let pending = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.pair_list_pending_typed(ws))
+        })?;
+        Ok(pending
+            .into_iter()
+            .map(|item| MobilePendingPairing {
+                request_id: item.request_id,
+                status: item.status,
+                device_name: item.device_name,
+                approximate_location: item.approximate_location,
+                requested_at_ms: item.requested_at_ms,
+                expires_at_ms: item.expires_at_ms,
+            })
+            .collect())
     }
 
     /// Withdraws an initiator's open pairing request (`pair_withdraw`).
@@ -1882,21 +1639,12 @@ impl MobileLodyClient {
         workspace_id: String,
         lookup_id: Option<String>,
         channel_id: Option<String>,
-        reason: Option<String>,
+        _reason: Option<String>,
     ) -> Result<String, MobileClientError> {
-        let mut body = json!({});
-        if let Some(obj) = body.as_object_mut() {
-            if let Some(id) = lookup_id {
-                obj.insert("lookupId".to_string(), json!(id));
-            }
-            if let Some(ch) = channel_id {
-                obj.insert("channelId".to_string(), json!(ch));
-            }
-            if let Some(r) = reason {
-                obj.insert("reason".to_string(), json!(r));
-            }
-        }
-        let data = self.execute_e2ee_action(&workspace_id, "pair_withdraw", body)?;
+        let resolved_lookup = lookup_id.or(channel_id);
+        let data = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.pair_withdraw_typed(ws, resolved_lookup.as_deref()))
+        })?;
         serde_json::to_string(&data).map_err(Into::into)
     }
 
@@ -1906,52 +1654,32 @@ impl MobileLodyClient {
         workspace_id: String,
         request_id: String,
     ) -> Result<String, MobileClientError> {
-        let data = self.execute_e2ee_action(
-            &workspace_id,
-            "pair_decline",
-            json!({ "requestId": request_id }),
-        )?;
+        let data = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.pair_decline_typed(ws, &request_id))
+        })?;
         serde_json::to_string(&data).map_err(Into::into)
     }
 
     /// Lists active workspace devices enriched with decrypted `${workspaceId}:dn` notes.
-    pub fn list_devices_v2(
+    pub fn list_devices(
         &self,
         workspace_id: String,
     ) -> Result<Vec<MobileDeviceInfo>, MobileClientError> {
-        let data = self.execute_e2ee_action(&workspace_id, "list_devices", json!({}))?;
-        let arr = data
-            .get("devices")
-            .and_then(Value::as_array)
-            .ok_or_else(|| MobileClientError::internal("list_devices missing devices array"))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let device_id = json_string_field(item, &["deviceId", "device_id"])
-                .unwrap_or_default()
-                .to_string();
-            let membership_id = json_string_field(item, &["membershipId", "membership_id"])
-                .unwrap_or_default()
-                .to_string();
-            let machine_id =
-                json_string_field(item, &["machineId", "machine_id"]).map(ToOwned::to_owned);
-            let note = json_string_field(item, &["note"]).map(ToOwned::to_owned);
-            let note_unverified = item
-                .get("noteUnverified")
-                .and_then(Value::as_bool)
-                .unwrap_or(note.is_some());
-            let note_by = json_string_field(item, &["noteBy", "note_by"]).map(ToOwned::to_owned);
-            let approved_at = json_u64_field(item, &["approvedAt", "approved_at"]);
-            out.push(MobileDeviceInfo {
-                device_id,
-                membership_id,
-                machine_id,
-                note,
-                note_unverified,
-                note_by,
-                approved_at,
-            });
-        }
-        Ok(out)
+        let devices = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.list_devices_typed(ws))
+        })?;
+        Ok(devices
+            .into_iter()
+            .map(|d| MobileDeviceInfo {
+                device_id: d.device_id,
+                membership_id: d.membership_id,
+                machine_id: d.machine_id,
+                note: d.note,
+                note_unverified: d.note_unverified,
+                note_by: d.note_by,
+                approved_at: d.approved_at,
+            })
+            .collect())
     }
 
     /// Writes a device note into the encrypted `${workspaceId}:dn` Flock document.
@@ -1962,197 +1690,9 @@ impl MobileLodyClient {
         label: String,
         by: Option<String>,
     ) -> Result<bool, MobileClientError> {
-        let mut body = json!({
-            "deviceId": target_device_id,
-            "label": label,
-        });
-        if let Some(origin) = by
-            && let Some(obj) = body.as_object_mut()
-        {
-            obj.insert("by".to_string(), json!(origin));
-        }
-        let data = self.execute_e2ee_action(&workspace_id, "write_device_note", body)?;
-        Ok(data
-            .get("written")
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
-    }
-
-    /// Opens an external Today `LoroDoc` bridge handle and returns raw snapshot bytes (`Vec<u8>`).
-    pub fn open_external_doc(
-        &self,
-        workspace_id: String,
-        doc_id: String,
-    ) -> Result<MobileOpenedDoc, MobileClientError> {
-        self.ensure_ready()?;
-        if workspace_id.trim().is_empty() {
-            return Err(MobileClientError::invalid_input(
-                "workspace_id must not be empty",
-            ));
-        }
-        if doc_id.trim().is_empty() {
-            return Err(MobileClientError::invalid_input("doc_id must not be empty"));
-        }
-
-        let port = self.require_client_port()?;
-        let ws_id = WorkspaceId(workspace_id.clone());
-        // Fail closed unless the workspace is verified and unlocked for inbound reads.
-        drop(self.check_inbound_gate(&ws_id, &[])?);
-
-        let (handle_id, listener_v1, listener_v2) = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            let handle_id = state.allocate_doc_handle_id();
-            let (l1, l2) = match state.facade.bridges() {
-                Some(bridges) => (
-                    bridges.event_listener.clone(),
-                    bridges.event_listener_v2.clone(),
-                ),
-                None => (None, None),
-            };
-            (handle_id, l1, l2)
-        };
-
-        let port_for_doc = Arc::clone(&port);
-        let snapshot_bytes = self
-            .tokio_runtime
-            .block_on(port.doc_bridge().open_doc(&doc_id))?;
-        let mut rx = self
-            .tokio_runtime
-            .block_on(port.doc_bridge().subscribe_updates(&doc_id))?;
-
-        let forwarder_task = if listener_v1.is_some() || listener_v2.is_some() {
-            let handle_clone = handle_id.clone();
-            let ws_clone = workspace_id.clone();
-            let doc_clone = doc_id.clone();
-            Some(self.tokio_runtime.spawn(async move {
-                let mut seq = 1u64;
-                loop {
-                    match rx.recv().await {
-                        Ok(update_bytes) => {
-                            let update = MobileExternalDocUpdate {
-                                handle_id: handle_clone.clone(),
-                                workspace_id: ws_clone.clone(),
-                                doc_id: doc_clone.clone(),
-                                seq,
-                                update_bytes,
-                            };
-                            if let Some(ref l1) = listener_v1 {
-                                l1.on_external_doc_update(update.clone());
-                            }
-                            if let Some(ref l2) = listener_v2 {
-                                l2.on_external_doc_update(update);
-                            }
-                            seq = seq.saturating_add(1);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(
-                                skipped,
-                                doc_id = %doc_clone,
-                                "mobile external doc listener lagged; re-exporting full snapshot"
-                            );
-                            match port_for_doc.doc_bridge().open_doc(&doc_clone).await {
-                                Ok(full_snapshot) => {
-                                    let update = MobileExternalDocUpdate {
-                                        handle_id: handle_clone.clone(),
-                                        workspace_id: ws_clone.clone(),
-                                        doc_id: doc_clone.clone(),
-                                        seq,
-                                        update_bytes: full_snapshot,
-                                    };
-                                    if let Some(ref l1) = listener_v1 {
-                                        l1.on_external_doc_update(update.clone());
-                                    }
-                                    if let Some(ref l2) = listener_v2 {
-                                        l2.on_external_doc_update(update);
-                                    }
-                                    seq = seq.saturating_add(1);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        doc_id = %doc_clone,
-                                        error = %err,
-                                        "failed to re-export external doc snapshot after lag"
-                                    );
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            break;
-                        }
-                    }
-                }
-            }))
-        } else {
-            None
-        };
-
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-        state.open_docs.insert(
-            handle_id.clone(),
-            OpenExternalDocEntry {
-                workspace_id: ws_id,
-                doc_id: doc_id.clone(),
-                forwarder_task,
-            },
-        );
-
-        Ok(MobileOpenedDoc {
-            handle_id,
-            workspace_id,
-            doc_id,
-            snapshot_bytes,
+        self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+            rt.block_on(e.write_device_note_typed(ws, &target_device_id, &label, by.as_deref()))
         })
-    }
-
-    /// Applies raw local CRDT update bytes (`Vec<u8>`) to an open external Today `LoroDoc` handle.
-    pub fn apply_external_doc_update(
-        &self,
-        handle_id: String,
-        update_bytes: Vec<u8>,
-    ) -> Result<(), MobileClientError> {
-        self.ensure_ready()?;
-        self.require_writable()?;
-        let port = self.require_client_port()?;
-        let (_ws_id, doc_id) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            let entry = state.open_docs.get(&handle_id).ok_or_else(|| {
-                MobileClientError::not_found(format!("unknown external doc handle '{handle_id}'"))
-            })?;
-            (entry.workspace_id.clone(), entry.doc_id.clone())
-        };
-
-        self.tokio_runtime
-            .block_on(port.doc_bridge().apply_local_update(&doc_id, update_bytes))?;
-        Ok(())
-    }
-
-    /// Closes an active external Today `LoroDoc` handle and releases its update subscription.
-    pub fn close_external_doc(&self, handle_id: String) -> Result<(), MobileClientError> {
-        let port = self.require_client_port()?;
-        let entry = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| MobileClientError::internal("client state lock poisoned"))?;
-            state.open_docs.remove(&handle_id).ok_or_else(|| {
-                MobileClientError::not_found(format!("unknown external doc handle '{handle_id}'"))
-            })?
-        };
-        if let Some(task) = entry.forwarder_task {
-            task.abort();
-        }
-        self.tokio_runtime
-            .block_on(port.doc_bridge().close_doc(&entry.doc_id))?;
-        Ok(())
     }
 
     /// Returns the current lifecycle status of this mobile client handle.

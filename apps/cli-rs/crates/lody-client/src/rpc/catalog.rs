@@ -1,3 +1,5 @@
+//! Catalog, workspace, project, agent, and session-list runtime RPC handlers.
+
 use crate::catalog_sync::{
     WorkspaceCatalogCoordinator, canonical_flock_key, map_to_flock_rows, scan_flock_room_all,
 };
@@ -20,90 +22,14 @@ use loro_repo_client::loro_repo_types::repo_meta::{
     ensure_doc, mark_doc_deleted, set_doc_meta_field,
 };
 use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, WritePrecondition};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub(crate) fn random_uuid_v4() -> String {
-    let mut b = [0u8; 16];
-    if let Err(err) = getrandom::fill(&mut b) {
-        return format!("fallback-{err:?}");
-    }
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
-    )
-}
+use super::{best_effort_feature_rpc, decode_params, encode_result, require_writable};
+use crate::util::random_uuid_v4;
 
 const S1_META_CAS_RETRIES: usize = 8;
-
-pub(crate) async fn handle_runtime_call(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
-    method: &str,
-    params: Value,
-) -> PortResult<Value> {
-    match method {
-        "requestCatalog" => handle_request_catalog(runtime, effective_workspace).await,
-        "renameSession" => handle_rename_session(runtime, effective_workspace, params).await,
-        "archiveSession" => handle_archive_session(runtime, effective_workspace, params).await,
-        "deleteSession" => handle_delete_session(runtime, effective_workspace, params).await,
-        "restoreSessions" => handle_restore_sessions(runtime, effective_workspace, params).await,
-        "pinSession" => handle_pin_session(runtime, effective_workspace, params).await,
-        "markSessionRead" => handle_mark_session_read(runtime, effective_workspace, params).await,
-        "markSessionUnread" => {
-            handle_mark_session_unread(runtime, effective_workspace, params).await
-        }
-        "creationOptions" => handle_creation_options(runtime, effective_workspace, params).await,
-        "localProjects" => handle_local_projects(runtime, effective_workspace, params).await,
-        "projectGroups" => handle_project_groups(runtime, effective_workspace, params).await,
-        "agentProviders" => handle_agent_providers(runtime, effective_workspace, params).await,
-        "agentRoles" => handle_agent_roles(runtime, effective_workspace, params).await,
-        "mcpCatalog" => handle_mcp_catalog(runtime, effective_workspace).await,
-        other => {
-            crate::runtime_s2::handle_runtime_call(runtime, effective_workspace, other, params)
-                .await
-        }
-    }
-}
-
-fn decode_params<T: DeserializeOwned>(method: &str, params: Value) -> PortResult<T> {
-    serde_json::from_value(params).map_err(|err| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("invalid_params: {method}: {err}"),
-        )
-    })
-}
-
-fn encode_result<T: Serialize>(method: &str, value: T) -> PortResult<Value> {
-    serde_json::to_value(value).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("serialize runtime {method} result: {err}"),
-            err,
-        )
-    })
-}
 
 fn validate_non_empty_session_id(session_id: &str) -> PortResult<()> {
     if session_id.trim().is_empty() {
@@ -128,7 +54,7 @@ async fn resolve_workspace_ctx(
     runtime.ensure_s1_workspace(&ws).await
 }
 
-async fn handle_request_catalog(
+pub(super) async fn handle_request_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {
@@ -138,7 +64,7 @@ async fn handle_request_catalog(
     Ok(json!({}))
 }
 
-async fn handle_rename_session(
+pub(super) async fn handle_rename_session(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -193,7 +119,7 @@ async fn handle_rename_session(
     ))
 }
 
-async fn handle_pin_session(
+pub(super) async fn handle_pin_session(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -238,7 +164,7 @@ async fn handle_pin_session(
     ))
 }
 
-async fn handle_archive_session(
+pub(super) async fn handle_archive_session(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -302,7 +228,7 @@ async fn handle_archive_session(
     ))
 }
 
-async fn handle_delete_session(
+pub(super) async fn handle_delete_session(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -372,7 +298,7 @@ async fn handle_delete_session(
     ))
 }
 
-async fn handle_restore_sessions(
+pub(super) async fn handle_restore_sessions(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -435,12 +361,12 @@ async fn handle_restore_sessions(
         }
     }
 
-    crate::runtime_s2::handle_restore_session_subscriptions(runtime, effective_workspace, params)
+    super::session::handle_restore_session_subscriptions(runtime, effective_workspace, params)
         .await?;
     Ok(json!({}))
 }
 
-async fn handle_mark_session_read(
+pub(super) async fn handle_mark_session_read(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -528,7 +454,7 @@ async fn handle_mark_session_read(
     ))
 }
 
-async fn handle_mark_session_unread(
+pub(super) async fn handle_mark_session_unread(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -581,7 +507,7 @@ async fn handle_mark_session_unread(
     ))
 }
 
-async fn handle_creation_options(
+pub(super) async fn handle_creation_options(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -591,7 +517,7 @@ async fn handle_creation_options(
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let user_id = runtime.resolved_user_id().await;
     let include_offline = parsed.include_offline.unwrap_or(false);
-    let session_id = random_uuid_v4();
+    let session_id = random_uuid_v4()?;
 
     let result = build_creation_options(
         parsed.project_id.as_deref(),
@@ -612,7 +538,7 @@ async fn handle_creation_options(
     encode_result("creationOptions", result)
 }
 
-async fn handle_local_projects(
+pub(super) async fn handle_local_projects(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -690,7 +616,7 @@ async fn handle_local_projects(
                     name,
                     ..
                 } => {
-                    crate::runtime_s3_s4::require_writable(runtime)?;
+                    require_writable(runtime)?;
                     (
                         machine_id,
                         "created",
@@ -700,7 +626,7 @@ async fn handle_local_projects(
                 LocalProjectsParams::Add {
                     machine_id, path, ..
                 } => {
-                    crate::runtime_s3_s4::require_writable(runtime)?;
+                    require_writable(runtime)?;
                     (
                         machine_id,
                         "project",
@@ -710,7 +636,7 @@ async fn handle_local_projects(
                 _ => unreachable!(),
             };
             request["machineId"] = json!(mid);
-            let mut result = crate::runtime_s3_s4::best_effort_feature_rpc(
+            let mut result = best_effort_feature_rpc(
                 runtime,
                 &ws,
                 &mid,
@@ -735,7 +661,7 @@ async fn handle_local_projects(
     }
 }
 
-async fn handle_project_groups(
+pub(super) async fn handle_project_groups(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -747,7 +673,7 @@ async fn handle_project_groups(
     encode_result("projectGroups", result)
 }
 
-async fn handle_agent_providers(
+pub(super) async fn handle_agent_providers(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -787,7 +713,7 @@ async fn handle_agent_providers(
     encode_result("agentProviders", result)
 }
 
-async fn handle_agent_roles(
+pub(super) async fn handle_agent_roles(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
@@ -820,7 +746,7 @@ async fn handle_agent_roles(
     encode_result("agentRoles", result)
 }
 
-async fn handle_mcp_catalog(
+pub(super) async fn handle_mcp_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {

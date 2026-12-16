@@ -18,12 +18,7 @@ use crate::port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, WorkspaceRolePolicy,
 };
-use crate::projection::{
-    WorkspaceObserverHandles, WorkspaceProjection, spawn_session_observers,
-    spawn_workspace_observers,
-};
 use crate::rooms::lody_workspace_routes;
-use crate::rooms::workspace_flock_id;
 use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile, StreamsSyncUrl};
@@ -32,12 +27,12 @@ use lody_mobile_projection::{
     RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, supported_methods,
 };
 use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockScanQuery, RemoteConfig};
-use loro_repo_client::{Namespace, NamespaceConfig, ReadMode, RepoClient};
+use loro_repo_client::loro_repo_types::{EncryptionPolicy, RemoteConfig};
+use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -391,32 +386,68 @@ impl RuntimeRpcMethod {
     }
 }
 
-struct RuntimeState {
-    started: bool,
-    foreground_active: bool,
-    connectivity: ConnectivityMode,
-    start_config: Option<ClientStartConfig>,
-    active_workspace: Option<WorkspaceId>,
-    auth_registered_namespaces: BTreeSet<WorkspaceId>,
-    attached_remotes: BTreeSet<WorkspaceId>,
-    degraded_remote_workspaces: BTreeSet<WorkspaceId>,
-    observers: BTreeMap<WorkspaceId, WorkspaceObserverHandles>,
-    title_gen_cancels: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
+/// Per-workspace remote transport lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceRemoteState {
+    OfflineLocalOnly,
+    Degraded,
+    Attached,
 }
 
-impl Default for RuntimeState {
-    fn default() -> Self {
-        Self {
-            started: false,
-            foreground_active: false,
-            connectivity: ConnectivityMode::OfflineLocalOnly,
-            start_config: None,
-            active_workspace: None,
-            auth_registered_namespaces: BTreeSet::new(),
-            attached_remotes: BTreeSet::new(),
-            degraded_remote_workspaces: BTreeSet::new(),
-            observers: BTreeMap::new(),
-            title_gen_cancels: BTreeMap::new(),
+/// Per-workspace attachment state tracked while the runtime is [`RuntimePhase::Running`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttachedWorkspace {
+    pub(crate) auth_registered: bool,
+    pub(crate) remote: WorkspaceRemoteState,
+}
+
+/// Explicit lifecycle state machine for [`LodyClientRuntime`].
+#[derive(Default)]
+enum RuntimePhase {
+    #[default]
+    Stopped,
+    Running {
+        foreground_active: bool,
+        connectivity: ConnectivityMode,
+        start_config: Box<ClientStartConfig>,
+        active_workspace: Option<WorkspaceId>,
+        workspaces: BTreeMap<WorkspaceId, AttachedWorkspace>,
+        title_gen_cancels: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
+    },
+}
+
+impl RuntimePhase {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    fn active_workspace(&self) -> Option<WorkspaceId> {
+        match self {
+            Self::Stopped => None,
+            Self::Running {
+                active_workspace, ..
+            } => active_workspace.clone(),
+        }
+    }
+
+    fn connectivity(&self) -> ConnectivityMode {
+        match self {
+            Self::Stopped => ConnectivityMode::OfflineLocalOnly,
+            Self::Running { connectivity, .. } => connectivity.clone(),
+        }
+    }
+
+    fn remote_target(&self) -> Option<(ServerProfile, StreamsSyncUrl)> {
+        match self {
+            Self::Running {
+                connectivity:
+                    ConnectivityMode::Online {
+                        streams_sync_url: Some(sync_url),
+                    },
+                start_config,
+                ..
+            } => Some((start_config.server_profile.clone(), sync_url.clone())),
+            _ => None,
         }
     }
 }
@@ -436,11 +467,10 @@ pub struct LodyClientRuntime {
     auth_provider: Arc<LodyAuthTokenProvider>,
     event_bus: Arc<ClientEventBus>,
     doc_bridge: LodyExternalDocBridge,
-    projections: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceProjection>>>,
     catalog_sync: Arc<CatalogSyncHub>,
     session_sync: Arc<SessionSyncHub>,
     role_policy: RwLock<WorkspaceRolePolicy>,
-    state: Mutex<RuntimeState>,
+    state: Mutex<RuntimePhase>,
 }
 
 impl LodyClientRuntime {
@@ -491,11 +521,10 @@ impl LodyClientRuntime {
             auth_provider,
             event_bus,
             doc_bridge,
-            projections: Arc::new(RwLock::new(BTreeMap::new())),
             catalog_sync,
             session_sync,
             role_policy: RwLock::new(WorkspaceRolePolicy::ReadWrite),
-            state: Mutex::new(RuntimeState::default()),
+            state: Mutex::new(RuntimePhase::Stopped),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -562,29 +591,70 @@ impl LodyClientRuntime {
 
     /// Returns the current active workspace, if any.
     pub fn active_workspace(&self) -> Option<WorkspaceId> {
-        self.state.lock().active_workspace.clone()
+        self.state.lock().active_workspace()
     }
 
     /// Returns whether the runtime has been started.
     pub fn is_started(&self) -> bool {
-        self.state.lock().started
+        self.state.lock().is_running()
     }
 
     /// Returns whether the embedding shell currently marks this runtime foreground-active.
     pub fn is_foreground_active(&self) -> bool {
-        self.state.lock().foreground_active
+        matches!(
+            *self.state.lock(),
+            RuntimePhase::Running {
+                foreground_active: true,
+                ..
+            }
+        )
     }
 
     /// Updates foreground/background active state for mobile or desktop shells.
     pub fn set_foreground_active(&self, active: bool) -> PortResult<()> {
-        self.ensure_started()?;
-        self.state.lock().foreground_active = active;
-        Ok(())
+        let mut guard = self.state.lock();
+        match &mut *guard {
+            RuntimePhase::Stopped => Err(PortError::new(
+                PortErrorKind::Conflict,
+                "lody client runtime is stopped; call start() first",
+            )),
+            RuntimePhase::Running {
+                foreground_active, ..
+            } => {
+                *foreground_active = active;
+                Ok(())
+            }
+        }
     }
 
-    /// Returns a cloned snapshot of the materialized projection for `workspace_id`.
-    pub fn projection_snapshot(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceProjection> {
-        self.projections.read().get(workspace_id).cloned()
+    pub(crate) fn catalog_sync(&self) -> &Arc<CatalogSyncHub> {
+        &self.catalog_sync
+    }
+
+    pub fn cached_session_title(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<String> {
+        let coord = self.catalog_sync.get_workspace(workspace_id)?;
+        let fields = coord.session_meta_fields(session_id)?;
+        fields
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn has_cached_session(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+        self.catalog_sync
+            .get_workspace(workspace_id)
+            .is_some_and(|c| {
+                c.legacy_catalog_snapshot()
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == session_id)
+            })
     }
 
     pub(crate) fn host_bridge_ref(&self) -> &Arc<dyn ClientHostBridge> {
@@ -596,12 +666,16 @@ impl LodyClientRuntime {
     }
 
     pub(crate) fn remote_streams_configured(&self) -> bool {
-        self.state.lock().connectivity.streams_sync_url().is_some()
+        self.state
+            .lock()
+            .connectivity()
+            .streams_sync_url()
+            .is_some()
     }
 
     /// Returns the active orthogonal [`ConnectivityMode`] (`R02`).
     pub fn connectivity_mode(&self) -> ConnectivityMode {
-        self.state.lock().connectivity.clone()
+        self.state.lock().connectivity()
     }
 
     /// Returns the active orthogonal [`WorkspaceRolePolicy`] (`R02`).
@@ -616,11 +690,12 @@ impl LodyClientRuntime {
 
     pub(crate) fn begin_title_gen(&self, key: &str) -> tokio::sync::watch::Receiver<bool> {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let prev = self
-            .state
-            .lock()
-            .title_gen_cancels
-            .insert(key.to_string(), tx);
+        let prev = match &mut *self.state.lock() {
+            RuntimePhase::Running {
+                title_gen_cancels, ..
+            } => title_gen_cancels.insert(key.to_string(), tx),
+            RuntimePhase::Stopped => None,
+        };
         if let Some(old_tx) = prev
             && old_tx.send(true).is_err()
         {}
@@ -628,13 +703,24 @@ impl LodyClientRuntime {
     }
 
     pub(crate) fn cancel_title_gen(&self, key: &str) {
-        if let Some(tx) = self.state.lock().title_gen_cancels.remove(key)
+        let removed = match &mut *self.state.lock() {
+            RuntimePhase::Running {
+                title_gen_cancels, ..
+            } => title_gen_cancels.remove(key),
+            RuntimePhase::Stopped => None,
+        };
+        if let Some(tx) = removed
             && tx.send(true).is_err()
         {}
     }
 
     pub(crate) fn finish_title_gen(&self, key: &str) {
-        self.state.lock().title_gen_cancels.remove(key);
+        if let RuntimePhase::Running {
+            title_gen_cancels, ..
+        } = &mut *self.state.lock()
+        {
+            title_gen_cancels.remove(key);
+        }
     }
 
     /// Executes a unified `runtime` JSON-RPC method (`hello`, `ping`, `capabilities`, etc.).
@@ -708,8 +794,12 @@ impl LodyClientRuntime {
                     .map(|s| WorkspaceId(s.to_string()))
                 {
                     let mut guard = self.state.lock();
-                    if guard.active_workspace.is_none() {
-                        guard.active_workspace = Some(ws.clone());
+                    if let RuntimePhase::Running {
+                        active_workspace, ..
+                    } = &mut *guard
+                        && active_workspace.is_none()
+                    {
+                        *active_workspace = Some(ws.clone());
                         drop(guard);
                         self.doc_bridge.set_active_workspace(Some(ws.clone()));
                     }
@@ -776,13 +866,8 @@ impl LodyClientRuntime {
                         "workspace_read_only",
                     ));
                 }
-                crate::runtime_s1::handle_runtime_call(
-                    self,
-                    effective_workspace,
-                    other,
-                    normalized_params,
-                )
-                .await
+                crate::rpc::handle_runtime_call(self, effective_workspace, other, normalized_params)
+                    .await
             }
         }
     }
@@ -835,7 +920,7 @@ impl LodyClientRuntime {
     }
 
     pub(crate) fn read_only_offline(&self) -> bool {
-        self.state.lock().connectivity.is_offline()
+        self.state.lock().connectivity().is_offline()
     }
 
     /// Updates whether the current workspace role is read-only (`viewer`/`guest`)
@@ -875,6 +960,24 @@ impl LodyClientRuntime {
         }
     }
 
+    fn remote_configured_for(&self, workspace_id: &WorkspaceId) -> bool {
+        let guard = self.state.lock();
+        match &*guard {
+            RuntimePhase::Running {
+                connectivity,
+                workspaces,
+                ..
+            } => {
+                connectivity.streams_sync_url().is_some()
+                    && !matches!(
+                        workspaces.get(workspace_id).map(|w| w.remote),
+                        Some(WorkspaceRemoteState::Degraded)
+                    )
+            }
+            RuntimePhase::Stopped => false,
+        }
+    }
+
     pub(crate) async fn ensure_s1_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -886,11 +989,7 @@ impl LodyClientRuntime {
         }
         drop(self.attach_workspace(workspace_id, None).await?);
         let ns = self.open_namespace(workspace_id).await?;
-        let remote_configured = {
-            let guard = self.state.lock();
-            guard.connectivity.streams_sync_url().is_some()
-                && !guard.degraded_remote_workspaces.contains(workspace_id)
-        };
+        let remote_configured = self.remote_configured_for(workspace_id);
         let coord = self
             .catalog_sync
             .attach_workspace(workspace_id, ns.clone(), remote_configured);
@@ -902,11 +1001,7 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
     ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceSessionCoordinator>)> {
         let (ws, ns, cat_coord) = self.ensure_s1_workspace(workspace_id).await?;
-        let remote_configured = {
-            let guard = self.state.lock();
-            guard.connectivity.streams_sync_url().is_some()
-                && !guard.degraded_remote_workspaces.contains(&ws)
-        };
+        let remote_configured = self.remote_configured_for(&ws);
         let sess_coord =
             self.session_sync
                 .ensure_workspace(&ws, ns.clone(), Some(cat_coord), remote_configured);
@@ -921,7 +1016,7 @@ impl LodyClientRuntime {
     }
 
     pub(crate) fn ensure_started(&self) -> PortResult<()> {
-        if !self.state.lock().started {
+        if !self.state.lock().is_running() {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
                 "lody client runtime is stopped; call start() first",
@@ -1016,53 +1111,53 @@ impl LodyClientRuntime {
     /// omitting the remote until attached cleanly (or while degraded offline).
     pub fn effective_remote_id_for(&self, workspace_id: &WorkspaceId) -> Option<String> {
         let guard = self.state.lock();
-        if guard.connectivity.is_offline()
-            || !guard.attached_remotes.contains(workspace_id)
-            || guard.degraded_remote_workspaces.contains(workspace_id)
+        let RuntimePhase::Running {
+            connectivity,
+            workspaces,
+            ..
+        } = &*guard
+        else {
+            return None;
+        };
+        if connectivity.is_offline()
+            || !matches!(
+                workspaces.get(workspace_id).map(|w| w.remote),
+                Some(WorkspaceRemoteState::Attached)
+            )
         {
             return None;
         }
-        guard
-            .connectivity
+        connectivity
             .streams_sync_url()
             .map(|_| DEFAULT_REMOTE_ID.to_string())
-    }
-
-    fn namespace_config_for(
-        &self,
-        workspace_id: &WorkspaceId,
-        mode: &WorkspaceSecurityMode,
-    ) -> PortResult<NamespaceConfig> {
-        let (offline, degraded, remote_id) = {
-            let guard = self.state.lock();
-            let offline = guard.connectivity.is_offline();
-            let degraded = guard.degraded_remote_workspaces.contains(workspace_id);
-            let rid = guard
-                .connectivity
-                .streams_sync_url()
-                .map(|_| DEFAULT_REMOTE_ID.to_string());
-            (offline, degraded, rid)
-        };
-        namespace_config_for_mode(
-            workspace_id,
-            mode,
-            if offline || degraded { None } else { remote_id },
-        )
     }
 
     /// Opens a [`Namespace`] after passing the mandatory E2EE anti-downgrade gate,
     /// lazily registering the [`LodyAuthTokenProvider`] when online.
     pub(crate) async fn open_namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
         let mode = self.enforce_workspace_gate(workspace_id).await?;
-        let ns = self.repo_client.namespace(
-            &workspace_id.0,
-            self.namespace_config_for(workspace_id, &mode)?,
-        );
+        let ns = crate::util::open_guarded_namespace(
+            &self.repo_client,
+            workspace_id,
+            &mode,
+            self.effective_remote_id_for(workspace_id),
+        )?;
 
         let should_register_auth = {
             let guard = self.state.lock();
-            !guard.connectivity.is_offline()
-                && !guard.auth_registered_namespaces.contains(workspace_id)
+            match &*guard {
+                RuntimePhase::Running {
+                    connectivity,
+                    workspaces,
+                    ..
+                } => {
+                    !connectivity.is_offline()
+                        && !workspaces
+                            .get(workspace_id)
+                            .is_some_and(|w| w.auth_registered)
+                }
+                RuntimePhase::Stopped => false,
+            }
         };
         if should_register_auth {
             let provider: Arc<dyn loro_repo_client::AuthTokenProvider> =
@@ -1070,10 +1165,26 @@ impl LodyClientRuntime {
             ns.register_auth_provider(vec!["*".to_string()], 10, provider)
                 .await
                 .map_err(map_client_err)?;
-            self.state
-                .lock()
-                .auth_registered_namespaces
-                .insert(workspace_id.clone());
+            let mut guard = self.state.lock();
+            if let RuntimePhase::Running {
+                connectivity,
+                workspaces,
+                ..
+            } = &mut *guard
+            {
+                let default_remote = if connectivity.is_offline() {
+                    WorkspaceRemoteState::OfflineLocalOnly
+                } else {
+                    WorkspaceRemoteState::Attached
+                };
+                workspaces
+                    .entry(workspace_id.clone())
+                    .and_modify(|w| w.auth_registered = true)
+                    .or_insert(AttachedWorkspace {
+                        auth_registered: true,
+                        remote: default_remote,
+                    });
+            }
         }
         Ok(ns)
     }
@@ -1190,31 +1301,27 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
         ns: Namespace,
     ) -> PortResult<(Namespace, Option<Arc<WorkspaceCatalogCoordinator>>)> {
-        let should_retry = self
-            .state
-            .lock()
-            .degraded_remote_workspaces
-            .contains(workspace_id);
+        let should_retry = {
+            let guard = self.state.lock();
+            matches!(
+                &*guard,
+                RuntimePhase::Running { workspaces, .. }
+                    if matches!(
+                        workspaces.get(workspace_id).map(|w| w.remote),
+                        Some(WorkspaceRemoteState::Degraded)
+                    )
+            )
+        };
         if !should_retry {
             return Ok((ns, None));
         }
-        let remote_target = {
-            let guard = self.state.lock();
-            match (&guard.connectivity, &guard.start_config) {
-                (
-                    ConnectivityMode::Online {
-                        streams_sync_url: Some(sync_url),
-                    },
-                    Some(cfg),
-                ) => Some((cfg.server_profile.clone(), sync_url.clone())),
-                _ => None,
-            }
-        };
+        let remote_target = self.state.lock().remote_target();
         let Some((ref profile, ref sync_url)) = remote_target else {
-            self.state
-                .lock()
-                .degraded_remote_workspaces
-                .remove(workspace_id);
+            if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock()
+                && let Some(entry) = workspaces.get_mut(workspace_id)
+            {
+                entry.remote = WorkspaceRemoteState::OfflineLocalOnly;
+            }
             return Ok((ns, None));
         };
         let security_mode = self.enforce_workspace_gate(workspace_id).await?;
@@ -1222,10 +1329,14 @@ impl LodyClientRuntime {
             .configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
             .await?;
         if ready {
-            {
-                let mut state = self.state.lock();
-                state.degraded_remote_workspaces.remove(workspace_id);
-                state.attached_remotes.insert(workspace_id.clone());
+            if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock() {
+                workspaces
+                    .entry(workspace_id.clone())
+                    .and_modify(|w| w.remote = WorkspaceRemoteState::Attached)
+                    .or_insert(AttachedWorkspace {
+                        auth_registered: false,
+                        remote: WorkspaceRemoteState::Attached,
+                    });
             }
             self.doc_bridge
                 .set_workspace_remote_degraded(workspace_id, false);
@@ -1258,18 +1369,7 @@ impl LodyClientRuntime {
         }
         let security_mode = self.enforce_workspace_gate(workspace_id).await?;
         let ns = self.open_namespace(workspace_id).await?;
-        let remote_target = {
-            let guard = self.state.lock();
-            match (&guard.connectivity, &guard.start_config) {
-                (
-                    ConnectivityMode::Online {
-                        streams_sync_url: Some(sync_url),
-                    },
-                    Some(cfg),
-                ) => Some((cfg.server_profile.clone(), sync_url.clone())),
-                _ => None,
-            }
-        };
+        let remote_target = self.state.lock().remote_target();
         let mut remote_ready = false;
         if let Some((ref profile, ref sync_url)) = remote_target {
             remote_ready = self
@@ -1277,26 +1377,26 @@ impl LodyClientRuntime {
                 .await?;
         }
 
-        {
-            let mut state = self.state.lock();
-            if remote_target.is_some() && !remote_ready {
-                state.attached_remotes.remove(workspace_id);
-                state
-                    .degraded_remote_workspaces
-                    .insert(workspace_id.clone());
-            } else {
-                state.degraded_remote_workspaces.remove(workspace_id);
-                if remote_target.is_some() {
-                    state.attached_remotes.insert(workspace_id.clone());
-                } else {
-                    state.attached_remotes.remove(workspace_id);
-                }
-            }
+        let remote_state = match (&remote_target, remote_ready) {
+            (Some(_), false) => WorkspaceRemoteState::Degraded,
+            (Some(_), true) => WorkspaceRemoteState::Attached,
+            (None, _) => WorkspaceRemoteState::OfflineLocalOnly,
+        };
+        if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock() {
+            workspaces
+                .entry(workspace_id.clone())
+                .and_modify(|w| w.remote = remote_state)
+                .or_insert(AttachedWorkspace {
+                    auth_registered: false,
+                    remote: remote_state,
+                });
         }
-        let remote_configured = remote_target.is_some() && remote_ready;
-        self.doc_bridge
-            .set_workspace_remote_degraded(workspace_id, remote_target.is_some() && !remote_ready);
-        let ns = if remote_target.is_some() && !remote_ready {
+        let remote_configured = remote_state == WorkspaceRemoteState::Attached;
+        self.doc_bridge.set_workspace_remote_degraded(
+            workspace_id,
+            remote_state == WorkspaceRemoteState::Degraded,
+        );
+        let ns = if remote_state == WorkspaceRemoteState::Degraded {
             self.open_namespace(workspace_id).await?
         } else {
             ns
@@ -1310,24 +1410,10 @@ impl LodyClientRuntime {
                 .attach_workspace(workspace_id, ns.clone(), remote_configured);
         drop(self.session_sync.ensure_workspace(
             workspace_id,
-            ns.clone(),
+            ns,
             Some(cat_coord),
             remote_configured,
         ));
-
-        let should_spawn = !self.state.lock().observers.contains_key(workspace_id);
-        if should_spawn {
-            let handles = spawn_workspace_observers(
-                workspace_id.clone(),
-                ns,
-                Arc::clone(&self.projections),
-                Arc::clone(&self.event_bus),
-            );
-            let mut state = self.state.lock();
-            if let Some(mut prev) = state.observers.insert(workspace_id.clone(), handles) {
-                prev.abort_all();
-            }
-        }
         drop(
             self.event_bus
                 .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached {
@@ -1339,25 +1425,27 @@ impl LodyClientRuntime {
     }
 
     pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        let mut state = self.state.lock();
-        if let Some(mut handles) = state.observers.remove(workspace_id) {
-            handles.abort_all();
+        {
+            let mut guard = self.state.lock();
+            if let RuntimePhase::Running {
+                active_workspace,
+                workspaces,
+                ..
+            } = &mut *guard
+            {
+                workspaces.remove(workspace_id);
+                if active_workspace.as_ref() == Some(workspace_id) {
+                    *active_workspace = None;
+                    self.doc_bridge.set_active_workspace(None);
+                }
+            }
         }
-        state.auth_registered_namespaces.remove(workspace_id);
-        state.attached_remotes.remove(workspace_id);
-        state.degraded_remote_workspaces.remove(workspace_id);
-        if state.active_workspace.as_ref() == Some(workspace_id) {
-            state.active_workspace = None;
-            self.doc_bridge.set_active_workspace(None);
-        }
-        drop(state);
         self.doc_bridge
             .set_workspace_remote_degraded(workspace_id, false);
         self.e2ee_engine
             .set_content_remote_ready(workspace_id, false);
         self.session_sync.detach_workspace(workspace_id);
         self.catalog_sync.detach_workspace(workspace_id);
-        drop(self.projections.write().remove(workspace_id));
         drop(
             self.event_bus
                 .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceDetached {
@@ -1365,53 +1453,6 @@ impl LodyClientRuntime {
                 })),
         );
         Ok(())
-    }
-
-    pub(crate) fn ensure_session_observers(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-        ns: &Namespace,
-    ) {
-        let mut state = self.state.lock();
-        let Some(handles) = state.observers.get_mut(workspace_id) else {
-            return;
-        };
-        if handles.has_session(session_id) {
-            return;
-        }
-        let (doc_task, roost_task) = spawn_session_observers(
-            workspace_id.clone(),
-            session_id.clone(),
-            ns,
-            Arc::clone(&self.event_bus),
-        );
-        handles.insert_session(session_id.clone(), doc_task, roost_task);
-    }
-
-    pub(crate) async fn load_or_refresh_projection(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> PortResult<WorkspaceProjection> {
-        let ns = self.open_namespace(workspace_id).await?;
-        let meta_snap = ns
-            .meta()
-            .read(ReadMode::PullOnce)
-            .await
-            .map_err(map_client_err)?;
-        let flock_entries = ns
-            .flock(workspace_flock_id(workspace_id))
-            .scan(FlockScanQuery::default(), ReadMode::PullOnce)
-            .await
-            .map_err(map_client_err)?;
-
-        let mut guard = self.projections.write();
-        let proj = guard
-            .entry(workspace_id.clone())
-            .or_insert_with(|| WorkspaceProjection::new(workspace_id.clone()));
-        proj.apply_meta_snapshot(&meta_snap);
-        proj.apply_workspace_flock_entries(&flock_entries);
-        Ok(proj.clone())
     }
 
     pub(crate) async fn set_active_internal(
@@ -1422,9 +1463,11 @@ impl LodyClientRuntime {
         if let Some(ref ws) = workspace_id {
             drop(self.attach_workspace(ws, None).await?);
         }
+        if let RuntimePhase::Running {
+            active_workspace, ..
+        } = &mut *self.state.lock()
         {
-            let mut state = self.state.lock();
-            state.active_workspace = workspace_id.clone();
+            *active_workspace = workspace_id.clone();
         }
         self.doc_bridge.set_active_workspace(workspace_id.clone());
         drop(
@@ -1448,25 +1491,18 @@ impl LodyClientPort for LodyClientRuntime {
         self.auth_provider
             .set_server_id(config.server_profile.server_id.clone());
 
-        {
-            let mut state = self.state.lock();
-            for (_ws, mut handles) in std::mem::take(&mut state.observers) {
-                handles.abort_all();
-            }
-            state.auth_registered_namespaces.clear();
-            state.attached_remotes.clear();
-            state.degraded_remote_workspaces.clear();
-            state.started = true;
-            state.foreground_active = true;
-            state.active_workspace = config.initial_workspace_id.clone();
-            state.connectivity = connectivity.clone();
-            state.start_config = Some(config.clone());
-        }
+        *self.state.lock() = RuntimePhase::Running {
+            foreground_active: true,
+            connectivity: connectivity.clone(),
+            start_config: Box::new(config.clone()),
+            active_workspace: config.initial_workspace_id.clone(),
+            workspaces: BTreeMap::new(),
+            title_gen_cancels: BTreeMap::new(),
+        };
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();
-        self.projections.write().clear();
 
         let remote_id = connectivity
             .streams_sync_url()
@@ -1484,19 +1520,15 @@ impl LodyClientPort for LodyClientRuntime {
             match self.e2ee_engine.workspace_security_mode(ws) {
                 WorkspaceSecurityMode::Encrypted { .. } => {
                     if let Err(err) = self.enforce_workspace_gate(ws).await {
-                        let mut state = self.state.lock();
-                        state.started = false;
-                        state.foreground_active = false;
-                        state.active_workspace = None;
+                        *self.state.lock() = RuntimePhase::Stopped;
                         self.doc_bridge.set_active_workspace(None);
                         return Err(err);
                     }
                 }
                 WorkspaceSecurityMode::Plaintext => {
                     if let Err(err) = self.attach_workspace(ws, None).await {
-                        let mut state = self.state.lock();
-                        state.started = false;
-                        state.foreground_active = false;
+                        *self.state.lock() = RuntimePhase::Stopped;
+                        self.doc_bridge.set_active_workspace(None);
                         return Err(err);
                     }
                 }
@@ -1520,27 +1552,13 @@ impl LodyClientPort for LodyClientRuntime {
     }
 
     async fn stop(&self) -> PortResult<()> {
-        let was_started = {
-            let mut state = self.state.lock();
-            let prev = state.started;
-            state.started = false;
-            state.foreground_active = false;
-            state.connectivity = ConnectivityMode::OfflineLocalOnly;
-            state.active_workspace = None;
-            state.auth_registered_namespaces.clear();
-            state.attached_remotes.clear();
-            state.degraded_remote_workspaces.clear();
-            for (_ws, mut handles) in std::mem::take(&mut state.observers) {
-                handles.abort_all();
-            }
-            prev
-        };
+        let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
+        let was_started = prev.is_running();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();
         self.doc_bridge.set_active_workspace(None);
-        self.projections.write().clear();
         if was_started {
             drop(
                 self.event_bus
@@ -1579,39 +1597,6 @@ impl LodyClientPort for LodyClientRuntime {
 
     fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
         Some(self.e2ee_engine.as_ref())
-    }
-}
-
-pub(crate) fn namespace_config_for_mode(
-    workspace_id: &WorkspaceId,
-    mode: &WorkspaceSecurityMode,
-    remote_id: Option<String>,
-) -> PortResult<NamespaceConfig> {
-    VerifiedNamespaceEncryption::from_security_mode(workspace_id, mode)
-        .map(|verified| verified.into_namespace_config(remote_id))
-}
-
-pub(crate) fn namespace_config_for_engine(
-    e2ee_engine: Option<&Arc<dyn ClientE2eeEngine>>,
-    workspace_id: &WorkspaceId,
-    remote_id: Option<String>,
-    allow_unattached_plaintext: bool,
-) -> PortResult<NamespaceConfig> {
-    match e2ee_engine {
-        Some(engine) => {
-            let mode = engine.workspace_security_mode(workspace_id);
-            namespace_config_for_mode(workspace_id, &mode, remote_id)
-        }
-        None if allow_unattached_plaintext => {
-            Ok(VerifiedNamespaceEncryption::Plaintext.into_namespace_config(remote_id))
-        }
-        None => Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!(
-                "workspace '{}' security mode is unverified (no E2EE engine); access blocked",
-                workspace_id.0
-            ),
-        )),
     }
 }
 

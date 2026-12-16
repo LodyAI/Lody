@@ -1,12 +1,12 @@
-//! Wave S3 + S4-A runtime JSON-RPC handlers (send, queue, session creation,
-//! turn control, permissions, fork, edit, title generation, collaboration stop,
-//! parent conversation, owner, and tab close).
+//! Unified runtime JSON-RPC dispatch and domain modules (`catalog`, `session`, `turns`, `collab`, `settings`).
 
-mod create_control;
-mod lifecycle_ops;
-mod send_queue;
+mod catalog;
+mod collab;
+mod session;
+mod settings;
+mod turns;
 
-pub(crate) use lifecycle_ops::load_merged_history;
+pub(crate) use crate::util::{decode_params, encode_result};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,8 +21,6 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, TxId, WireValue, WritePrecondition};
 use loro_repo_client::{DocHandle, Namespace, ReadMode};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
@@ -36,90 +34,184 @@ use crate::rooms::{
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
-pub(super) const S3_S4_CAS_RETRIES: usize = 8;
-
-/// Dispatches all Wave S3 + S4-A runtime JSON-RPC methods. Unimplemented Wave S5+
-/// methods strictly fail closed with `unsupported_method: <method>`.
+/// Dispatches all runtime JSON-RPC methods across domain handlers and E2EE workflows.
 pub(crate) async fn handle_runtime_call(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     method: &str,
     params: Value,
 ) -> PortResult<Value> {
+    if method.starts_with("e2ee") && lody_mobile_projection::is_s5_supported_method(method) {
+        return Box::pin(runtime.e2ee_engine().execute_s5_rpc(method, params)).await;
+    }
+
     match method {
-        "checkTurnQuota" => {
-            send_queue::handle_check_turn_quota(runtime, effective_workspace, params).await
+        // Catalog & Workspace (S1)
+        "requestCatalog" => catalog::handle_request_catalog(runtime, effective_workspace).await,
+        "renameSession" => {
+            catalog::handle_rename_session(runtime, effective_workspace, params).await
         }
-        "sendTurn" => send_queue::handle_send_turn(runtime, effective_workspace, params).await,
-        "manageMessageQueue" => {
-            send_queue::handle_manage_message_queue(runtime, effective_workspace, params).await
+        "archiveSession" => {
+            catalog::handle_archive_session(runtime, effective_workspace, params).await
         }
-        "retryPendingInput" => {
-            send_queue::handle_retry_pending_input(runtime, effective_workspace, params).await
+        "deleteSession" => {
+            catalog::handle_delete_session(runtime, effective_workspace, params).await
         }
-        "forgetPendingInput" => {
-            send_queue::handle_forget_pending_input(runtime, effective_workspace, params).await
+        "restoreSessions" => {
+            catalog::handle_restore_sessions(runtime, effective_workspace, params).await
         }
-        "createSession" => {
-            create_control::handle_create_session(runtime, effective_workspace, params).await
+        "pinSession" => catalog::handle_pin_session(runtime, effective_workspace, params).await,
+        "markSessionRead" => {
+            catalog::handle_mark_session_read(runtime, effective_workspace, params).await
         }
-        "createTab" => {
-            create_control::handle_create_tab(runtime, effective_workspace, params).await
+        "markSessionUnread" => {
+            catalog::handle_mark_session_unread(runtime, effective_workspace, params).await
         }
-        "controlTurn" => {
-            create_control::handle_control_turn(runtime, effective_workspace, params).await
+        "creationOptions" => {
+            catalog::handle_creation_options(runtime, effective_workspace, params).await
         }
-        "respondPermission" => {
-            create_control::handle_respond_permission(runtime, effective_workspace, params).await
+        "localProjects" => {
+            catalog::handle_local_projects(runtime, effective_workspace, params).await
+        }
+        "projectGroups" => {
+            catalog::handle_project_groups(runtime, effective_workspace, params).await
+        }
+        "agentProviders" => {
+            catalog::handle_agent_providers(runtime, effective_workspace, params).await
+        }
+        "agentRoles" => catalog::handle_agent_roles(runtime, effective_workspace, params).await,
+        "mcpCatalog" => catalog::handle_mcp_catalog(runtime, effective_workspace).await,
+        // Session Subscriptions & Lifecycle (S2 + S4 tree ops)
+        "openSession" => session::handle_open_session(runtime, effective_workspace, params).await,
+        "closeSession" => session::handle_close_session(runtime, effective_workspace, params).await,
+        "ensureSession" => {
+            session::handle_ensure_session(runtime, effective_workspace, params).await
+        }
+        "loadOlderSession" => {
+            session::handle_load_older_session(runtime, effective_workspace, params).await
+        }
+        "releaseReserve" => {
+            session::handle_release_reserve(runtime, effective_workspace, params).await
+        }
+        "itemDetail" => session::handle_item_detail(runtime, effective_workspace, params).await,
+        "sessionLiveStatus" => {
+            session::handle_session_live_status(runtime, effective_workspace, params).await
         }
         "setCollaborationStopped" => {
-            lifecycle_ops::handle_set_collaboration_stopped(runtime, effective_workspace, params)
-                .await
+            session::handle_set_collaboration_stopped(runtime, effective_workspace, params).await
         }
-        "forkSession" => {
-            lifecycle_ops::handle_fork_session(runtime, effective_workspace, params).await
-        }
-        "editSession" => {
-            lifecycle_ops::handle_edit_session(runtime, effective_workspace, params).await
-        }
+        "forkSession" => session::handle_fork_session(runtime, effective_workspace, params).await,
+        "editSession" => session::handle_edit_session(runtime, effective_workspace, params).await,
         "generateSessionTitle" => {
-            lifecycle_ops::handle_generate_session_title(runtime, effective_workspace, params).await
+            session::handle_generate_session_title(runtime, effective_workspace, params).await
         }
         "setParentConversation" => {
-            lifecycle_ops::handle_set_parent_conversation(runtime, effective_workspace, params)
-                .await
+            session::handle_set_parent_conversation(runtime, effective_workspace, params).await
         }
         "setSessionOwner" => {
-            lifecycle_ops::handle_set_session_owner(runtime, effective_workspace, params).await
+            session::handle_set_session_owner(runtime, effective_workspace, params).await
         }
         "setTabClosed" => {
-            lifecycle_ops::handle_set_tab_closed(runtime, effective_workspace, params).await
+            session::handle_set_tab_closed(runtime, effective_workspace, params).await
         }
-        other => {
-            crate::runtime_s5::handle_runtime_call(runtime, effective_workspace, other, params)
+        // Turns, Message Queue, Creation & Permissions (S3 + S4)
+        "checkTurnQuota" => {
+            turns::handle_check_turn_quota(runtime, effective_workspace, params).await
+        }
+        "sendTurn" => turns::handle_send_turn(runtime, effective_workspace, params).await,
+        "manageMessageQueue" => {
+            turns::handle_manage_message_queue(runtime, effective_workspace, params).await
+        }
+        "retryPendingInput" => {
+            turns::handle_retry_pending_input(runtime, effective_workspace, params).await
+        }
+        "forgetPendingInput" => {
+            turns::handle_forget_pending_input(runtime, effective_workspace, params).await
+        }
+        "createSession" => turns::handle_create_session(runtime, effective_workspace, params).await,
+        "createTab" => turns::handle_create_tab(runtime, effective_workspace, params).await,
+        "controlTurn" => turns::handle_control_turn(runtime, effective_workspace, params).await,
+        "respondPermission" => {
+            turns::handle_respond_permission(runtime, effective_workspace, params).await
+        }
+        // Collab, Discovery & Remote Code Collab Files (S5)
+        "parentConversationCandidates" => {
+            collab::handle_parent_conversation_candidates(runtime, effective_workspace, params)
                 .await
         }
+        "mentionCatalog" => {
+            collab::handle_mention_catalog(runtime, effective_workspace, params).await
+        }
+        "promptShortcuts" => {
+            collab::handle_prompt_shortcuts(runtime, effective_workspace, params).await
+        }
+        "conversationMarkdown" => {
+            collab::handle_conversation_markdown(runtime, effective_workspace, params).await
+        }
+        "conversationShareMessages" => {
+            collab::handle_conversation_share_messages(runtime, effective_workspace, params).await
+        }
+        "sessionSharing" => {
+            collab::handle_session_sharing(runtime, effective_workspace, params).await
+        }
+        "sessionAutomation" => {
+            collab::handle_session_automation(runtime, effective_workspace, params).await
+        }
+        "sessionPreview" => {
+            collab::handle_session_preview(runtime, effective_workspace, params).await
+        }
+        "sessionWorkspacePath" => {
+            collab::handle_session_workspace_path(runtime, effective_workspace, params).await
+        }
+        "unlinkPullRequest" => {
+            collab::handle_unlink_pull_request(runtime, effective_workspace, params).await
+        }
+        "listDir" => collab::handle_list_dir(runtime, effective_workspace, params).await,
+        "readFile" => collab::handle_read_file(runtime, effective_workspace, params).await,
+        "readFileChunk" => {
+            collab::handle_read_file_chunk(runtime, effective_workspace, params).await
+        }
+        "fileDiff" => collab::handle_file_diff(runtime, effective_workspace, params).await,
+        "workspaceChanges" => {
+            collab::handle_workspace_changes(runtime, effective_workspace, params).await
+        }
+        "turnDiff" => collab::handle_turn_diff(runtime, effective_workspace, params).await,
+        // Settings, Schedules, Snooze & StatusView (S5)
+        "schedules" => settings::handle_schedules(runtime, effective_workspace, params).await,
+        "scheduleDetail" => {
+            settings::handle_schedule_detail(runtime, effective_workspace, params).await
+        }
+        "scheduleCommand" => {
+            settings::handle_schedule_command(runtime, effective_workspace, params).await
+        }
+        "machineSettings" => {
+            settings::handle_machine_settings(runtime, effective_workspace, params).await
+        }
+        "projectSettings" => {
+            settings::handle_project_settings(runtime, effective_workspace, params).await
+        }
+        "remoteSettings" => {
+            settings::handle_remote_settings(runtime, effective_workspace, params).await
+        }
+        "snoozePresets" => {
+            let now_ms =
+                i64::try_from(runtime.clock_ref().now_epoch_ms().as_u64()).unwrap_or(i64::MAX);
+            encode_result(
+                "snoozePresets",
+                lody_mobile_projection::build_snooze_presets(now_ms),
+            )
+        }
+        "statusViewCommand" => {
+            settings::handle_status_view_command(runtime, effective_workspace, params).await
+        }
+        other => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            format!("unsupported_method: {other}"),
+        )),
     }
 }
 
-pub(crate) fn decode_params<T: DeserializeOwned>(method: &str, params: Value) -> PortResult<T> {
-    serde_json::from_value(params).map_err(|err| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("invalid_params: {method}: {err}"),
-        )
-    })
-}
-
-pub(super) fn encode_result<T: Serialize>(method: &str, value: T) -> PortResult<Value> {
-    serde_json::to_value(value).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("serialize runtime {method} result: {err}"),
-            err,
-        )
-    })
-}
+pub(super) const S3_S4_CAS_RETRIES: usize = 8;
 
 pub(super) fn require_writable(runtime: &LodyClientRuntime) -> PortResult<()> {
     if runtime.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
@@ -378,7 +470,7 @@ pub(crate) async fn best_effort_feature_rpc(
         .host_bridge_ref()
         .remote_machine_rpc()
         .ok_or_else(|| PortError::capability_unavailable("remote_machine_rpc"))?;
-    let req_id = crate::runtime_s1::random_uuid_v4();
+    let req_id = crate::util::random_uuid_v4()?;
     let reply = rpc
         .send_feature_rpc(
             ws,
