@@ -645,6 +645,7 @@ pub(crate) fn build_production_e2ee_engine(
     clock: Arc<dyn ClockPort>,
     jwt_broker: Arc<ConvexJwtBroker>,
     cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
+    at_rest_keys: Arc<lody_client::AtRestKeyRing>,
 ) -> Arc<LoroE2eeRuntimeEngine> {
     let auth: Arc<dyn ConvexAuthProvider> = Arc::new(BrokeredConvexAuth::new(
         Arc::new(HostBridgeAuthSource {
@@ -691,7 +692,8 @@ pub(crate) fn build_production_e2ee_engine(
             e2ee_store as Arc<dyn loro_e2ee::E2eeStore>,
             clock,
         )
-        .with_blind_backend_factory(factory);
+        .with_blind_backend_factory(factory)
+        .with_at_rest_key_ring(at_rest_keys);
         if let Some(rpc) = cloud_rpc {
             engine = engine.with_cloud_rpc(rpc);
         }

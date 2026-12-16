@@ -240,7 +240,7 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
-                self.mark_workspace_unlocked(workspace_id, true);
+                self.finish_workspace_unlock(workspace_id).await?;
                 let device_id = rt.device_id().await.map(hex::encode);
                 Ok(PairCompleteOutcome {
                     genesis_hash,

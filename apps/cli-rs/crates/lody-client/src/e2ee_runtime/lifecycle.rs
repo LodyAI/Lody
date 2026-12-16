@@ -345,9 +345,14 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) fn mark_workspace_unlocked(&self, workspace_id: &WorkspaceId, unlocked: bool) {
-        let mut guard = self.workspaces.write();
-        if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(workspace_id) {
-            slot.unlocked = unlocked;
+        {
+            let mut guard = self.workspaces.write();
+            if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(workspace_id) {
+                slot.unlocked = unlocked;
+            }
+        }
+        if !unlocked && let Some(ring) = self.at_rest_keys.as_ref() {
+            ring.forget(&workspace_id.0);
         }
     }
 
@@ -521,7 +526,7 @@ impl LoroE2eeRuntimeEngine {
             workspace_id.clone(),
             genesis,
         ))?;
-        self.mark_workspace_unlocked(workspace_id, true);
+        self.finish_workspace_unlock(workspace_id).await?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
         let device_id = rt.device_id().await.map(hex::encode);
         Ok(json!({
@@ -785,7 +790,7 @@ impl LoroE2eeRuntimeEngine {
                         genesis,
                     ))?;
                 }
-                self.mark_workspace_unlocked(workspace_id, true);
+                self.finish_workspace_unlock(workspace_id).await?;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,

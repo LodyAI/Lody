@@ -1104,12 +1104,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1779,16 +1773,6 @@ dependencies = [
  "rustc_version",
  "serde",
  "spin",
- "stable_deref_trait",
-]
-
-[[package]]
-name = "heapless"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
-dependencies = [
- "hash32 0.3.1",
  "stable_deref_trait",
 ]
 
@@ -2928,13 +2912,12 @@ dependencies = [
 
 [[package]]
 name = "loro"
-version = "1.20.0"
+version = "1.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a9204b0e7939428742c0e2b9ac724ced2cb02651328c608634e401a85f9de05"
+checksum = "8c1adabc5239500098d15ea989010ed166c623f0eb4f65d320810655bcc4a31b"
 dependencies = [
  "bytes",
  "enum-as-inner 0.6.1",
- "generic-btree",
  "loro-common",
  "loro-delta",
  "loro-internal",
@@ -2945,9 +2928,9 @@ dependencies = [
 
 [[package]]
 name = "loro-common"
-version = "1.20.0"
+version = "1.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ec3b0337d26c9bdfb63b4d018522a325eac4de6775763d877e818169e5fd697"
+checksum = "689dcbd339c901e86231d1a4062b5e9c0e60647d49feeca2151ff6a0dac0cebb"
 dependencies = [
  "arbitrary",
  "enum-as-inner 0.6.1",
@@ -2964,20 +2947,20 @@ dependencies = [
 
 [[package]]
 name = "loro-delta"
-version = "1.20.0"
+version = "1.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa8c71d341800d9ba53957988c94cf43ece6cd465bc77b2da0a7e21a06eb8635"
+checksum = "f6e24741119033574387c2412a50fe5ce044254407ac888dd97854858f77d67b"
 dependencies = [
  "arrayvec",
  "enum-as-inner 0.5.1",
  "generic-btree",
- "heapless 0.8.0",
+ "heapless 0.9.4",
 ]
 
 [[package]]
 name = "loro-e2ee"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2999,7 +2982,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee-core"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3018,9 +3001,9 @@ dependencies = [
 
 [[package]]
 name = "loro-internal"
-version = "1.20.0"
+version = "1.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "184c6e1ade838fad4416a3bfca8c8471b1418a2826096bbe919033d560ba6da9"
+checksum = "3c48b4da3b72cbfa4ad68c6761a1e8ba79c26388fd17111f8a4483c27478eec5"
 dependencies = [
  "append-only-bytes",
  "arref",
@@ -3047,7 +3030,6 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "postcard",
- "pretty_assertions",
  "rand 0.8.8",
  "rustc-hash",
  "serde",
@@ -3064,7 +3046,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -3076,7 +3058,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch-loro"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "loro",
  "loro-json-patch",
@@ -3085,9 +3067,9 @@ dependencies = [
 
 [[package]]
 name = "loro-kv-store"
-version = "1.20.0"
+version = "1.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42f4916a1c545b2fbde74ce08bb4ea7a91aceafaabeae1dc8ccdc585b895f3c1"
+checksum = "28e32fed656fc7bcfc34057b44027f7876f6414b827cacf3fa8fc0b619b0622d"
 dependencies = [
  "bytes",
  "ensure-cov",
@@ -3103,7 +3085,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-client"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3119,7 +3101,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-engine"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "base64 0.22.1",
  "fast2s",
@@ -3152,7 +3134,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-ports"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3162,19 +3144,23 @@ dependencies = [
 [[package]]
 name = "loro-repo-storage"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
+ "chacha20poly1305 0.11.0",
  "getrandom 0.3.4",
+ "hkdf",
  "loro-repo-types",
  "loro-roost",
  "loro-streams-crdt",
  "rusqlite",
+ "sha2 0.11.1",
+ "zeroize",
 ]
 
 [[package]]
 name = "loro-repo-types"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=ca24d50d70623662c4cfbbd26c5ff49a6117caa2#ca24d50d70623662c4cfbbd26c5ff49a6117caa2"
+source = "git+https://github.com/loro-dev/loro-repo?rev=4cd6fa428b88e0cbcb1198e43e5c28146fee790b#4cd6fa428b88e0cbcb1198e43e5c28146fee790b"
 dependencies = [
  "loro-json-patch",
  "loro-repo-ports",
@@ -3288,9 +3274,6 @@ name = "lz4_flex"
 version = "0.11.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "373f5eceeeab7925e0c1098212f2fbc4d416adec9d35051a6ab251e824c1854a"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "matchers"
@@ -3757,16 +3740,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
-]
-
-[[package]]
-name = "pretty_assertions"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
-dependencies = [
- "diff",
- "yansi",
 ]
 
 [[package]]
@@ -5316,12 +5289,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
-
-[[package]]
 name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6092,12 +6059,6 @@ name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
-
-[[package]]
-name = "yansi"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yoke"

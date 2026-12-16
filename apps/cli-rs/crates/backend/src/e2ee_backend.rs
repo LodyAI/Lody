@@ -825,6 +825,90 @@ impl ConvexE2eeBackend {
         }
         Ok(())
     }
+
+    async fn fetch_mailbox_page(
+        &self,
+        group: &GroupId,
+        recipient: &DeviceId,
+        cred: &SecretString,
+        cursor: Option<&str>,
+    ) -> Result<EnvelopePage, BackendError> {
+        let expected_genesis = to_lower_hex(group);
+        let cli_tok = self.cli_token();
+        let auth = self.auth_token().await?;
+
+        let (epoch, inner_cursor): (u32, Option<String>) = match cursor {
+            None => {
+                let cached = *self.known_max_epoch.lock();
+                let max_ep = match cached {
+                    Some(ep) => ep,
+                    None => self.resolve_max_epoch_from_history(group).await?,
+                };
+                (max_ep, None)
+            }
+            Some(raw) => parse_envelope_cursor(raw)?,
+        };
+
+        let args = device_access_args(
+            &self.workspace_id,
+            cred,
+            cli_tok.as_ref(),
+            json!({
+                "epoch": epoch,
+                "cursor": inner_cursor,
+                "limit": E2EE_MAILBOX_FETCH_LIMIT,
+                "includeSlot": true,
+            }),
+        );
+
+        let page: E2eeMailboxFetchReplyDto = self
+            .call_typed_with_redactions(
+                "query",
+                "e2eeMailbox:fetch",
+                args,
+                auth,
+                std::slice::from_ref(cred),
+            )
+            .await?;
+
+        let expected_recipient = to_lower_hex(recipient);
+        if let Some(ref slot) = page.slot
+            && (slot.genesis != expected_genesis
+                || slot.epoch != epoch
+                || slot.recipient != expected_recipient)
+        {
+            return Err(BackendError::Protocol(
+                "mailbox fetch slot genesis/epoch/recipient mismatch".into(),
+            ));
+        }
+
+        let mut envelopes = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            let envelope_cbor = from_hex(&item.frame_hex)?;
+            let digest: [u8; 32] = Sha256::digest(&envelope_cbor).into();
+            let id = to_lower_hex(&digest[..16]);
+            envelopes.push(EnvelopeRecord {
+                id,
+                epoch,
+                envelope_cbor,
+            });
+        }
+
+        let next_cursor = match page.next {
+            Some(next) if !next.is_empty() => Some(format!("ep:{epoch}:{next}")),
+            Some(_) => {
+                return Err(BackendError::Protocol(
+                    "mailbox fetch returned empty next cursor".into(),
+                ));
+            }
+            None => None,
+        };
+
+        Ok(EnvelopePage {
+            envelopes,
+            next_cursor,
+        })
+    }
 }
 
 #[async_trait]
@@ -981,84 +1065,58 @@ impl E2eeBackend for ConvexE2eeBackend {
         recipient: &DeviceId,
         cursor: Option<&str>,
     ) -> Result<EnvelopePage, BackendError> {
-        let expected_genesis = to_lower_hex(group);
         let cred = self
-            .resolve_required_credential(&self.workspace_id, Some(&expected_genesis))
+            .resolve_required_credential(&self.workspace_id, Some(&to_lower_hex(group)))
             .await?;
-        let cli_tok = self.cli_token();
-        let auth = self.auth_token().await?;
+        self.fetch_mailbox_page(group, recipient, &cred, cursor)
+            .await
+    }
 
-        let (epoch, inner_cursor): (u32, Option<String>) = match cursor {
-            None => {
-                let cached = *self.known_max_epoch.lock();
-                let max_ep = match cached {
-                    Some(ep) => ep,
-                    None => self.resolve_max_epoch_from_history(group).await?,
-                };
-                (max_ep, None)
-            }
-            Some(raw) => parse_envelope_cursor(raw)?,
-        };
+    /// Reads the mailbox of Recovery Device `R` with `R`'s own derived access credential;
+    /// a cold device has no local device credential for this workspace yet.
+    async fn fetch_recovery_envelopes(
+        &self,
+        group: &GroupId,
+        recovery_device_id: &DeviceId,
+        access_credential: &[u8; 32],
+        cursor: Option<&str>,
+    ) -> Result<EnvelopePage, BackendError> {
+        let cred = SecretString::new(to_lower_hex(access_credential));
+        self.fetch_mailbox_page(group, recovery_device_id, &cred, cursor)
+            .await
+    }
 
-        let args = device_access_args(
-            &self.workspace_id,
-            &cred,
-            cli_tok.as_ref(),
-            json!({
-                "epoch": epoch,
-                "cursor": inner_cursor,
-                "limit": E2EE_MAILBOX_FETCH_LIMIT,
-                "includeSlot": true,
-            }),
-        );
-
-        let page: E2eeMailboxFetchReplyDto = self
-            .call_typed_with_redactions(
-                "query",
-                "e2eeMailbox:fetch",
-                args,
-                auth,
-                std::slice::from_ref(&cred),
-            )
-            .await?;
-
-        let expected_recipient = to_lower_hex(recipient);
-        if let Some(ref slot) = page.slot
-            && (slot.genesis != expected_genesis
-                || slot.epoch != epoch
-                || slot.recipient != expected_recipient)
+    /// Delivers one signed epoch envelope (for example to a freshly admitted Recovery Device
+    /// `R`) under the same delivery id the staged-epoch commit path uses.
+    async fn deliver_envelope(
+        &self,
+        group: &GroupId,
+        recipient: &DeviceId,
+        epoch: u32,
+        envelope_cbor: Vec<u8>,
+    ) -> Result<(), BackendError> {
+        let routing = envelope_routing(&envelope_cbor)
+            .map_err(|e| BackendError::Protocol(format!("invalid envelope: {e}")))?;
+        if routing.genesis != *group
+            || routing.recipient_device_id != *recipient
+            || routing.epoch != epoch
         {
             return Err(BackendError::Protocol(
-                "mailbox fetch slot genesis/epoch/recipient mismatch".into(),
+                "envelope routing does not match group/recipient/epoch".into(),
             ));
         }
-
-        let mut envelopes = Vec::with_capacity(page.items.len());
-        for item in page.items {
-            let envelope_cbor = from_hex(&item.frame_hex)?;
-            let digest: [u8; 32] = Sha256::digest(&envelope_cbor).into();
-            let id = to_lower_hex(&digest[..16]);
-            envelopes.push(EnvelopeRecord {
-                id,
-                epoch,
-                envelope_cbor,
-            });
-        }
-
-        let next_cursor = match page.next {
-            Some(next) if !next.is_empty() => Some(format!("ep:{epoch}:{next}")),
-            Some(_) => {
-                return Err(BackendError::Protocol(
-                    "mailbox fetch returned empty next cursor".into(),
-                ));
-            }
-            None => None,
-        };
-
-        Ok(EnvelopePage {
-            envelopes,
-            next_cursor,
-        })
+        let delivery_id = compute_epoch_delivery_id(
+            &routing.genesis,
+            routing.epoch,
+            &routing.sender_device_id,
+            &routing.recipient_device_id,
+        )?;
+        self.put_mailbox_envelope(
+            &to_lower_hex(group),
+            &delivery_id,
+            &to_lower_hex(&envelope_cbor),
+        )
+        .await
     }
 
     async fn ack_envelopes(

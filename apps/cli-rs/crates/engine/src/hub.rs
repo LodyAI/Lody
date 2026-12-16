@@ -1,3 +1,4 @@
+use crate::at_rest::AtRestKeyRegistry;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
@@ -8,12 +9,13 @@ use lody_ports::{
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
 use loro_repo_engine::{
-    ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
+    AtRestKey, ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
     LodyKeyringProtector, OpenDirOptions, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind,
     RpcResult, SuspendOptions,
 };
 use loro_repo_types::{
-    FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind, WireValue,
+    AtRestErrorKind, FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind,
+    WireValue,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -58,6 +60,17 @@ pub(crate) fn map_v2_err(err: RepoError) -> PortError {
             PortErrorKind::Unavailable,
             format!("receiving halted for workspace '{namespace}'"),
         ),
+        RepoError::AtRest { kind, message } => {
+            let port_kind = match kind {
+                AtRestErrorKind::KeyRequired => PortErrorKind::Unavailable,
+                AtRestErrorKind::KeyMismatch => PortErrorKind::Forbidden,
+                AtRestErrorKind::Corrupt => PortErrorKind::Internal,
+            };
+            PortError::new(
+                port_kind,
+                format!("at-rest encryption ({kind:?}): {message}"),
+            )
+        }
         RepoError::RoostError { kind, message } => {
             let port_kind = match kind {
                 RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed => {
@@ -145,6 +158,7 @@ type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bo
 pub struct LoroEngineHub {
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
+    at_rest_keys: Arc<AtRestKeyRegistry>,
     data_dir: Option<PathBuf>,
     machine_id: MachineId,
     session_peer_id: u64,
@@ -246,13 +260,15 @@ impl LoroEngineHub {
         }
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
-        let engine = RepoEngine::open_dir_with(
+        let at_rest_keys = Arc::new(AtRestKeyRegistry::default());
+        let engine = RepoEngine::open_dir_with_at_rest_keys(
             &root,
             OpenDirOptions {
                 lock_directory: true,
                 protector: Some(protector),
                 default_streams_url: None,
             },
+            Arc::clone(&at_rest_keys) as Arc<dyn loro_repo_engine::AtRestKeyProvider>,
         )
         .map_err(map_v2_err)?;
         let session_peer_id = derive_session_peer_id(&machine_id);
@@ -260,6 +276,7 @@ impl LoroEngineHub {
         Ok(Arc::new(Self {
             engine,
             keyring,
+            at_rest_keys,
             data_dir: Some(root),
             machine_id,
             session_peer_id,
@@ -286,6 +303,7 @@ impl LoroEngineHub {
         Arc::new(Self {
             engine,
             keyring,
+            at_rest_keys: Arc::new(AtRestKeyRegistry::default()),
             data_dir: None,
             machine_id,
             session_peer_id,
@@ -445,6 +463,19 @@ impl LoroEngineHub {
 
     pub fn keyring(&self) -> &Arc<LodyKeyringProtector> {
         &self.keyring
+    }
+
+    /// Installs the R19 at-rest key of an encrypted workspace. Call it before the workspace's
+    /// namespace is first opened in this process (including `configure_workspace_e2ee`, which
+    /// writes the mode pin): a namespace already open keeps its current storage until reopened.
+    pub fn install_workspace_at_rest_key(&self, workspace_id: &WorkspaceId, key: [u8; 32]) {
+        self.at_rest_keys
+            .install(&workspace_id.0, AtRestKey::from_bytes(key));
+    }
+
+    /// Forgets a workspace's at-rest key so later opens of its sealed namespace fail closed.
+    pub fn forget_workspace_at_rest_key(&self, workspace_id: &WorkspaceId) {
+        self.at_rest_keys.forget(&workspace_id.0);
     }
 
     pub fn execute(&self, request: ClientRequest) -> PortResult<RpcResult> {

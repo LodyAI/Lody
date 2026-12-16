@@ -45,7 +45,7 @@ use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
 use command_json::{encode_reply_envelope, parse_command_envelope};
 use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
-    ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge,
+    AtRestKeyRing, ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge,
     ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime, StreamsRemoteMachineRpc,
 };
 use lody_core::{
@@ -59,8 +59,8 @@ use lody_ports::{
 use loro_e2ee::SqliteE2eeStore;
 use loro_repo_client::{ClientOptions, RepoClient};
 use loro_repo_engine::{
-    ContentProtector, LodyKeyringProtector, OpenDirOptions, RepoEngine, SuspendMemoryBudget,
-    SuspendOptions,
+    AtRestKey, AtRestKeyProvider, ContentProtector, LodyKeyringProtector, OpenDirOptions,
+    RepoEngine, SuspendMemoryBudget, SuspendOptions,
 };
 use prod_backend::{MobileConvexControlBackend, build_production_e2ee_engine};
 use serde_json::{Value, json};
@@ -104,6 +104,7 @@ struct ProductionStoragePlan {
     profile: ServerProfile,
     user_id: Option<UserId>,
     repo_client: Arc<RepoClient>,
+    at_rest_keys: Arc<AtRestKeyRing>,
     #[cfg(feature = "sqlite-store")]
     e2ee_store: Arc<SqliteE2eeStore>,
 }
@@ -478,7 +479,15 @@ pub fn open_mobile_lody_client_with_ca(
     })?;
 
     let protector: Arc<dyn ContentProtector> = Arc::new(LodyKeyringProtector::new());
-    let repo_engine = RepoEngine::open_dir_with(
+    let at_rest_keys = AtRestKeyRing::new();
+    let at_rest_ring = Arc::clone(&at_rest_keys);
+    // R19: encrypted workspaces get their key only after E2EE unlock; plaintext ones never do.
+    let at_rest_provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
+        Ok(at_rest_ring
+            .key_for(namespace)
+            .map(AtRestKey::from_zeroizing))
+    });
+    let repo_engine = RepoEngine::open_dir_with_at_rest_keys(
         &repo_dir,
         OpenDirOptions {
             lock_directory: true,
@@ -487,6 +496,7 @@ pub fn open_mobile_lody_client_with_ca(
             // the E2EE anti-downgrade gate and minting a scoped content grant (`R18` safe).
             default_streams_url: None,
         },
+        at_rest_provider,
     )
     .map_err(|err| {
         MobileClientError::unavailable(format!("failed to open mobile RepoEngine: {err}"))
@@ -571,6 +581,7 @@ pub fn open_mobile_lody_client_with_ca(
             profile,
             user_id,
             repo_client,
+            at_rest_keys,
             #[cfg(feature = "sqlite-store")]
             e2ee_store,
         }),
@@ -1100,6 +1111,7 @@ impl MobileLodyClient {
                     Arc::clone(&self.clock),
                     jwt_broker,
                     cloud_rpc,
+                    Arc::clone(&plan.at_rest_keys),
                 );
                 if !self.read_only_offline {
                     let rpc_http = Arc::new(MobileRpcHttp::new(&plan.profile.network)?);

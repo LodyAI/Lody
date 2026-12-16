@@ -42,8 +42,8 @@ pub use e2ee_attachment::{
 };
 pub use e2ee_endpoints::{ConvexMethodKind, E2eeConvexEndpoint};
 pub use e2ee_runtime::{
-    BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, VerifiedPinProof, WorkspaceModePins,
-    encode_key_bundle_cbor,
+    AtRestKeyRing, BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, VerifiedPinProof,
+    WorkspaceModePins, encode_key_bundle_cbor,
 };
 pub use host_bridge::{
     ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,

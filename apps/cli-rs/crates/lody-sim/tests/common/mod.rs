@@ -5,9 +5,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_client::today::{TodayManager, TodayOutline};
 use lody_client::{
-    ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply, ClientStartConfig,
-    HostBridgeKekAdapter, KekCustodyPort, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
-    PasskeyAssertionOutcome, PasskeyAssertionPort, PasskeyRegistrationOutcome,
+    AtRestKeyRing, ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply,
+    ClientStartConfig, HostBridgeKekAdapter, KekCustodyPort, LodyClientPort, LodyClientRuntime,
+    LoroE2eeRuntimeEngine, PasskeyAssertionOutcome, PasskeyAssertionPort,
+    PasskeyRegistrationOutcome,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
@@ -834,6 +835,7 @@ pub struct SimClientNode {
     pub store_path: PathBuf,
     pub runtime: Arc<LodyClientRuntime>,
     pub engine: Arc<LoroE2eeRuntimeEngine>,
+    pub at_rest_keys: Arc<AtRestKeyRing>,
     pub store: Arc<SqliteE2eeStore>,
     pub kek: Arc<InMemoryKekCustody>,
     pub repo_log: Arc<Mutex<SimRepoNodeLog>>,
@@ -958,6 +960,7 @@ impl SimClientNode {
             passkey: MockPasskeyPort,
         });
         let store = Arc::new(SqliteE2eeStore::open(&store_path).expect("open SqliteE2eeStore"));
+        let at_rest_keys = AtRestKeyRing::new();
         let mut engine_builder = LoroE2eeRuntimeEngine::new(
             Arc::clone(&repo_client),
             Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
@@ -965,7 +968,8 @@ impl SimClientNode {
             Arc::clone(&store) as Arc<dyn E2eeStore>,
             Arc::clone(&clock) as Arc<dyn ClockPort>,
         )
-        .with_blind_backend(Arc::clone(&blind_backend));
+        .with_blind_backend(Arc::clone(&blind_backend))
+        .with_at_rest_key_ring(Arc::clone(&at_rest_keys));
         if let Some(caps) = supported_capabilities {
             engine_builder = engine_builder.with_verifier(Arc::new(CoreLedgerVerifier {
                 supported_capabilities: Some(caps),
@@ -995,6 +999,7 @@ impl SimClientNode {
             store_path,
             runtime,
             engine,
+            at_rest_keys,
             store,
             kek,
             repo_log,

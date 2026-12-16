@@ -157,6 +157,8 @@ forward_to_blind_backend! {
     "publish_snapshot" => fn publish_snapshot(group: &GroupId, snapshot: SignedSnapshotRecord) -> ();
     "fetch_envelopes" => fn fetch_envelopes(group: &GroupId, recipient: &DeviceId, cursor: Option<&str>) -> EnvelopePage;
     "ack_envelopes" => fn ack_envelopes(group: &GroupId, recipient: &DeviceId, ids: &[String]) -> ();
+    "envelope_delivery" => fn deliver_envelope(group: &GroupId, recipient: &DeviceId, epoch: u32, envelope_cbor: Vec<u8>) -> ();
+    "fetch_envelopes" => fn fetch_recovery_envelopes(group: &GroupId, recovery_device_id: &DeviceId, access_credential: &[u8; 32], cursor: Option<&str>) -> EnvelopePage;
     "stage_epoch" => fn stage_epoch(group: &GroupId, staged: StagedEpochBundle) -> StageToken;
     "commit_staged_epoch" => fn commit_staged_epoch(group: &GroupId, stage_token: &StageToken, signed_commit_event_cbor: Vec<u8>) -> AppendLedgerReceipt;
     "abort_staged_epoch" => fn abort_staged_epoch(group: &GroupId, stage_token: &StageToken) -> ();

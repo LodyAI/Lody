@@ -43,7 +43,7 @@ use loro_e2ee::loro_e2ee_core::protocol::vault::{
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     CustodyContainer, CustodyScope, GroupLocalState, KekCustody, LedgerCheckpointPayload,
-    RuntimeError,
+    RuntimeError, SealedRecoveryEntry,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -51,6 +51,19 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
+
+/// Non-secret metadata of a Recovery Device `R` sealed into the vault.
+fn sealed_recovery_entry_json(sealed: &SealedRecoveryEntry) -> Value {
+    json!({
+        "entryId": sealed.entry_id,
+        "recoveryDeviceId": hex::encode(sealed.recovery_device_id),
+        "generation": sealed.generation,
+        "admissionRecordHash": hex::encode(sealed.admission_record_hash),
+        "trustAnchorHead": hex::encode(sealed.trust_anchor_head),
+        "trustAnchorLength": sealed.trust_anchor_length,
+        "revokedPriorRecoveryDeviceId": sealed.revoked_prior_recovery_device_id.map(hex::encode),
+    })
+}
 
 fn map_vault_err(err: VaultError) -> PortError {
     PortError::new(PortErrorKind::Forbidden, format!("recovery vault: {err}"))
@@ -210,18 +223,18 @@ impl LoroE2eeRuntimeEngine {
                 }))
             }
             "file" => {
-                let (vault_id, recovery_file) = rt
+                let created = rt
                     .create_recovery_vault_with_file(&locator)
                     .await
                     .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
-                let recovery_file_b64 = BASE64_STANDARD.encode(recovery_file.as_slice());
+                let recovery_file_b64 = created.recovery_file_base64();
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
-                    "vaultId": vault_id,
+                    "vaultId": created.vault_id(),
                     "kind": "file",
                     "locator": locator,
-                    "recoveryFileB64": recovery_file_b64,
+                    "recoveryFileB64": recovery_file_b64.as_str(),
                     "state": state,
                 }))
             }
@@ -315,10 +328,37 @@ impl LoroE2eeRuntimeEngine {
                 )
             })?;
             Some(
-                rt.seal_group_to_recovery_vault(&genesis_rec)
+                Box::pin(rt.seal_group_to_recovery_vault(&genesis_rec))
                     .await
                     .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
             )
+        } else {
+            None
+        };
+        let sealed_entry = sealed_entry_id.as_ref().map(sealed_recovery_entry_json);
+        let sealed_entry_id = sealed_entry_id.map(|sealed| sealed.entry_id);
+
+        // Cold restore: Recovery Device `R` from the entry admits a fresh personal device.
+        let recovered = if let Some(entry_id) = optional_str(payload, "recoverEntryId") {
+            let report = Box::pin(rt.recover_group_from_vault(entry_id))
+                .await
+                .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                workspace_id.clone(),
+                GenesisHash::from_bytes(report.group_id),
+            ))?;
+            self.finish_workspace_unlock(workspace_id).await?;
+            Some(json!({
+                "genesisHash": hex::encode(report.group_id),
+                "membershipId": hex::encode(report.membership_id),
+                "recoveryDeviceId": hex::encode(report.recovery_device_id),
+                "admittedDeviceId": hex::encode(report.admitted_device_id),
+                "ledgerEpoch": report.ledger_epoch,
+                "recoveredEpoch": report.recovered_epoch,
+                "partialRecovery": report.partial_recovery,
+                "installedEpochs": report.installed_epochs,
+                "generation": report.generation,
+            }))
         } else {
             None
         };
@@ -347,6 +387,8 @@ impl LoroE2eeRuntimeEngine {
             "vaultId": vault_id,
             "unlocked": true,
             "sealedEntryId": sealed_entry_id,
+            "sealedEntry": sealed_entry,
+            "recovered": recovered,
             "openedPackage": opened_package,
             "state": state,
         }))
@@ -414,8 +456,7 @@ impl LoroE2eeRuntimeEngine {
                         format!("genesisRecordB64: {e}"),
                     )
                 })?;
-                let entry_id = rt
-                    .seal_group_to_recovery_vault(&genesis_rec)
+                let sealed = Box::pin(rt.seal_group_to_recovery_vault(&genesis_rec))
                     .await
                     .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
@@ -423,7 +464,35 @@ impl LoroE2eeRuntimeEngine {
                     "workspaceId": workspace_id.0,
                     "added": true,
                     "kind": "workspace_entry",
-                    "entryId": entry_id,
+                    "entryId": sealed.entry_id,
+                    "sealedEntry": sealed_recovery_entry_json(&sealed),
+                    "state": state,
+                }))
+            }
+            "workspace_entry_replace" => {
+                let genesis_rec_b64 = require_str(payload, "genesisRecordB64")?;
+                let genesis_rec = BASE64_STANDARD.decode(genesis_rec_b64).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("genesisRecordB64: {e}"),
+                    )
+                })?;
+                let generation = payload
+                    .get("generation")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "generation is required")
+                    })?;
+                let sealed = Box::pin(rt.replace_group_in_recovery_vault(&genesis_rec, generation))
+                    .await
+                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+                let state = self.refresh_and_emit_status(workspace_id).await?;
+                Ok(json!({
+                    "workspaceId": workspace_id.0,
+                    "added": true,
+                    "kind": "workspace_entry_replace",
+                    "entryId": sealed.entry_id,
+                    "sealedEntry": sealed_recovery_entry_json(&sealed),
                     "state": state,
                 }))
             }
@@ -980,7 +1049,7 @@ async fn restore_workspace_from_v2_bundle(
                 "recovery bundle deviceId does not match local device custody",
             ));
         }
-        engine.mark_workspace_unlocked(&ws, true);
+        engine.finish_workspace_unlock(&ws).await?;
         drop(engine.refresh_and_emit_status(&ws).await?);
         return Ok((ws_id, genesis_hash));
     }
@@ -1961,7 +2030,7 @@ async fn handle_vault_restore(
         Box::pin(rt.unlock())
             .await
             .map_err(|e| engine.handle_runtime_err(&target_ws, e))?;
-        engine.mark_workspace_unlocked(&target_ws, true);
+        engine.finish_workspace_unlock(&target_ws).await?;
         drop(engine.refresh_and_emit_status(&target_ws).await?);
         return encode_s5(
             "e2eeRecovery",
@@ -2476,7 +2545,7 @@ pub(super) async fn try_install_custody_from_mailbox(
     Box::pin(rt.unlock())
         .await
         .map_err(|e| engine.handle_runtime_err(ws, e))?;
-    engine.mark_workspace_unlocked(ws, true);
+    engine.finish_workspace_unlock(ws).await?;
     drop(engine.refresh_and_emit_status(ws).await?);
     Ok(true)
 }
