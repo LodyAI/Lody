@@ -145,6 +145,7 @@ import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
 import { BotNeedsYouIslandBanner, useBotNeedsYouController } from './bot-needs-you-island';
+import { useRegisterActiveBotInboxDecisions } from '../../inbox';
 import { BotObservabilityHeaderButton } from './bot-observability-panel';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
@@ -1315,6 +1316,12 @@ export const BotChatSurface = memo(
       hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
     });
 
+    const registeredInGlobalInbox = useRegisterActiveBotInboxDecisions({
+      bot,
+      pendingItems: needsYouController.pendingItems,
+      onJumpToTurn: handleScrollToMessage,
+    });
+
     const queueItems = useMemo(
       () => [...((sessionDoc?.mq ?? []) as MessageQueueItem[])],
       [sessionDoc?.mq]
@@ -1383,10 +1390,12 @@ export const BotChatSurface = memo(
           <div {...stylex.props(styles.body)}>
             <BotCollabApprovalBanner bot={bot} />
             <div {...stylex.props(styles.messageArea)}>
-              <BotNeedsYouIslandBanner
-                controller={needsYouController}
-                onJumpToTurn={handleScrollToMessage}
-              />
+              {!registeredInGlobalInbox ? (
+                <BotNeedsYouIslandBanner
+                  controller={needsYouController}
+                  onJumpToTurn={handleScrollToMessage}
+                />
+              ) : null}
               <ErrorBoundary
                 name="BotMessageStream"
                 variant="section"

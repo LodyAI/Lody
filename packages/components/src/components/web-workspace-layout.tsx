@@ -24,7 +24,7 @@ import {
   getNavigationSidebarMinWidth,
 } from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
-import { GlobalNeedsYouToastHost } from './bot/global-needs-you-toast';
+import { GlobalInboxIsland, WorkspaceInboxProvider } from '../inbox';
 import { WorkspaceCard } from './workspace-frame';
 import { todayPinnedAtom } from '@/atoms/sidebar-state';
 
@@ -98,20 +98,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   }, [compact, pathname, sidebarVisible]);
   useKeyboardNavigation();
 
-  if (isSettingsRoute(pathname)) {
-    return (
-      <div className={getWebWorkspaceLayoutRootClassName({ settingsRoute: true })}>
-        <WindowDragStrip />
-        <div {...stylex.props(styles.settingsPane)}>
-          <GlobalNeedsYouToastHost />
-          <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
-            {children}
-          </ErrorBoundary>
-        </div>
-      </div>
-    );
-  }
-
+  const settingsRoute = isSettingsRoute(pathname);
   // Keep the sidebar mounted while its transform and flex footprint transition
   // together. The margin transition lets the content pane resize smoothly;
   // retaining the sidebar avoids rebuilding every session row on each Cmd+B.
@@ -136,74 +123,89 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       ? division
       : null;
   const visibleSidebarWidth = fold?.left ?? sidebarSlideWidth;
+
   return (
-    <div
-      ref={setLayoutRoot}
-      {...rootProps}
-      className={cn(
-        getWebWorkspaceLayoutRootClassName({ surface: 'sidebar' }),
-        rootProps.className
-      )}
-    >
-      {compact ? (
-        <CompactNavigationDialog
-          open={compactNavigationOpen}
-          onOpenChange={(open) => setSidebarCollapsed(!open)}
-          container={layoutRoot}
-          returnFocus={returnFocusRef}
-        >
-          <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
-            <LoroAppSidebar overlay xstyle={styles.overlaySidebar} />
-          </ErrorBoundary>
-        </CompactNavigationDialog>
+    <WorkspaceInboxProvider>
+      {settingsRoute ? (
+        <div className={getWebWorkspaceLayoutRootClassName({ settingsRoute: true })}>
+          <WindowDragStrip />
+          <div {...stylex.props(styles.settingsPane)}>
+            <GlobalInboxIsland />
+            <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
+              {children}
+            </ErrorBoundary>
+          </div>
+        </div>
       ) : (
         <div
-          ref={sidebarRef}
-          {...stylex.props(styles.sidebarColumn)}
-          style={{
-            width: fold ? visibleSidebarWidth : undefined,
-            transform: `translateX(${sidebarVisible ? 0 : -visibleSidebarWidth}px)`,
-            marginRight: sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth,
-            transitionProperty: 'transform, margin-right',
-            transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
-            transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
-          }}
-          aria-hidden={!sidebarVisible}
-          inert={!sidebarVisible}
+          ref={setLayoutRoot}
+          {...rootProps}
+          className={cn(
+            getWebWorkspaceLayoutRootClassName({ surface: 'sidebar' }),
+            rootProps.className
+          )}
         >
-          <DesktopSidebarContent pathname={pathname} fitDivision={fold !== null} />
+          {compact ? (
+            <CompactNavigationDialog
+              open={compactNavigationOpen}
+              onOpenChange={(open) => setSidebarCollapsed(!open)}
+              container={layoutRoot}
+              returnFocus={returnFocusRef}
+            >
+              <ErrorBoundary name="AppSidebar" variant="section" resetKeys={[pathname]}>
+                <LoroAppSidebar overlay xstyle={styles.overlaySidebar} />
+              </ErrorBoundary>
+            </CompactNavigationDialog>
+          ) : (
+            <div
+              ref={sidebarRef}
+              {...stylex.props(styles.sidebarColumn)}
+              style={{
+                width: fold ? visibleSidebarWidth : undefined,
+                transform: `translateX(${sidebarVisible ? 0 : -visibleSidebarWidth}px)`,
+                marginRight: sidebarVisible ? (fold?.width ?? 0) : -visibleSidebarWidth,
+                transitionProperty: 'transform, margin-right',
+                transitionDuration: shouldReduceMotion ? '0ms' : '220ms',
+                transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
+              }}
+              aria-hidden={!sidebarVisible}
+              inert={!sidebarVisible}
+            >
+              <DesktopSidebarContent pathname={pathname} fitDivision={fold !== null} />
+            </div>
+          )}
+          {todayColumnShown ? (
+            // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
+            <ErrorBoundary name="TodayColumn" variant="section">
+              <Suspense fallback={null}>
+                <TodayPinnedColumn />
+              </Suspense>
+            </ErrorBoundary>
+          ) : null}
+          <FocusScope
+            ref={contentRef}
+            id={WORKSPACE_FOCUS_SCOPES.content}
+            inert={compactNavigationOpen}
+            onFocusCapture={(event) => {
+              // Capture before inert can blur the opener during the open commit.
+              returnFocusRef.current = event.target;
+            }}
+            style={fold && !sidebarVisible ? { marginLeft: fold.left + fold.width } : undefined}
+            className={stylex.props(styles.content).className}
+          >
+            <WindowDragStrip />
+            <GlobalInboxIsland />
+            <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
+              {/* Beside a pinned Today card the main card anchors to it, as it does to the
+                  sidebar: the Today card's own rim keeps 4px of ground between them. */}
+              <WorkspaceCard anchored={(sidebarVisible || todayColumnShown) && !compact}>
+                {children}
+              </WorkspaceCard>
+            </ErrorBoundary>
+          </FocusScope>
         </div>
       )}
-      {todayColumnShown ? (
-        // Outside the pathname-keyed boundary: navigating the main area keeps Today mounted.
-        <ErrorBoundary name="TodayColumn" variant="section">
-          <Suspense fallback={null}>
-            <TodayPinnedColumn />
-          </Suspense>
-        </ErrorBoundary>
-      ) : null}
-      <FocusScope
-        ref={contentRef}
-        id={WORKSPACE_FOCUS_SCOPES.content}
-        inert={compactNavigationOpen}
-        onFocusCapture={(event) => {
-          // Capture before inert can blur the opener during the open commit.
-          returnFocusRef.current = event.target;
-        }}
-        style={fold && !sidebarVisible ? { marginLeft: fold.left + fold.width } : undefined}
-        className={stylex.props(styles.content).className}
-      >
-        <WindowDragStrip />
-        <GlobalNeedsYouToastHost />
-        <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
-          {/* Beside a pinned Today card the main card anchors to it, as it does to the
-              sidebar: the Today card's own rim keeps 4px of ground between them. */}
-          <WorkspaceCard anchored={(sidebarVisible || todayColumnShown) && !compact}>
-            {children}
-          </WorkspaceCard>
-        </ErrorBoundary>
-      </FocusScope>
-    </div>
+    </WorkspaceInboxProvider>
   );
 }
 
