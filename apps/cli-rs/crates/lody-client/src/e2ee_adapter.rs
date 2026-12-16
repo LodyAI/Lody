@@ -134,260 +134,48 @@ impl ControlBackendE2eeAdapter {
     }
 }
 
-#[async_trait]
-impl E2eeBackend for ControlBackendE2eeAdapter {
-    async fn fetch_ledger_events(
-        &self,
-        group: &GroupId,
-        after_seq: u64,
-        limit: u32,
-    ) -> Result<LedgerPage, BackendError> {
-        self.require_blind("fetch_ledger_events")?
-            .fetch_ledger_events(group, after_seq, limit)
-            .await
-    }
+/// Implements [`E2eeBackend`] by forwarding each listed method to the attached blind
+/// backend; without one, fails with `BackendError::Unsupported(op)`, which callers use for
+/// feature detection, so each `op` literal is part of the contract.
+macro_rules! forward_to_blind_backend {
+    ($($op:literal => fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl E2eeBackend for ControlBackendE2eeAdapter {
+            $(
+                async fn $name(&self, $($arg: $ty),*) -> Result<$ret, BackendError> {
+                    self.require_blind($op)?.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
 
-    async fn append_ledger_event(
-        &self,
-        group: &GroupId,
-        expected_head_seq: u64,
-        signed_event_cbor: Vec<u8>,
-    ) -> Result<AppendLedgerReceipt, BackendError> {
-        self.require_blind("append_ledger_event")?
-            .append_ledger_event(group, expected_head_seq, signed_event_cbor)
-            .await
-    }
-
-    async fn fetch_latest_snapshot(
-        &self,
-        group: &GroupId,
-    ) -> Result<Option<SignedSnapshotRecord>, BackendError> {
-        self.require_blind("fetch_latest_snapshot")?
-            .fetch_latest_snapshot(group)
-            .await
-    }
-
-    async fn publish_snapshot(
-        &self,
-        group: &GroupId,
-        snapshot: SignedSnapshotRecord,
-    ) -> Result<(), BackendError> {
-        self.require_blind("publish_snapshot")?
-            .publish_snapshot(group, snapshot)
-            .await
-    }
-
-    async fn fetch_envelopes(
-        &self,
-        group: &GroupId,
-        recipient: &DeviceId,
-        cursor: Option<&str>,
-    ) -> Result<EnvelopePage, BackendError> {
-        self.require_blind("fetch_envelopes")?
-            .fetch_envelopes(group, recipient, cursor)
-            .await
-    }
-
-    async fn ack_envelopes(
-        &self,
-        group: &GroupId,
-        recipient: &DeviceId,
-        ids: &[String],
-    ) -> Result<(), BackendError> {
-        self.require_blind("ack_envelopes")?
-            .ack_envelopes(group, recipient, ids)
-            .await
-    }
-
-    async fn stage_epoch(
-        &self,
-        group: &GroupId,
-        staged: StagedEpochBundle,
-    ) -> Result<StageToken, BackendError> {
-        self.require_blind("stage_epoch")?
-            .stage_epoch(group, staged)
-            .await
-    }
-
-    async fn commit_staged_epoch(
-        &self,
-        group: &GroupId,
-        stage_token: &StageToken,
-        signed_commit_event_cbor: Vec<u8>,
-    ) -> Result<AppendLedgerReceipt, BackendError> {
-        self.require_blind("commit_staged_epoch")?
-            .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
-            .await
-    }
-
-    async fn abort_staged_epoch(
-        &self,
-        group: &GroupId,
-        stage_token: &StageToken,
-    ) -> Result<(), BackendError> {
-        self.require_blind("abort_staged_epoch")?
-            .abort_staged_epoch(group, stage_token)
-            .await
-    }
-
-    async fn stage_epoch_group(
-        &self,
-        group: &GroupId,
-        staged: EpochStagedGroupDto,
-    ) -> Result<StageToken, BackendError> {
-        self.require_blind("stage_epoch_group")?
-            .stage_epoch_group(group, staged)
-            .await
-    }
-
-    async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
-        self.require_blind("pairing")?
-            .pairing_post(channel_id, msg_cbor)
-            .await
-    }
-
-    async fn pairing_poll(
-        &self,
-        channel_id: &str,
-        after_seq: u64,
-    ) -> Result<Vec<PairingWireMsg>, BackendError> {
-        self.require_blind("pairing")?
-            .pairing_poll(channel_id, after_seq)
-            .await
-    }
-
-    async fn pairing_submit(
-        &self,
-        req: AccountPairingSubmitRequest,
-    ) -> Result<AccountPairingSummary, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_submit(req)
-            .await
-    }
-
-    async fn pairing_list_pending(&self) -> Result<Vec<AccountPairingSummary>, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_list_pending()
-            .await
-    }
-
-    async fn pairing_read(
-        &self,
-        lookup_id: &str,
-    ) -> Result<Option<AccountPairingRequestRecord>, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_read(lookup_id)
-            .await
-    }
-
-    async fn pairing_withdraw(
-        &self,
-        lookup_id: &str,
-    ) -> Result<AccountPairingWithdrawReply, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_withdraw(lookup_id)
-            .await
-    }
-
-    async fn pairing_decline(
-        &self,
-        request_id: &str,
-    ) -> Result<AccountPairingDeclineReply, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_decline(request_id)
-            .await
-    }
-
-    async fn pairing_publish(
-        &self,
-        req: AccountPairingPublishRequest,
-    ) -> Result<AccountPairingPublishReply, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_publish(req)
-            .await
-    }
-
-    async fn pairing_claim(
-        &self,
-        lookup_id: &str,
-    ) -> Result<Option<AccountPairingClaimReply>, BackendError> {
-        self.require_blind("account_pairing")?
-            .pairing_claim(lookup_id)
-            .await
-    }
-
-    async fn vault_put_entry(
-        &self,
-        vault_id: &str,
-        entry: RecoveryVaultCiphertextDto,
-    ) -> Result<(), BackendError> {
-        self.require_blind("recovery_vault_v1")?
-            .vault_put_entry(vault_id, entry)
-            .await
-    }
-
-    async fn vault_read_entry(
-        &self,
-        vault_id: &str,
-        entry_id: &str,
-    ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
-        self.require_blind("recovery_vault_v1")?
-            .vault_read_entry(vault_id, entry_id)
-            .await
-    }
-
-    async fn vault_read_index(
-        &self,
-        vault_id: &str,
-    ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
-        self.require_blind("recovery_vault_v1")?
-            .vault_read_index(vault_id)
-            .await
-    }
-
-    async fn vault_cas_index(
-        &self,
-        vault_id: &str,
-        expected: Option<RecoveryVaultIndexVersionDto>,
-        next: RecoveryVaultCiphertextDto,
-        referenced_entry_ids: Vec<String>,
-    ) -> Result<RecoveryVaultCasOutcome, BackendError> {
-        self.require_blind("recovery_vault_v1")?
-            .vault_cas_index(vault_id, expected, next, referenced_entry_ids)
-            .await
-    }
-
-    async fn vault_delete_entry(
-        &self,
-        vault_id: &str,
-        entry_id: &str,
-        expected_index: RecoveryVaultIndexVersionDto,
-    ) -> Result<(), BackendError> {
-        self.require_blind("recovery_vault_v1")?
-            .vault_delete_entry(vault_id, entry_id, expected_index)
-            .await
-    }
-
-    async fn vault_replace_entry(
-        &self,
-        vault_id: &str,
-        old_entry_id: Option<&str>,
-        new_entry: RecoveryVaultCiphertextDto,
-        expected: Option<RecoveryVaultIndexVersionDto>,
-        next_index: RecoveryVaultCiphertextDto,
-        referenced_entry_ids: Vec<String>,
-    ) -> Result<RecoveryVaultCasOutcome, BackendError> {
-        self.require_blind("recovery_vault_v1")?
-            .vault_replace_entry(
-                vault_id,
-                old_entry_id,
-                new_entry,
-                expected,
-                next_index,
-                referenced_entry_ids,
-            )
-            .await
-    }
+forward_to_blind_backend! {
+    "fetch_ledger_events" => fn fetch_ledger_events(group: &GroupId, after_seq: u64, limit: u32) -> LedgerPage;
+    "append_ledger_event" => fn append_ledger_event(group: &GroupId, expected_head_seq: u64, signed_event_cbor: Vec<u8>) -> AppendLedgerReceipt;
+    "fetch_latest_snapshot" => fn fetch_latest_snapshot(group: &GroupId) -> Option<SignedSnapshotRecord>;
+    "publish_snapshot" => fn publish_snapshot(group: &GroupId, snapshot: SignedSnapshotRecord) -> ();
+    "fetch_envelopes" => fn fetch_envelopes(group: &GroupId, recipient: &DeviceId, cursor: Option<&str>) -> EnvelopePage;
+    "ack_envelopes" => fn ack_envelopes(group: &GroupId, recipient: &DeviceId, ids: &[String]) -> ();
+    "stage_epoch" => fn stage_epoch(group: &GroupId, staged: StagedEpochBundle) -> StageToken;
+    "commit_staged_epoch" => fn commit_staged_epoch(group: &GroupId, stage_token: &StageToken, signed_commit_event_cbor: Vec<u8>) -> AppendLedgerReceipt;
+    "abort_staged_epoch" => fn abort_staged_epoch(group: &GroupId, stage_token: &StageToken) -> ();
+    "stage_epoch_group" => fn stage_epoch_group(group: &GroupId, staged: EpochStagedGroupDto) -> StageToken;
+    "pairing" => fn pairing_post(channel_id: &str, msg_cbor: Vec<u8>) -> ();
+    "pairing" => fn pairing_poll(channel_id: &str, after_seq: u64) -> Vec<PairingWireMsg>;
+    "account_pairing" => fn pairing_submit(req: AccountPairingSubmitRequest) -> AccountPairingSummary;
+    "account_pairing" => fn pairing_list_pending() -> Vec<AccountPairingSummary>;
+    "account_pairing" => fn pairing_read(lookup_id: &str) -> Option<AccountPairingRequestRecord>;
+    "account_pairing" => fn pairing_withdraw(lookup_id: &str) -> AccountPairingWithdrawReply;
+    "account_pairing" => fn pairing_decline(request_id: &str) -> AccountPairingDeclineReply;
+    "account_pairing" => fn pairing_publish(req: AccountPairingPublishRequest) -> AccountPairingPublishReply;
+    "account_pairing" => fn pairing_claim(lookup_id: &str) -> Option<AccountPairingClaimReply>;
+    "recovery_vault_v1" => fn vault_put_entry(vault_id: &str, entry: RecoveryVaultCiphertextDto) -> ();
+    "recovery_vault_v1" => fn vault_read_entry(vault_id: &str, entry_id: &str) -> Option<RecoveryVaultCiphertextDto>;
+    "recovery_vault_v1" => fn vault_read_index(vault_id: &str) -> Option<RecoveryVaultCiphertextDto>;
+    "recovery_vault_v1" => fn vault_cas_index(vault_id: &str, expected: Option<RecoveryVaultIndexVersionDto>, next: RecoveryVaultCiphertextDto, referenced_entry_ids: Vec<String>) -> RecoveryVaultCasOutcome;
+    "recovery_vault_v1" => fn vault_delete_entry(vault_id: &str, entry_id: &str, expected_index: RecoveryVaultIndexVersionDto) -> ();
+    "recovery_vault_v1" => fn vault_replace_entry(vault_id: &str, old_entry_id: Option<&str>, new_entry: RecoveryVaultCiphertextDto, expected: Option<RecoveryVaultIndexVersionDto>, next_index: RecoveryVaultCiphertextDto, referenced_entry_ids: Vec<String>) -> RecoveryVaultCasOutcome;
 }
 
 /// Adapts [`crate::host_bridge::KekCustodyPort`] (via [`ClientHostBridge`]) into

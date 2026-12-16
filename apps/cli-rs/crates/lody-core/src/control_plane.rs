@@ -1,10 +1,9 @@
 use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
-    BlobUploadRequest, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
-    MachineAccessDecision, MachineId, NegotiatedUploadPlan, PortError, PortResult,
-    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
-    UserId, WorkspaceId,
+    EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision,
+    MachineId, PortError, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
+    SessionId, StreamsSyncToken, UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,13 +107,6 @@ pub trait E2eeControlPort: Send + Sync {
     fn iroh_relays(&self) -> Option<&IrohRelaySet>;
 }
 
-/// Blob storage negotiation port for large attachments and snapshots.
-#[async_trait]
-pub trait BlobStorePort: Send + Sync {
-    /// Negotiates direct or staged upload parameters for a content-addressed blob.
-    async fn negotiate_upload(&self, req: &BlobUploadRequest) -> PortResult<NegotiatedUploadPlan>;
-}
-
 /// Source-control integration port (GitHub/GitLab/Gitea/generic git).
 #[async_trait]
 pub trait ScmControlPort: Send + Sync {
@@ -210,11 +202,6 @@ pub trait LodyControlBackend: Send + Sync {
 
     /// Optional E2EE control-plane port.
     fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
-        None
-    }
-
-    /// Optional blob storage negotiation port.
-    fn blobs(&self) -> Option<&dyn BlobStorePort> {
         None
     }
 

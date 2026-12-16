@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Maximum permitted byte length of `binding.json` (`retained-binding.ts:79`).
@@ -521,60 +521,12 @@ pub fn write_retained_binding(
         }
     }
 
-    let mut suffix = [0u8; 16];
-    getrandom::fill(&mut suffix).map_err(|err| {
+    crate::fs_util::write_atomic_0600(&dest, &encoded).map_err(|err| {
         PortError::new(
-            PortErrorKind::Unavailable,
-            format!("CSPRNG failed creating binding temp file: {err}"),
-        )
-    })?;
-    let tmp_path = ws_dir.join(format!("binding.{}.tmp", hex::encode(suffix)));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path).map_err(|err| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("failed to open binding temp file: {err}"),
-        )
-    })?;
-
-    if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
-        drop(file);
-        if let Err(cleanup_err) = fs::remove_file(&tmp_path)
-            && cleanup_err.kind() != ErrorKind::NotFound
-        {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("failed to write binding ({err}) and clean temp file ({cleanup_err})"),
-            ));
-        }
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!("failed to persist binding temp file: {err}"),
-        ));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, &dest) {
-        if let Err(cleanup_err) = fs::remove_file(&tmp_path)
-            && cleanup_err.kind() != ErrorKind::NotFound
-        {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("failed to rename binding ({err}) and clean temp file ({cleanup_err})"),
-            ));
-        }
-        return Err(PortError::new(
             PortErrorKind::Unavailable,
             format!("failed to publish binding.json: {err}"),
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Safely deletes `binding.json`, refusing symlinks or directories (`Ok(false)` if absent).

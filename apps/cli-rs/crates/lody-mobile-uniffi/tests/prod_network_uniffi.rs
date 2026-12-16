@@ -1047,7 +1047,7 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     let control_origin = format!("http://{control_addr}");
 
     // 1. Split origins: auth_issuer_url -> issuer_origin, control_api_url -> control_origin.
-    //    Both E2eeCloudRpcPort (e2eeCreateWorkspace, e2ee_attachment_token) and MobileDynamicE2eeBackend
+    //    Both E2eeCloudRpcPort (e2eeCreateWorkspace, e2ee_attachment_token) and the dynamic-auth ConvexE2eeBackend
     //    (e2eePairListPending) MUST hit control_origin and NEVER issuer_origin /api/{query,mutation,action}.
     let dir = tempfile::tempdir().expect("tempdir");
     let client = open_mobile_lody_client_production(MobileProductionConfig {
@@ -1097,7 +1097,7 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     .expect("parse created");
     let ws_id = created["workspaceId"].as_str().expect("ws_id").to_string();
 
-    // MobileDynamicE2eeBackend -> e2eeAccountPairing:pending on control_origin
+    // ConvexE2eeBackend (BrokeredConvexAuth) -> e2eeAccountPairing:pending on control_origin
     let pending: Value = serde_json::from_str(
         &client
             .runtime_call(

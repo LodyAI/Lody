@@ -1329,10 +1329,6 @@ impl lody_ports::BackendPort for CloudAttachmentBackendWrapper {
         self.inner.control_plane()
     }
 
-    fn blob_transfer(&self) -> Option<&dyn lody_ports::BlobTransferPort> {
-        self.inner.blob_transfer()
-    }
-
     fn scm_provider(&self) -> Option<&dyn lody_ports::ScmProviderPort> {
         self.inner.scm_provider()
     }

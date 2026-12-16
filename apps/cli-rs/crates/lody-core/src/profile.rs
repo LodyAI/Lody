@@ -802,20 +802,9 @@ pub fn save_server_profile(base_data_dir: &Path, profile: &ServerProfile) -> Por
     std::fs::create_dir_all(base_data_dir)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     let target = server_profile_path(base_data_dir);
-    let tmp = base_data_dir.join(format!("server-profile.json.tmp.{}", std::process::id()));
     let encoded = serde_json::to_string_pretty(profile)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    std::fs::write(&tmp, encoded)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        lody_telemetry::ResultObserveExt::log_debug_if_err(
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)),
-            "core.chmod_server_profile_tmp",
-        );
-    }
-    std::fs::rename(&tmp, &target)
+    crate::fs_util::write_atomic_0600(&target, encoded.as_bytes())
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     Ok(target)
 }

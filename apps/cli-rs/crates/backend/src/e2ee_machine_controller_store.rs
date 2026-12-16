@@ -4,7 +4,6 @@ use super::{E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort};
 use async_trait::async_trait;
 use lody_core::e2ee::retained_binding::identity_directory;
 use lody_ports::{PortError, PortErrorKind, PortResult};
-use lody_telemetry::ResultObserveExt as _;
 use loro_e2ee::{
     CustodyScope, E2eeStore, EpochWriteObservation, GroupLocalState, MigrationReceipt, PendingWipe,
     RewrapJournal, SafetyFlags, StagedCandidateRecord, StoreError, UpgradeHalt, WipeReason,
@@ -14,7 +13,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -612,55 +610,13 @@ pub(crate) fn atomic_write_private_file(target: &Path, content: &[u8]) -> PortRe
         .parent()
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing parent dir"))?;
     ensure_private_dir(dir)?;
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "invalid filename"))?;
-    let rand_suffix = hex::encode(&random_32()?[..8]);
-    let temp = dir.join(format!(".{name}.tmp-{rand_suffix}"));
-
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        fs::remove_file(&temp).log_trace_if_err("e2ee_machine_controller.remove_tmp");
-        return Err(map_io_err(err));
-    }
     if let Ok(meta) = fs::symlink_metadata(target)
         && meta.file_type().is_symlink()
     {
-        fs::remove_file(&temp).log_trace_if_err("e2ee_machine_controller.remove_tmp_symlink");
         return Err(PortError::new(
             PortErrorKind::Conflict,
             format!("refusing symlink target {}", target.display()),
         ));
     }
-    if let Err(err) = fs::rename(&temp, target) {
-        fs::remove_file(&temp).log_trace_if_err("e2ee_machine_controller.remove_tmp_rename");
-        return Err(map_io_err(err));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(d) = fs::File::open(dir) {
-            d.sync_all()
-                .log_trace_if_err("e2ee_machine_controller.sync_parent_dir");
-        }
-    }
-    Ok(())
+    lody_core::fs_util::write_atomic_0600(target, content).map_err(map_io_err)
 }

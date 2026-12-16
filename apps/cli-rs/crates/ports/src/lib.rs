@@ -31,13 +31,12 @@ pub use attachments::{
     SessionAttachmentPort, UploadedSessionFile, UploadedSessionImage,
 };
 pub use backend::{
-    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobTransferPort,
-    BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, CloudScheduleAlarmDeleteRequest,
-    CloudScheduleAlarmDeleteResult, CloudScheduleAlarmUpsertRequest,
-    CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, E2eeControlPort,
-    EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
-    MachineAccessDecision, NegotiatedUploadPlan, PullRequestAssociation, ScmProviderKind,
-    ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
+    CANONICAL_LODY_CLOUD_ORIGIN, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
+    CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
+    ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus, IceServerConfig,
+    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, PullRequestAssociation,
+    ScmProviderKind, ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
     WellKnownDiscoveryDocument, derive_recovery_service_locator,
 };
 pub use code_collab::{
