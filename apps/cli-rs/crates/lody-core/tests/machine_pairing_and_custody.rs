@@ -857,6 +857,104 @@ impl OsKeyringDriver for MockOsKeyringDriver {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn e2ee_macos_keychain_reopens_and_fails_closed_after_entry_loss() {
+    use std::process::{Command, Stdio};
+
+    struct Keychain(PathBuf);
+
+    impl Drop for Keychain {
+        fn drop(&mut self) {
+            let deleted = Command::new("/usr/bin/security")
+                .arg("delete-keychain")
+                .arg(&self.0)
+                .stdin(Stdio::null())
+                .output();
+            if !deleted.is_ok_and(|out| out.status.success()) && !std::thread::panicking() {
+                panic!("could not delete temporary keychain");
+            }
+        }
+    }
+
+    let temp = TestTempDir::new("keychain");
+    let path = temp.path().join("isolated machine.keychain");
+    let driver = Arc::new(SubprocessOsKeyringDriver::with_keychain(&path).unwrap());
+    let created = Command::new("/usr/bin/security")
+        .args(["create-keychain", "-p", "synthetic-test-only"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run security create-keychain");
+    assert!(
+        created.status.success(),
+        "create isolated keychain: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let _keychain = Keychain(path);
+
+    let directory = temp.path().join("custody");
+    let open = || {
+        MachineCustody::new(MachineCustodyConfig {
+            directory: directory.clone(),
+            require_os_protection: false,
+            remember_keyring: false,
+            driver: driver.clone(),
+        })
+    };
+    let aad = b"server|group|device";
+    let key = [0x5a; 32];
+    let wrapped = temp.path().join("wrapped");
+    {
+        let custody = open();
+        let blob = block_on_ready(custody.wrap_kek("key", aad, &key)).expect("wrap");
+        assert_eq!(
+            custody.cached_protection(),
+            Some(CustodyProtection::OsKeystore)
+        );
+        fs::write(&wrapped, blob.ciphertext).expect("persist wrapped bytes");
+    }
+    let blob = WrappedKekBlob {
+        provider_id: MACHINE_CUSTODY_PROVIDER_ID.into(),
+        ciphertext: fs::read(wrapped).unwrap(),
+    };
+    let account = hex::encode(Sha256::digest(directory.as_os_str().as_encoded_bytes()));
+    // A duplicate add must leave the original wrapping key usable.
+    assert!(
+        block_on_ready(driver.set_password(MACHINE_KEYRING_SERVICE, &account, &"00".repeat(32)))
+            .is_err()
+    );
+    {
+        let reopened = open();
+        let restored = block_on_ready(reopened.unwrap_kek("key", aad, &blob)).expect("cold unwrap");
+        assert_eq!(*restored, key);
+        assert_eq!(
+            reopened.cached_protection(),
+            Some(CustodyProtection::OsKeystore)
+        );
+    }
+
+    let master = fs::read(directory.join("kek.safe-storage")).unwrap();
+    block_on_ready(driver.delete_password(MACHINE_KEYRING_SERVICE, &account)).unwrap();
+    assert!(matches!(
+        block_on_ready(open().unwrap_kek("key", aad, &blob)),
+        Err(MachineKekCustodyError::IdentityLost(_))
+    ));
+    assert!(
+        block_on_ready(driver.get_password(MACHINE_KEYRING_SERVICE, &account))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fs::read(directory.join("protection")).unwrap(),
+        b"os-keystore"
+    );
+    assert_eq!(
+        fs::read(directory.join("kek.safe-storage")).unwrap(),
+        master
+    );
+}
+
 #[test]
 fn machine_custody_lazy_init_permanent_os_protection_no_silent_downgrade_and_wrap_unwrap() {
     let temp = TestTempDir::new("custody-os");

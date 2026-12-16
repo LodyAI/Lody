@@ -879,13 +879,20 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
         )
     }
 
-    fn pair_remote_machine_offer(
-        &self,
-        offer_token: &str,
-        _json_output: bool,
-    ) -> PortResult<Value> {
-        let controller = Arc::clone(&self.controller);
-        block_on_controller_fut(async move { controller.pair_remote_offer(offer_token).await })
+    fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
+        block_on_controller_fut(self.controller.pair_remote_offer_with_progress(
+            offer_token,
+            |progress| {
+                lody_entry::PairArgs::write_confirmation(
+                    std::io::stderr().lock(),
+                    json_output,
+                    progress.workspace_id,
+                    progress.machine_id,
+                    progress.protection,
+                    progress.confirmation_summary,
+                )
+            },
+        ))
     }
 
     fn e2ee_doctor_summary(&self) -> Value {
