@@ -768,7 +768,7 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
     expect(
       resolveCloudMachineDisplayState({
         cloudMachine: { lifecycleState: 'ready', powerState: 'asleep' },
-        isRealOnline: true,
+        isRealOnline: false,
         isWaking: true,
       })
     ).toBe('waking');
@@ -807,6 +807,32 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
         isWaking: false,
       })
     ).toBe('awake');
+  });
+
+  it('shows a machine whose daemon heartbeat is live as awake even when a wake is still recorded', () => {
+    // The backend may leave `powerState: 'waking'` behind when Tonbo finishes waking
+    // after its bounded wait; a live daemon heartbeat is stronger evidence.
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: true,
+        isWaking: false,
+      })
+    ).toBe('awake');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: true,
+        isWaking: true,
+      })
+    ).toBe('awake');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: false,
+        isWaking: false,
+      })
+    ).toBe('waking');
   });
 
   it('allows ready hosted cloud machines for schedules in standard workspaces only', () => {

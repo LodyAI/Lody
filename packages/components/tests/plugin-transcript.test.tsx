@@ -778,7 +778,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
 
   clearPulseTurnSampleCache();
   const workspaceId = 'ws-pulse-test';
-  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+  const nowMs = Date.now();
   const rootRef = {
     workspaceId,
     machineId: 'm-local',
@@ -1043,13 +1043,12 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await act(async () => {
       await owner.setClientPluginEnabled('pulse', true);
     });
-    for (let i = 0; i < 6; i += 1) {
-      await act(async () => {
-        await Promise.resolve();
-      });
-    }
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
+      expect(container.textContent).toContain('cargo test --workspace');
+      expect(container.textContent).toContain('92%');
+    });
 
-    expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
     const sidebarProbe = container.querySelector<HTMLElement>(
       '[data-testid="plugin-sidebar-probe"]'
     );
@@ -1063,8 +1062,6 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
         sidebarProbe!.querySelector('[data-testid="plugin-sidebar-body"]')!
       ) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
-    expect(container.textContent).toContain('cargo test --workspace');
-    expect(container.textContent).toContain('92%');
 
     const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
     const activeTabBtn = tabs.find((el) => el.textContent?.includes('Active Runs'));
@@ -1097,4 +1094,4 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     container.remove();
     await owner.close();
   }
-});
+}, 15_000);

@@ -8,21 +8,21 @@
 
 声明的 `config` 以设置行呈现：`settings-fields.tsx` 用 `@lody/ui` 控件在设置页的 `CompactSection`/`CompactRow` 语法中绘制每个字段，自定义页面同样如此。扩展页面因此不会成为一套由裸标签和浏览器原生控件组成的第二设计语言。
 
-打开开发者模式及 **Beta → 内部扩展** 后，在 **设置 → 插件 → Aqua** 点选 **Aqua Classic**。这是当前窗口的浅色预览，不会覆盖已保存的外观；再次点选、切回内置外观或关闭工作区都会还原。`themes[].styles` 声明仅在选中该主题时加载的静态 CSS 资源；顶层 `styles` 的生命周期则与扩展注册一致。[Aqua 材质](builtins/aqua/aqua.css) 移植自 [Igor Duca 的 Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df)，保留其 [MIT 许可证](builtins/aqua/LICENSE)；选择为何只留在当前窗口，见[主题样式决定](../../../../.agents/notes/implemented/feature/2026-12-25-extension-theme-styles.zh.md)。
+打开开发者模式及 **Beta → 内部扩展** 后，在 **设置 → 插件 → Aqua** 点选 **Aqua Classic**。这是当前窗口的浅色预览，不会覆盖已保存的外观；再次点选、切回内置外观或关闭工作区都会还原。主题通过 `tokens.paint` 声明材质，宿主把它写到文档规定的 `--lody-paint-*` 根变量，组件 token 组据此读取，因此主题不会选中宿主 DOM，新组件也会自动继承材质。顶层 `styles` 仍只服务扩展自有标记，不用于主题。[Aqua 材质](builtins/aqua/index.ts) 移植自 [Igor Duca 的 Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df)，保留其 [MIT 许可证](builtins/aqua/LICENSE)；材质契约与选择为何只留在当前窗口，见[主题材质决定](../../../../.agents/notes/implemented/feature/2026-12-15-theme-paint-tokens.zh.md)。
 
 ## 模块地图
 
-| 模块 | 职责 |
-| --- | --- |
-| `builtins/` | 编译进产品的客户端定义 |
-| `catalog-subscriber.tsx` | 工作区读取、机器 catalog 轮询与 workflow catalog 发布 |
-| `workspace-catalog.ts` | 授权机器元数据及控制、查询接口，不传输可执行代码 |
-| `client-host-provider.tsx` | 工作区准入、catalog 协调与独立清理 |
-| `client-host.ts` | 静态注册、查询失效、中止与可重试清理 |
-| `workspace-plugin-registry.ts` / `surface-factory.tsx` | 查询、命令、配置与界面扩展绑定 |
-| `workspace-client.ts` / `workspace-resources.ts` | 可见工作区投影与授权资源读取 |
-| `shell-surfaces.tsx` / `plugin-route.tsx` | 侧栏、screen、项目页、设置和 Session 面板 |
-| `../components/settings/plugin-inspector.tsx` | 内部扩展控制、生命周期与隔离诊断及工作流分享入口 |
+| 模块                                                   | 职责                                                  |
+| ------------------------------------------------------ | ----------------------------------------------------- |
+| `builtins/`                                            | 编译进产品的客户端定义                                |
+| `catalog-subscriber.tsx`                               | 工作区读取、机器 catalog 轮询与 workflow catalog 发布 |
+| `workspace-catalog.ts`                                 | 授权机器元数据及控制、查询接口，不传输可执行代码      |
+| `client-host-provider.tsx`                             | 工作区准入、catalog 协调与独立清理                    |
+| `client-host.ts`                                       | 静态注册、查询失效、中止与可重试清理                  |
+| `workspace-plugin-registry.ts` / `surface-factory.tsx` | 查询、命令、配置与界面扩展绑定                        |
+| `workspace-client.ts` / `workspace-resources.ts`       | 可见工作区投影与授权资源读取                          |
+| `shell-surfaces.tsx` / `plugin-route.tsx`              | 侧栏、screen、项目页、设置和 Session 面板             |
+| `../components/settings/plugin-inspector.tsx`          | 内部扩展控制、生命周期与隔离诊断及工作流分享入口      |
 
 ## 生命周期与调用
 

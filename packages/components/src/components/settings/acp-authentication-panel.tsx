@@ -840,9 +840,7 @@ export function AcpAuthenticationPanel({
     active.cancel();
   };
 
-  const acceptAuthorizationConsent = async (options: {
-    copyOnly: boolean;
-  }): Promise<void> => {
+  const acceptAuthorizationConsent = async (options: { copyOnly: boolean }): Promise<void> => {
     const active = activeAuthenticationRef.current;
     if (!authorization) return;
     if (!options.copyOnly && !active) return;
@@ -859,9 +857,9 @@ export function AcpAuthenticationPanel({
     const interactionId = authorization.interactionId;
     const needsConsent = Boolean(
       active &&
-        authorization.requiresAuthorizationConsent &&
-        interactionId &&
-        interactionIdRef.current === interactionId
+      authorization.requiresAuthorizationConsent &&
+      interactionId &&
+      interactionIdRef.current === interactionId
     );
 
     // Trigger popup/clipboard synchronously inside the user-gesture turn before any await.
@@ -1153,7 +1151,7 @@ export function AcpAuthenticationPanel({
         <p {...stylex.props(styles.hint)}>
           {t(
             'agents.authentication.remoteSorbetHelp',
-            'This Lody Agent runs on a remote machine. If offered, choose device sign-in or a method that lets you copy a code or return URL into Lody. A localhost callback points to the remote machine, not this device; it will not complete in your local browser. Radius supports device sign-in or a callback on the remote machine.'
+            'This Lody Agent runs on a remote machine. If offered, choose device sign-in or a method that lets you copy a code or return URL into Lody. A localhost callback points to the remote machine, not this device; it will not complete in your local browser.'
           )}
         </p>
       ) : null}
@@ -1422,11 +1420,11 @@ export function AcpAuthenticationAuthorizationView({
               {authorization.message ??
                 (isManualReturn
                   ? manualReturnInstructions
-                  : isolatedBrowserHint ??
+                  : (isolatedBrowserHint ??
                     t(
                       'agents.authentication.browserOpened',
                       'Complete authorization in the browser window, then return to Lody.'
-                    ))}
+                    )))}
             </p>
           ) : null}
         </div>
