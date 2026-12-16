@@ -1,3 +1,6 @@
+import { ConvexHttpClient } from 'convex/browser';
+import { getFunctionName } from 'convex/server';
+import { loadEnv } from '@/utils/const';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import {
   runWithDaemonWorkspace,
@@ -34,7 +37,9 @@ import {
   workspaceFlockKeys,
   ACP_CAPABILITY_CACHE_VERSION,
   getBuiltinRuntimeOverrideSourceVersionSuffix,
+  getMachineRoomId,
   getSessionRoomId,
+  writeAgentConfigToFlock,
   isLoroRepoDocDeleted,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
@@ -48,7 +53,8 @@ import {
 } from '@lody/shared';
 import { createLocalProjectBranchSelector } from '@lody/shared/node/local-project';
 
-import type { MachineAccessCheckResult } from '@/lib/workspace';
+import { ensureCloudMachineAwakeForCliToken, type MachineAccessCheckResult } from '@/lib/workspace';
+import * as workspaceApi from '@/lib/workspace';
 import {
   type MachineAccessReaders,
   MachineFlockReadUnavailableError,
@@ -74,8 +80,10 @@ import {
   resolveSessionRequester,
   sendSessionChatResult,
   ensureTargetMachineNotOffline,
+  type CloudMachineWakeMemo,
   MachineOfflineError,
   readSessionLiveStatusesMany,
+  validateSessionCreateOptions,
   resolveSessionCommandRequesterUserId,
   resolveTurnDispatchConfigFromInputConfig,
   resolveTurnDispatchDefaultsFromHistory,
@@ -2294,6 +2302,445 @@ describe('target Machine availability from presence', () => {
       activity: { currentAction: 'shell: flock heavy.lock', queuedInputs: 2 },
     });
     expect(requests[1]).toMatchObject({ includeActivity: true });
+  });
+});
+
+describe('Cloud Machine automatic wake RPC and liveness admission', () => {
+  const originalAuthUrl = process.env.LODY_AUTH_URL;
+  const originalAgentSessionId = process.env.LODY_AGENT_SESSION_ID;
+  const auth = {
+    machineId: 'caller-machine' as MachineId,
+    userId: 'user-1',
+    token: 'cli-token',
+    userName: 'User',
+    userEmail: 'user@example.test',
+    machineName: 'Caller',
+  };
+  const workspaceId = 'workspace-1' as WorkspaceId;
+  const machineId = 'target-cloud-machine' as MachineId;
+
+  const setAuthUrl = (url: string | undefined) => {
+    if (url === undefined) delete process.env.LODY_AUTH_URL;
+    else process.env.LODY_AUTH_URL = url;
+    loadEnv();
+  };
+
+  const makeManager = (
+    online: MachineId[] | null,
+    machineMeta?: Partial<MachineMeta>,
+    synced = online !== null
+  ) => ({
+    getMachinePresenceView: async () => ({ online: new Set(online ?? []), synced }),
+    repo: {
+      getDocMeta: async (roomId: string) =>
+        roomId === getMachineRoomId(machineId) && machineMeta
+          ? { meta: { id: machineId, name: 'Target', ...machineMeta } }
+          : undefined,
+    } as never,
+  });
+
+  afterEach(() => {
+    setAuthUrl(originalAuthUrl);
+    if (originalAgentSessionId === undefined) delete process.env.LODY_AGENT_SESSION_ID;
+    else process.env.LODY_AGENT_SESSION_ID = originalAgentSessionId;
+    vi.restoreAllMocks();
+  });
+
+  it('calls cloudMachines:ensureAwakeForCli with frozen wire contract and falls back on missing function', async () => {
+    setAuthUrl('https://convex.example.test');
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const mutationSpy = vi
+      .spyOn(ConvexHttpClient.prototype, 'mutation')
+      .mockImplementation(async (ref, args) => {
+        calls.push({ name: getFunctionName(ref), args: args as Record<string, unknown> });
+        return {
+          kind: 'cloud_machine',
+          wakeable: true,
+          wakeScheduled: true,
+          lifecycleState: 'ready',
+          powerState: 'waking',
+        };
+      });
+
+    await expect(
+      ensureCloudMachineAwakeForCliToken({
+        cliToken: 'lody_svc_123',
+        workspaceId,
+        lodyMachineId: machineId,
+        callerObservedOffline: true,
+      })
+    ).resolves.toEqual({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    expect(calls[0]).toEqual({
+      name: 'cloudMachines:ensureAwakeForCli',
+      args: {
+        cliToken: 'lody_svc_123',
+        workspaceId,
+        lodyMachineId: machineId,
+        callerObservedOffline: true,
+      },
+    });
+    expect(Object.keys(calls[0]!.args)).not.toContain('requesterUserId');
+    expect(Object.keys(calls[0]!.args)).not.toContain('localProjectId');
+
+    mutationSpy.mockImplementationOnce(async (ref, args) => {
+      calls.push({ name: getFunctionName(ref), args: args as Record<string, unknown> });
+      return { kind: 'not_cloud_machine', wakeScheduled: false };
+    });
+    await expect(
+      ensureCloudMachineAwakeForCliToken({
+        cliToken: 'cli-token',
+        workspaceId,
+        lodyMachineId: machineId,
+        requesterUserId: 'req-1',
+        localProjectId: 'proj-1',
+        callerObservedOffline: false,
+      })
+    ).resolves.toEqual({ kind: 'not_cloud_machine', wakeScheduled: false });
+    expect(calls[1]?.args).toEqual({
+      cliToken: 'cli-token',
+      workspaceId,
+      lodyMachineId: machineId,
+      requesterUserId: 'req-1',
+      localProjectId: 'proj-1',
+      callerObservedOffline: false,
+    });
+
+    mutationSpy.mockRejectedValueOnce(
+      new Error("Could not find public function for 'cloudMachines:ensureAwakeForCli'.")
+    );
+    await expect(
+      ensureCloudMachineAwakeForCliToken({
+        cliToken: 'cli-token',
+        workspaceId,
+        lodyMachineId: machineId,
+      })
+    ).resolves.toBeNull();
+  });
+
+  it('wakes sleeping Cloud Machines, probes undefined hostType, and leaves personal offline machines blocked', async () => {
+    setAuthUrl('https://convex.example.test');
+    const wakeSpy = vi.spyOn(workspaceApi, 'ensureCloudMachineAwakeForCliToken').mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'asleep',
+    });
+
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1', localProjectId: 'proj-1' },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledWith({
+      cliToken: 'cli-token',
+      workspaceId,
+      lodyMachineId: machineId,
+      requesterUserId: 'req-1',
+      localProjectId: 'proj-1',
+      callerObservedOffline: true,
+    });
+
+    wakeSpy.mockClear();
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], {}),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+    for (const fallback of [
+      { kind: 'not_cloud_machine', wakeScheduled: false } as const,
+      {
+        kind: 'cloud_machine',
+        wakeable: false,
+        wakeScheduled: false,
+        lifecycleState: 'error',
+        powerState: 'asleep',
+      } as const,
+      null,
+    ]) {
+      wakeSpy.mockResolvedValueOnce(fallback);
+      await expect(
+        ensureTargetMachineNotOffline({
+          auth,
+          workspaceId,
+          machineId,
+          manager: makeManager([], {}),
+          wakeCloudMachine: { requesterUserId: 'req-1' },
+        })
+      ).rejects.toBeInstanceOf(MachineOfflineError);
+    }
+
+    wakeSpy.mockClear();
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'user' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).rejects.toBeInstanceOf(MachineOfflineError);
+    expect(wakeSpy).not.toHaveBeenCalled();
+
+    await expect(
+      readSessionLiveStatusesMany({
+        auth,
+        workspaceId,
+        sessions: [{ id: 'sess-1' as SessionId, machineId }],
+        manager: makeManager([], { hostType: 'cloud' }),
+      })
+    ).resolves.toBeInstanceOf(Map);
+    expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  it('guards 90s stale presence for online/unknown Cloud Machines and propagates wake error boundaries', async () => {
+    setAuthUrl('https://convex.example.test');
+    const wakeSpy = vi.spyOn(workspaceApi, 'ensureCloudMachineAwakeForCliToken').mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: false,
+      lifecycleState: 'ready',
+      powerState: 'awake',
+    });
+
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([machineId], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).resolves.toBe('online');
+    expect(wakeSpy).toHaveBeenLastCalledWith({
+      cliToken: 'cli-token',
+      workspaceId,
+      lodyMachineId: machineId,
+      requesterUserId: 'req-1',
+      callerObservedOffline: false,
+    });
+
+    wakeSpy.mockRejectedValueOnce(new Error('transient convex timeout'));
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager(null, { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).resolves.toBe('unknown');
+
+    wakeSpy.mockRejectedValueOnce(new Error('Convex timeout'));
+    const transientErr = await ensureTargetMachineNotOffline({
+      auth,
+      workspaceId,
+      machineId,
+      manager: makeManager([], { hostType: 'cloud' }),
+      wakeCloudMachine: { requesterUserId: 'req-1' },
+    }).catch((err: unknown) => err);
+    expect(transientErr).toBeInstanceOf(MachineOfflineError);
+    expect((transientErr as MachineOfflineError).toLodyError()).toEqual({
+      code: 'MACHINE_OFFLINE',
+      message: `Target Machine is offline: ${machineId} (Cloud Machine wake failed: Convex timeout)`,
+      retryable: true,
+    });
+
+    wakeSpy.mockRejectedValueOnce(new Error('not_authorized: member lacks machine access'));
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).rejects.toThrow('not_authorized');
+
+    wakeSpy.mockClear();
+    wakeSpy.mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    const memo: CloudMachineWakeMemo = new Map();
+    await Promise.all([
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1', memo },
+      }),
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1', memo },
+      }),
+    ]);
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+    wakeSpy.mockClear();
+    const isolatedMemo: CloudMachineWakeMemo = new Map();
+    wakeSpy.mockImplementation(async (input) => {
+      if (input.localProjectId === 'proj-denied') {
+        throw new Error('not_authorized: project not shared');
+      }
+      return {
+        kind: 'cloud_machine',
+        wakeable: true,
+        wakeScheduled: true,
+        lifecycleState: 'ready',
+        powerState: 'waking',
+      };
+    });
+    const [deniedOutcome, allowedOutcome] = await Promise.allSettled([
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-denied',
+          memo: isolatedMemo,
+        },
+      }),
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-allowed',
+          memo: isolatedMemo,
+        },
+      }),
+    ]);
+    expect(deniedOutcome.status).toBe('rejected');
+    expect((deniedOutcome as PromiseRejectedResult).reason).toMatchObject({
+      message: expect.stringContaining('not_authorized'),
+    });
+    expect(allowedOutcome).toEqual({ status: 'fulfilled', value: 'unknown' });
+    expect(wakeSpy).toHaveBeenCalledTimes(2);
+
+    wakeSpy.mockResolvedValueOnce({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-denied',
+          memo: isolatedMemo,
+        },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('skips duplicate availability wake during validateSessionCreateOptions when cloudMachineWakeSatisfied is set', async () => {
+    setAuthUrl('https://convex.example.test');
+    delete process.env.LODY_AGENT_SESSION_ID;
+    const wakeSpy = vi.spyOn(workspaceApi, 'ensureCloudMachineAwakeForCliToken').mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'asleep',
+    });
+    const repo = await LoroRepo.create({});
+    try {
+      const workspace = { id: workspaceId, name: 'Workspace', slug: 'ws', role: 'owner' };
+      const manager = {
+        repo,
+        isEncryptedWorkspace: () => false,
+        getMachinePresenceView: async () => ({ online: new Set<MachineId>(), synced: true }),
+        syncFlockDocOrThrow: async () => {},
+        syncMetaOrThrow: async () => {},
+        hasWorkspaceCatalogReader: () => false,
+        hasPersistedCatalogRemoteState: () => true,
+      } as never;
+      await repo.upsertDocMeta(getMachineRoomId(machineId), {
+        id: machineId,
+        name: 'Cloud',
+        ownerUserId: auth.userId,
+        hostType: 'cloud',
+      });
+      const machineFlock = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+      expect(
+        writeAgentConfigToFlock(machineFlock.flock, {
+          id: 'agent-1' as AgentConfigMeta['id'],
+          machineId,
+          name: 'Agent',
+          cliType: 'custom',
+          agentType: 'claude',
+          env: {},
+        })
+      ).toBe(true);
+      vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
+        allowed: true,
+        requesterUserId: auth.userId,
+      });
+
+      await validateSessionCreateOptions({
+        auth,
+        workspace,
+        manager,
+        options: {
+          machine: machineId,
+          agentConfig: 'agent-1',
+          mcpServerIds: '',
+          cloudMachineWakeSatisfied: true,
+        },
+        dispatchConfig: { inheritSessionDefaults: false, mcpServerIds: [] },
+      });
+      expect(wakeSpy).not.toHaveBeenCalled();
+
+      await validateSessionCreateOptions({
+        auth,
+        workspace,
+        manager,
+        options: {
+          machine: machineId,
+          agentConfig: 'agent-1',
+          mcpServerIds: '',
+        },
+        dispatchConfig: { inheritSessionDefaults: false, mcpServerIds: [] },
+      });
+      expect(wakeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await repo.destroy();
+    }
   });
 });
 
