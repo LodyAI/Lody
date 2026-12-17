@@ -1703,6 +1703,11 @@ fn read_local_machine_data_plane_config(
 
     crate::data_plane::LocalMachineDataPlaneConfig {
         registration: LocalMachineRegistration {
+            host_type: if lody_env::is_managed_cloud_host() {
+                lody_ports::MachineHostType::Cloud
+            } else {
+                lody_ports::MachineHostType::User
+            },
             machine_id: machine_id.to_string(),
             machine_name,
             owner_user_id,
@@ -2284,6 +2289,7 @@ async fn serve_local_daemon_inner(
     let (dp_path, dp_broadcaster) = if let Some(sync_port) = data_plane {
         let initial_workspaces: Vec<String> =
             local_machine_cfg.workspace_owners.keys().cloned().collect();
+        let host_type = local_machine_cfg.registration.host_type;
         let effective_machine_name = local_machine_cfg.registration.machine_name.clone();
         let sync_port_for_push_sink = Arc::clone(&sync_port);
         let sync_port_for_remote = Arc::clone(&sync_port);
@@ -2323,6 +2329,7 @@ async fn serve_local_daemon_inner(
                 let preview_owner = boot.user_id.clone();
                 let controls = Arc::downgrade(&service);
                 let ctx = RemoteSyncContext {
+                    host_type,
                     session_control: Some(Arc::new(move |ws, user, method, params| {
                         let caller = VerifiedPrincipal::ConnectedMember {
                             profile_id: lody_app::ProfileId("cloud".into()),

@@ -893,8 +893,19 @@ pub struct DataPlaneSyncResult {
     pub payload: Option<DataPlaneDelta>,
 }
 
+/// Deployment type published in machine metadata. It does not confer permissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MachineHostType {
+    #[default]
+    User,
+    Cloud,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalMachineRegistration {
+    #[serde(default)]
+    pub host_type: MachineHostType,
     pub machine_id: String,
     pub machine_name: String,
     pub owner_user_id: String,
@@ -2104,6 +2115,7 @@ pub type SessionControl =
     Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
 
 pub struct RemoteSyncContext {
+    pub host_type: MachineHostType,
     pub session_control: Option<SessionControl>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,

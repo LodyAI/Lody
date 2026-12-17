@@ -1200,6 +1200,7 @@ async fn setup_remote_env_with_backend(
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: caller_mid.0.clone(),
                 machine_name: "Caller Machine".to_string(),
                 owner_user_id: "user-1".to_string(),
@@ -1228,6 +1229,7 @@ async fn setup_remote_env_with_backend(
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: remote_mid.0.clone(),
                 machine_name: "Remote Executor".to_string(),
                 owner_user_id: "user-1".to_string(),
@@ -3531,6 +3533,7 @@ async fn remote_roost_create_and_chat_dispatch_sync_watch_and_reconcile() {
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: "machine-legacy".to_string(),
                 machine_name: "Legacy Machine".to_string(),
                 owner_user_id: "user-1".to_string(),

@@ -1092,6 +1092,7 @@ mod tests {
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
             ctx: RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
                 session_control: None,
                 preview_control: Some(Arc::new(|ws, method, params| {
                     Ok(json!({

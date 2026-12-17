@@ -59,6 +59,7 @@ pub mod keys {
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
+    pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
@@ -890,6 +891,15 @@ impl TonboHoldEnv {
     }
 }
 
+/// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
+pub fn is_managed_cloud_host() -> bool {
+    managed_cloud_host(std::env::var(keys::LODY_MACHINE_HOST_TYPE).ok().as_deref())
+}
+
+fn managed_cloud_host(raw: Option<&str>) -> bool {
+    raw.map(str::trim) == Some("cloud")
+}
+
 /// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
 pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
@@ -934,6 +944,14 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_cloud_host_requires_explicit_ts_compatible_opt_in() {
+        assert!(managed_cloud_host(Some(" cloud ")));
+        for raw in [None, Some(""), Some("user"), Some("Cloud"), Some("1")] {
+            assert!(!managed_cloud_host(raw));
+        }
+    }
 
     #[test]
     fn managed_git_auth_is_transient_and_exactly_repo_scoped() {

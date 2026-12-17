@@ -1043,7 +1043,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let mut fields: Vec<(&str, Value)> = vec![
             ("id", json!(registration.machine_id)),
             ("ownerUserId", json!(registration.owner_user_id)),
-            ("hostType", json!("user")),
+            ("hostType", json!(registration.host_type)),
             ("cliVersion", json!(registration.cli_version)),
             ("os", json!(registration.os)),
             ("sessions", existing_sessions),

@@ -214,6 +214,7 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
     hub.register_local_machine(
         &ws,
         &LocalMachineRegistration {
+            host_type: lody_ports::MachineHostType::User,
             machine_id: mid.0.clone(),
             machine_name: "Test Machine".to_string(),
             owner_user_id: "u_alice".to_string(),

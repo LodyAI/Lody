@@ -983,6 +983,7 @@ fn seed_hub_fixtures(hub: &Arc<LoroEngineHub>, ws: &WorkspaceId, owner_uid: &str
         hub.register_local_machine(
             ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: mid_str.to_string(),
                 machine_name: mid_str.to_string(),
                 owner_user_id: owner_uid.to_string(),

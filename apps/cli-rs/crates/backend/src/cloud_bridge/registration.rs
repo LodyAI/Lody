@@ -568,6 +568,7 @@ impl CloudCoordinator {
             .cloned()
             .flatten();
         let reg = LocalMachineRegistration {
+            host_type: self.ctx.host_type,
             machine_id: self.ctx.machine_id.clone(),
             machine_name: preserved_remote_name
                 .unwrap_or_else(|| self.ctx.default_machine_name.clone()),

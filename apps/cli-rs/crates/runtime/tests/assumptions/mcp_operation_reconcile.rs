@@ -1941,6 +1941,7 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: caller_mid.0.clone(),
                 machine_name: "Caller".to_string(),
                 owner_user_id: "user-1".to_string(),
@@ -1953,6 +1954,7 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: remote_mid.0.clone(),
                 machine_name: "Remote".to_string(),
                 owner_user_id: "user-1".to_string(),
@@ -2442,6 +2444,7 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
     hub.register_local_machine(
         &ws,
         &LocalMachineRegistration {
+            host_type: lody_ports::MachineHostType::User,
             machine_id: mid.0.clone(),
             machine_name: "Caller".to_string(),
             owner_user_id: "user-1".to_string(),
@@ -3180,6 +3183,7 @@ async fn mcp_create_and_chat_in_lock_reload_rejects_error_and_missing_without_us
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: caller_mid.0.clone(),
                 machine_name: "Caller".to_string(),
                 owner_user_id: "user-1".to_string(),
@@ -3192,6 +3196,7 @@ async fn mcp_create_and_chat_in_lock_reload_rejects_error_and_missing_without_us
         .register_local_machine(
             &ws,
             &LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::User,
                 machine_id: remote_mid.0.clone(),
                 machine_name: "Remote".to_string(),
                 owner_user_id: "user-1".to_string(),

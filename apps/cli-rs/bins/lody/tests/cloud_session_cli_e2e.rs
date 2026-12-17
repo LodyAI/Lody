@@ -679,3 +679,79 @@ fn fresh_shell_real_binary_session_cli_works_against_fake_ordinary_cloud_daemon(
 
     server_handle.abort();
 }
+
+#[test]
+fn connected_daemon_records_managed_host_type_and_clears_it_on_ordinary_restart() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_lody"));
+    let sandbox = TempDirGuard::new("machine-host-type");
+    let home = sandbox.path.join("home");
+    let data = sandbox.path.join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let (origin, _rt, server) = spawn_fake_cloud();
+    let (out, _) = run_fresh_cli_json(
+        bin,
+        &home,
+        &data,
+        &origin,
+        &["machine", "restore-id", MACHINE_ID, "--json"],
+    );
+    assert!(out.status.success());
+    std::fs::write(
+        data.join("credentials.json"),
+        json!({
+            "token": EXPECTED_CLI_TOKEN, "user": {"id": EXPECTED_USER_ID}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (setting, expected) in [(Some(" cloud "), "cloud"), (None, "user")] {
+        let mut cmd = fresh_cloud_cli_cmd(bin, &home, &data, &origin);
+        if let Some(value) = setting {
+            cmd.env(lody_env::keys::LODY_MACHINE_HOST_TYPE, value);
+        }
+        let child = cmd
+            .args(["daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let guard = DaemonChildGuard {
+            child,
+            data_dir: data.clone(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, status) = run_fresh_cli_json(bin, &home, &data, &origin, &["status", "--json"]);
+            if status
+                .as_ref()
+                .and_then(|v| v.pointer("/cloud/workspaces"))
+                .and_then(Value::as_array)
+                .is_some_and(|rooms| {
+                    rooms
+                        .iter()
+                        .any(|w| w["workspaceId"] == CLOUD_WS_ALPHA && w["online"] == true)
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {expected} host registration"
+            );
+        }
+        drop(guard);
+        let hub = LoroEngineHub::open_dir(&data, MachineId(MACHINE_ID.to_string())).unwrap();
+        let host_type = hub
+            .flock_get_value(
+                &WorkspaceId(CLOUD_WS_ALPHA.to_string()),
+                &DataPlaneRoom::Meta,
+                &["m", &format!("machine-{MACHINE_ID}"), "hostType"],
+            )
+            .unwrap();
+        assert_eq!(host_type, Some(json!(expected)));
+    }
+    server.abort();
+}

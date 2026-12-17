@@ -2050,31 +2050,28 @@ mod managed_cloud_wake_tests {
 
         let hub = LoroEngineHub::open_dir(&data_dir, user_mid.clone()).unwrap();
         let dp: &dyn DataPlaneSyncPort = hub.as_ref();
-        for (mid, host_type, m_owner, caps) in [
+        for (mid, host_type, m_owner) in [
             (
                 &user_mid,
-                "user",
+                lody_ports::MachineHostType::User,
                 owner.to_string(),
-                json!({ "schedules": 3 }),
             ),
             (
                 &cloud_mid,
-                "cloud",
+                lody_ports::MachineHostType::Cloud,
                 format!("svc_ws_{}", ws.0),
-                json!({ "schedules": 3, "managedCloudSchedules": 1 }),
             ),
         ] {
-            let m_doc = format!("machine-{}", mid.0);
-            dp.flock_put_batch(
+            dp.register_local_machine(
                 &ws,
-                &DataPlaneRoom::Meta,
-                &[
-                    (&["e", &m_doc], &json!(true)),
-                    (&["m", &m_doc, "id"], &json!(mid.0)),
-                    (&["m", &m_doc, "ownerUserId"], &json!(m_owner)),
-                    (&["m", &m_doc, "hostType"], &json!(host_type)),
-                    (&["m", &m_doc, "protocolCapabilities"], &caps),
-                ],
+                &lody_ports::LocalMachineRegistration {
+                    host_type,
+                    machine_id: mid.0.clone(),
+                    machine_name: mid.0.clone(),
+                    owner_user_id: m_owner,
+                    cli_version: "0.121.0".to_string(),
+                    os: "linux".to_string(),
+                },
             )
             .unwrap();
         }
@@ -2456,20 +2453,16 @@ mod managed_cloud_wake_tests {
 
         let hub = LoroEngineHub::open_dir(&data_dir, cloud_mid.clone()).unwrap();
         let dp: &dyn DataPlaneSyncPort = hub.as_ref();
-        let m_doc = format!("machine-{}", cloud_mid.0);
-        dp.flock_put_batch(
+        dp.register_local_machine(
             &ws,
-            &DataPlaneRoom::Meta,
-            &[
-                (&["e", &m_doc], &json!(true)),
-                (&["m", &m_doc, "id"], &json!(cloud_mid.0)),
-                (&["m", &m_doc, "ownerUserId"], &json!(svc_uid)),
-                (&["m", &m_doc, "hostType"], &json!("cloud")),
-                (
-                    &["m", &m_doc, "protocolCapabilities"],
-                    &json!({ "schedules": 3, "managedCloudSchedules": 1 }),
-                ),
-            ],
+            &lody_ports::LocalMachineRegistration {
+                host_type: lody_ports::MachineHostType::Cloud,
+                machine_id: cloud_mid.0.clone(),
+                machine_name: cloud_mid.0.clone(),
+                owner_user_id: svc_uid.clone(),
+                cli_version: "0.121.0".to_string(),
+                os: "linux".to_string(),
+            },
         )
         .unwrap();
         seed_agent(&hub, &ws, &cloud_mid, "cfg-daemon", &acp_log);
