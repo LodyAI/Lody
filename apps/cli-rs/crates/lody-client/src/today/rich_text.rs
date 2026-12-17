@@ -759,7 +759,7 @@ where
                 Some(TodayTodoState::Todo) => "- [ ] ",
                 None => "- ",
             };
-            // Code and tables export as fences / stored GFM (contract §5), indented under the item.
+            // Code and tables export as fences / GFM (contract §5).
             let body_lines: Vec<String> = if item.block.is_some() {
                 today_node_markdown_lines(&item.text, item.block.as_ref(), None, None)
             } else {
@@ -773,11 +773,16 @@ where
                 .map(str::to_string)
                 .collect()
             };
-            let mut body_lines = body_lines.iter();
-            let first = body_lines.next().map_or("", String::as_str);
-            lines.push(format!("{indent}{prefix}{first}"));
-            for extra in body_lines {
-                lines.push(format!("{indent}  {extra}"));
+            if item.block.is_some() {
+                // A block is written alone at the node's indent (§5), no bullet.
+                lines.extend(body_lines.iter().map(|line| format!("{indent}{line}")));
+            } else {
+                let mut body_lines = body_lines.iter();
+                let first = body_lines.next().map_or("", String::as_str);
+                lines.push(format!("{indent}{prefix}{first}"));
+                for extra in body_lines {
+                    lines.push(format!("{indent}  {extra}"));
+                }
             }
             if !item.children.is_empty() {
                 walk(

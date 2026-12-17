@@ -524,11 +524,11 @@ fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
     assert_eq!(nodes[2]["text"], "step");
     // Local-only workspaces have no https address.
     assert!(nodes[0].get("webUrl").is_none());
+    // §5: a code node is its fence alone at the node's indent, no bullet.
+    let markdown = read["markdown"].as_str().unwrap();
     assert!(
-        read["markdown"]
-            .as_str()
-            .unwrap()
-            .contains("  - ```ts\n    const a = 1;\n    ```")
+        markdown.contains("- Report\n  ```ts\n  const a = 1;\n  ```\n  - step"),
+        "{markdown}"
     );
 
     let table = runtime.today_edit(

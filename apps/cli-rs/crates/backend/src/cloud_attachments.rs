@@ -112,14 +112,7 @@ impl CloudAttachmentClient {
 
     /// Builds a [`CloudAttachmentClient`] from a [`ServerProfile`] and optional bearer token.
     pub fn from_profile(profile: &ServerProfile, bearer_token: Option<String>) -> PortResult<Self> {
-        let base = profile
-            .discovery
-            .site_origin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(profile.server_origin.as_str());
-        Self::new(base, bearer_token, &profile.network)
+        Self::new(api_origin(profile), bearer_token, &profile.network)
     }
 
     /// Builds a [`CloudAttachmentClient`] from resolved environment and local credentials, if configured.
@@ -639,6 +632,18 @@ impl CloudAttachmentUploadPort for CloudAttachmentClient {
             })
         })
     }
+}
+
+/// The main API origin (`site_origin`, else the server origin) serving `/api/workspaces/…`,
+/// including every Today asset route (plaintext and encrypted chunks).
+pub(crate) fn api_origin(profile: &ServerProfile) -> &str {
+    profile
+        .discovery
+        .site_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.server_origin.as_str())
 }
 
 #[derive(Debug, Deserialize)]

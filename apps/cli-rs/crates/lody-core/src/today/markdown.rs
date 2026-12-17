@@ -537,7 +537,8 @@ pub fn parse_today_paste(input: &str) -> Vec<TodayParsedFragment> {
 }
 
 /// The Markdown body lines of one node, without its list marker (§5 export): code as a
-/// fence, tables as stored GFM, images as `![alt](url)` after the text. `image_url` maps
+/// fence (`math` as `$$`), tables as their GFM, images as `![alt](url)` after the text.
+/// Callers write a code or table node's lines at the node's indent without a bullet. `image_url` maps
 /// an image to the address written for it; without it images are omitted.
 pub fn today_node_markdown_lines(
     text: &str,
@@ -547,6 +548,11 @@ pub fn today_node_markdown_lines(
 ) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     match block {
+        Some(TodayNodeBlock::Code { lang }) if lang == "math" => {
+            lines.push("$$".to_string());
+            lines.extend(text.split('\n').map(str::to_string));
+            lines.push("$$".to_string());
+        }
         Some(TodayNodeBlock::Code { lang }) => {
             let longest = text
                 .split(|ch| ch != '`')
@@ -639,5 +645,13 @@ mod tests {
         let block = TodayNodeBlock::Code { lang: "md".into() };
         let lines = today_node_markdown_lines("a ```` b", Some(&block), None, None);
         assert_eq!(lines, vec!["`````md", "a ```` b", "`````"]);
+    }
+
+    #[test]
+    fn math_exports_as_a_dollar_block_that_parses_back_to_math() {
+        let math = parse_today_paste("$$\nE = mc^2\n$$").remove(0);
+        let lines = today_node_markdown_lines(&math.text, math.block.as_ref(), None, None);
+        assert_eq!(lines, vec!["$$", "E = mc^2", "$$"]);
+        assert_eq!(parse_today_paste(&lines.join("\n")), vec![math]);
     }
 }

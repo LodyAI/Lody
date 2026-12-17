@@ -824,8 +824,9 @@ fn node_text(node: &FlatNode, resolver: &TodayMentionResolver) -> String {
     }
 }
 
-/// Indented Markdown list (contract §5 export): code as fences, tables as stored GFM,
-/// images as `![alt](url)` with the node's https address (or `lody://` link).
+/// Indented Markdown list (contract §5 export): code as fences (`math` as `$$`) and
+/// tables as GFM, written alone at the node's indent; images as `![alt](url)` with the
+/// node's https address (or `lody://` link).
 fn render_markdown(
     nodes: &[FlatNode],
     resolver: &TodayMentionResolver,
@@ -847,6 +848,11 @@ fn render_markdown(
             node.image.as_ref(),
             Some(&url_of),
         );
+        if node.block.is_some() {
+            // A code or table node is its block alone at the node's indent (§5).
+            lines.extend(body.iter().map(|line| format!("{indent}{line}")));
+            continue;
+        }
         let mut body = body.iter();
         lines.push(format!(
             "{indent}{prefix}{}",

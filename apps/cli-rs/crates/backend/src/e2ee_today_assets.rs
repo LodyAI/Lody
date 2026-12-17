@@ -1,26 +1,13 @@
 //! Opaque encrypted Today image chunks (`.agents/docs/today-rich-nodes.md` §3):
-//! `PUT`/`GET /api/workspaces/:ws/today-assets/:assetId/chunks/:n` with the workspace
-//! encrypted-attachment grant as bearer. Encryption happens in `lody_core::today`.
+//! `PUT`/`GET /api/workspaces/:ws/today-assets/:assetId/chunks/:n` on the main API
+//! origin (the plaintext Today asset routes' origin, not the E2EE attachment service),
+//! with the workspace encrypted-attachment grant as bearer. Encryption happens in
+//! `lody_core::today`.
 
 use super::{E2eeMachineBackend, MAX_ENCRYPTED_ATTACHMENT_WIRE_CHUNK_BYTES, validate_path_segment};
 use crate::cloud_link::SecretString;
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use lody_ports::{PortError, PortErrorKind, PortResult};
-
-fn chunk_url(base_url: &str, workspace_id: &str, asset_id: &str, index: u32) -> PortResult<String> {
-    validate_path_segment(workspace_id, "workspaceId")?;
-    validate_path_segment(asset_id, "assetId")?;
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "attachment base_url must not be empty",
-        ));
-    }
-    Ok(format!(
-        "{base}/api/workspaces/{workspace_id}/today-assets/{asset_id}/chunks/{index}"
-    ))
-}
 
 fn require_token(token: &SecretString) -> PortResult<&str> {
     let tok = token.expose_secret();
@@ -34,10 +21,26 @@ fn require_token(token: &SecretString) -> PortResult<&str> {
 }
 
 impl E2eeMachineBackend {
+    /// `chunks/:n` of a Today asset on the main API origin.
+    pub fn today_asset_chunk_url(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<String> {
+        validate_path_segment(workspace_id, "workspaceId")?;
+        validate_path_segment(asset_id, "assetId")?;
+        let base = crate::cloud_attachments::api_origin(&self.profile)
+            .trim()
+            .trim_end_matches('/');
+        Ok(format!(
+            "{base}/api/workspaces/{workspace_id}/today-assets/{asset_id}/chunks/{index}"
+        ))
+    }
+
     /// Uploads one encrypted Today asset chunk (idempotent per asset and index).
     pub async fn put_today_asset_chunk(
         &self,
-        base_url: &str,
         attachment_token: &SecretString,
         workspace_id: &str,
         asset_id: &str,
@@ -51,7 +54,7 @@ impl E2eeMachineBackend {
             ));
         }
         let tok = require_token(attachment_token)?;
-        let url = chunk_url(base_url, workspace_id, asset_id, index)?;
+        let url = self.today_asset_chunk_url(workspace_id, asset_id, index)?;
         let resp = self
             .http
             .put(&url)
@@ -78,14 +81,13 @@ impl E2eeMachineBackend {
     /// Downloads one encrypted Today asset chunk, refusing bodies over one wire chunk.
     pub async fn get_today_asset_chunk(
         &self,
-        base_url: &str,
         attachment_token: &SecretString,
         workspace_id: &str,
         asset_id: &str,
         index: u32,
     ) -> PortResult<Vec<u8>> {
         let tok = require_token(attachment_token)?;
-        let url = chunk_url(base_url, workspace_id, asset_id, index)?;
+        let url = self.today_asset_chunk_url(workspace_id, asset_id, index)?;
         let mut resp = self
             .http
             .get(&url)
@@ -119,5 +121,43 @@ impl E2eeMachineBackend {
             buf.extend_from_slice(&piece);
         }
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::e2ee_machine_backend::E2eeMachineBackendConfig;
+    use lody_core::{BackendNetworkPolicy, ServerProfile};
+
+    #[test]
+    fn encrypted_chunks_go_to_the_api_origin_not_the_attachment_service() {
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-today",
+            "controlApiUrl": "https://convex.example",
+            "authIssuerUrl": "https://api.example",
+            "blobServiceUrl": "https://blob.example",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let profile = ServerProfile::from_discovery_json(
+            "https://api.example",
+            &doc,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        let backend = E2eeMachineBackend::new(E2eeMachineBackendConfig {
+            profile,
+            auth_token: None,
+            cli_token: None,
+            request_timeout: None,
+        })
+        .unwrap();
+        assert_eq!(
+            backend.today_asset_chunk_url("ws_1", "ta_x", 2).unwrap(),
+            "https://api.example/api/workspaces/ws_1/today-assets/ta_x/chunks/2"
+        );
+        assert!(backend.today_asset_chunk_url("../x", "ta_x", 0).is_err());
     }
 }
