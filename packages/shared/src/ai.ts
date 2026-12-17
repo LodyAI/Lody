@@ -1653,25 +1653,19 @@ export type SessionForkOriginMeta = {
 
 export type SessionSettledTarget = {
   sessionId: SessionId;
-  /** Snapshot title at settle time, used when live metadata is unavailable or in static shares. */
   title?: string;
-  /** Settled watermark epoch ms stamped on the target session. */
   settledAt: number;
-  /** True when the target had a locally running turn and settleOnCompletion was armed. */
   deferred?: boolean;
 };
 
 export type SessionSettledSourceSession = {
   sessionId: SessionId;
-  /** Snapshot title of the calling session that settled this conversation. */
   title?: string;
 };
 
 export type SessionSettledMeta = {
   targets: SessionSettledTarget[];
-  /** Present on a target session's own notice to identify the calling session that settled it. */
   sourceSession?: SessionSettledSourceSession;
-  /** Invoking turn id in the calling session for attribution and same-turn coalescing. */
   sourceTurnId?: string;
 };
 

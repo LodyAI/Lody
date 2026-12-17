@@ -393,7 +393,6 @@ describe('createSessionControlPlaneMirror', () => {
       },
     });
 
-    // Malformed session_settled meta (empty targets) must be rejected without corrupting history.
     expect(() =>
       reopenedMirror.setState((state) => ({
         ...state,
