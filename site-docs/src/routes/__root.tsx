@@ -54,7 +54,19 @@ function RootDocument() {
       <head>
         <HeadContent />
       </head>
-      <body className="flex min-h-screen flex-col">
+      <body
+        className="flex min-h-screen flex-col"
+        onDragStartCapture={(event) => {
+          // Firefox can start a native drag from the image or its enclosing link.
+          const target = event.target;
+          if (
+            target instanceof HTMLImageElement ||
+            (target instanceof HTMLAnchorElement && target.querySelector('img'))
+          ) {
+            event.preventDefault();
+          }
+        }}
+      >
         <SiteRootProvider>
           <Outlet />
         </SiteRootProvider>

@@ -100,8 +100,10 @@ The workflow script captures both themes by default. Append `--light` to
 refresh only light mode. The [feature stories](../../packages/components/src/stories/SiteFeaturePreviews.stories.tsx)
 show Automation, the simulator and GenUI within full desktop conversations.
 Keep the question, response and composer visible in each capture.
-The simulator viewer displays the matching native
-`handset-*.webp` fixture in place of its test clock.
+Use the Repositories story for the four sibling repos in Acme. The Mixed
+story includes an indented submodule and a local folder.
+The simulator viewer displays the matching native `handset-*.webp` fixture
+in place of its test clock. The capture script adds the iPhone frame.
 Refresh the mobile scene whenever the native screenshots change. The Today
 card uses the separate `capture-landing.mjs --notes` capture above.
 
@@ -115,8 +117,13 @@ in each capture language and theme. In GenUI, double daily requests from 20k
 to 40k, then enable caching. The monthly estimate should change from $600 to
 $1,200 and back to $600. For usage, start on All, switch to 30 days, then
 return to All. Keep total tokens and estimated USD cost visible together.
-Export silent H.264 MP4s beside the WebP posters. Verify that video downloads start only after opening the preview. Check
-panel crops and example text after story changes, especially translated catalog
+Capture pointer movement at 60 fps at the same 2× resolution as the posters.
+Repeat frames only during intentional pauses. Export silent, fast-start H.264
+MP4s beside the WebP posters. Check that each preview uses the zoom-in cursor
+and opens from anywhere on its surface. Verify that the selected
+demo plays inline only while visible and stops when the dialog opens.
+With reduced motion or data saving on, keep the poster until the visitor
+opens the player. Check panel crops and example text, especially translated catalog
 rows and scheduled tasks. Test arrow keys and Escape in the dialog and
 feature selection with JavaScript disabled.
 

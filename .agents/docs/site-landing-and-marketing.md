@@ -43,8 +43,9 @@ The mobile section continues the Windows example in a native iOS capture.
 The feature list starts with MCP integrations,
 GitHub and GitLab repositories, then team usage. GenUI comes last. Native
 radio controls switch between screenshots, diagrams and video posters even
-before hydration. Opening a preview loads the selected media in a dialog
-with keyboard navigation. Community quotes appear only for locales that
+before hydration. GenUI and team usage loop silently when selected and
+visible. Opening the dialog replaces inline playback with a full player
+with controls. Community quotes appear only for locales that
 have attributed quotes with source links in `landing.tsx`.
 The closing download links lead to platform downloads and plan comparison.
 

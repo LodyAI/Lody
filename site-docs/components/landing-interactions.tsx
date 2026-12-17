@@ -17,7 +17,6 @@ import {
   Copy,
   ChevronLeft,
   ChevronRight,
-  Maximize2,
   X,
 } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
@@ -94,6 +93,55 @@ function hasDemo(key: Tool) {
   return key === 'usage' || key === 'genui';
 }
 
+function InlineDemo({ src, poster }: { src: string; poster: string }) {
+  const player = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = player.current;
+    const { connection } = navigator as Navigator & { connection?: { saveData?: boolean } };
+    if (!video || !window.IntersectionObserver || connection?.saveData) return;
+
+    let visible = false;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => {
+      if (!visible || document.hidden || motion.matches) {
+        video.pause();
+        return;
+      }
+      // Keep the poster and the link to the full player if autoplay is blocked.
+      void video.play().catch(() => {});
+    };
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        visible = entry.intersectionRatio >= 0.25;
+        sync();
+      },
+      { threshold: 0.25 }
+    );
+    observer.observe(video);
+    motion.addEventListener('change', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      observer.disconnect();
+      motion.removeEventListener('change', sync);
+      document.removeEventListener('visibilitychange', sync);
+      video.pause();
+    };
+  }, [src]);
+
+  return (
+    <video
+      ref={player}
+      muted
+      playsInline
+      loop
+      preload="none"
+      src={src}
+      poster={poster}
+      aria-hidden="true"
+    />
+  );
+}
+
 export function FeatureExplorer({
   diagrams,
   copy,
@@ -105,6 +153,7 @@ export function FeatureExplorer({
 }) {
   const { title, previous, next } = copy;
   const dialog = useRef<HTMLDialogElement>(null);
+  const [selected, setSelected] = useState<Tool>(tools[0]);
   const [index, setIndex] = useState<number | null>(null);
   const active = index === null ? null : tools[index];
   const { resolvedTheme } = useTheme();
@@ -138,6 +187,7 @@ export function FeatureExplorer({
           playsInline
           muted
           autoPlay
+          loop
           src={src(key, 'mp4')}
           poster={src(key)}
           aria-label={copy[key][0]}
@@ -164,8 +214,11 @@ export function FeatureExplorer({
           setIndex(tools.indexOf(key));
         }}
       >
-        <ThemedCapture base={base(key)} />
-        <Maximize2 size={17} aria-hidden="true" />
+        {selected === key && hasDemo(key) && !active ? (
+          <InlineDemo src={src(key, 'mp4')} poster={src(key)} />
+        ) : (
+          <ThemedCapture base={base(key)} />
+        )}
       </a>
     );
   }
@@ -189,6 +242,7 @@ export function FeatureExplorer({
                 type="radio"
                 defaultChecked={i === 0}
                 onChange={(event) => {
+                  setSelected(key);
                   const label = event.currentTarget.labels?.[0];
                   if (label && label.getBoundingClientRect().top < 90)
                     label.scrollIntoView({ block: 'start' });

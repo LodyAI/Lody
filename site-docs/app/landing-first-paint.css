@@ -1,4 +1,16 @@
 /* Also inlined with site-nav.css in prerendered landing pages. No external fonts. */
+/* Imported on every page, including the inlined homepage styles. */
+img {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+img,
+a:has(img),
+.tool-shot a {
+  -webkit-user-drag: none;
+}
+
 body:has(.site-frame) {
   margin: 0;
   background: #07080a;

@@ -15,7 +15,6 @@ export type LandingCopy = {
   acp: string;
   workspace: string;
   agents: string;
-  billing: string;
   devices: FeatureCopy & { alt: string };
   delegation: FeatureCopy & {
     related: string;
@@ -68,7 +67,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     acp: 'ACP agents',
     workspace: 'Adjust the homepage ripples and light rays in a Lody conversation.',
     agents: 'Bring your own subscription or API key',
-    billing: 'Lody adds no markup to token costs',
     devices: {
       alt: 'Four connected machines with CPU, memory and free disk space. Mac mini is selected at 6% CPU',
       title: 'Connect all your devices',
@@ -157,7 +155,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     acp: 'ACP Agent',
     workspace: '在 Lody 对话里调整首页的波纹速度和光束',
     agents: '沿用你的订阅或 API Key',
-    billing: 'Lody 不对 Token 加价',
     devices: {
       alt: '四台已连接机器的 CPU、内存使用率和剩余磁盘空间，已选择 CPU 使用率为 6% 的 Mac mini',
       title: '轻松连接你的所有设备',
@@ -233,7 +230,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     acp: 'ACP Agent',
     workspace: '在 Lody 對話中調整首頁的波紋速度和光束',
     agents: '沿用你的訂閱或 API 金鑰',
-    billing: 'Lody 不加收 Token 費用',
     devices: {
       alt: '四台已連線電腦的 CPU、記憶體使用率和剩餘磁碟空間，已選取 CPU 使用率為 6% 的 Mac mini',
       title: '輕鬆連接你的所有裝置',
@@ -304,7 +300,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     acp: 'ACP 対応',
     workspace: 'Lody の会話でトップページの波紋の速さと光の筋を調整',
     agents: 'お使いのサブスクリプションや API キーをそのまま利用',
-    billing: 'Lody はトークン料金に上乗せしません',
     devices: {
       alt: '接続済みの 4 台から CPU 使用率 6% の Mac mini を選択',
       title: 'すべてのデバイスを接続',
@@ -379,7 +374,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     acp: 'ACP 에이전트',
     workspace: 'Lody 대화에서 홈페이지의 물결 속도와 빛줄기를 조절하는 모습',
     agents: '기존 구독이나 API 키를 그대로 사용하세요',
-    billing: 'Lody는 토큰 요금에 수수료를 더하지 않습니다',
     devices: {
       alt: '연결된 기기 4대 중 CPU 사용률이 6%인 Mac mini 선택',
       title: '모든 기기를 간편하게 연결',
@@ -451,7 +445,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     workspace:
       'Ajusta la velocidad de las ondas y los rayos de luz de la portada desde una conversación de Lody.',
     agents: 'Usa tu suscripción o tu clave de API',
-    billing: 'Lody no añade recargos al precio de los tokens',
     devices: {
       alt: 'Cuatro equipos conectados. Se ha elegido el Mac mini con un uso de CPU del 6 %',
       title: 'Conecta todos tus dispositivos',
@@ -542,7 +535,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     workspace:
       'Réglez la vitesse des ondulations et les rayons de lumière de la page d’accueil dans une conversation Lody.',
     agents: 'Utilisez votre abonnement ou votre clé API',
-    billing: 'Lody ne majore pas le prix des tokens',
     devices: {
       alt: 'Quatre machines connectées. Le Mac mini sélectionné utilise 6 % de son processeur',
       title: 'Connectez tous vos appareils',
@@ -629,7 +621,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     acp: 'агенты ACP',
     workspace: 'Настройка скорости волн и лучей света на главной странице в чате Lody.',
     agents: 'Используйте свою подписку или API-ключ',
-    billing: 'Lody не делает наценку на токены',
     devices: {
       alt: 'Из четырёх подключённых машин выбран Mac mini с загрузкой процессора 6 %',
       title: 'Подключите все свои устройства',

@@ -22,7 +22,7 @@ const scenes = [
   ['mobile', 'site-feature-previews--mobile', 912, 584],
   ['schedule', 'workspace-schedules--list', 500, 305],
   ['mcp', 'settings-mcpofficialcatalog--gallery', 616, 442],
-  ['repositories', 'sessions-sessionprojectmemberschip--mixed', 520, 388],
+  ['repositories', 'sessions-sessionprojectmemberschip--repositories', 520, 388],
   ['switching', 'sessions-sessionforkdestinationmenu--available', 370, 350],
   ['usage', 'settings-statssettings--long-range', 720, 820],
 ];
@@ -34,7 +34,6 @@ const examples = {
     ['Post the standup summary', '发送晨会摘要', '傳送晨會摘要'],
     ['Review the latest changes', '审查最新提交', '審查最新提交'],
   ],
-  repositories: [['Shop', '商城', '商城']],
 };
 
 async function prepare(page, name, language, variant) {
@@ -54,6 +53,24 @@ async function prepare(page, name, language, variant) {
       body.replaceChildren(img);
       await img.decode();
     }, phone.toString('base64'));
+    // Frame the simulator's clipping viewport without resizing the native screen.
+    await page.addStyleTag({
+      content: `
+        [data-testid="ios-simulator-device"] > div:has(iframe) {
+          border-radius: 34px !important;
+          box-shadow: 0 0 0 5px #090a0c, 0 0 0 6px #a1a7af,
+                      0 0 0 7px #454950, 0 4px 12px 5px #0004;
+        }
+        [data-testid="ios-simulator-device"] > div:has(iframe)::after {
+          content: '';
+          position: absolute;
+          inset: 9px 36% auto;
+          height: 17px;
+          border-radius: 12px;
+          background: black;
+        }
+      `,
+    });
   }
   if (name === 'repositories') await page.getByText('acme/api').first().waitFor();
   if (name === 'switching')

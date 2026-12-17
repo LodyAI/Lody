@@ -480,7 +480,6 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
         <div className="landing-story">
           <section className="landing-agents">
             <h2>{t.agents}</h2>
-            <p>{t.billing}</p>
             <ul>
               {LANDING_AGENTS.map((agent) => (
                 <li key={agent.id}>
