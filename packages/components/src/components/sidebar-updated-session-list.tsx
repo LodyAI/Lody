@@ -84,8 +84,7 @@ import {
 } from '../style/theme-scale.stylex';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
   GitHubOwnerIcon,
@@ -1805,246 +1804,42 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     <ContextMenu.Root onOpenChange={setRowMenuOpen}>
       <ContextMenu.Trigger>{row}</ContextMenu.Trigger>
       <ContextMenu.Content minWidth={180}>
-        <SessionRowOpenedByMenuItems
-          opener={openedByOpener}
-          goToOpenerLabel={contextMenuLabels.goToOpenerSession}
+        <UpdatedItemRowMenuItems
+          item={item}
+          now={now}
+          openedByOpener={openedByOpener}
+          canTogglePin={canTogglePin}
+          pinSectionMenu={pinSectionMenu}
+          canSnooze={canSnooze}
+          canSettle={canSettle}
+          canMoveToFocus={canMoveToFocus}
+          canMarkUnread={canMarkUnread}
+          canRename={canRename}
+          canSetParent={canSetParent}
+          currentParentId={currentParentId}
+          canCopyUrl={canCopyUrl}
+          branchName={branchName}
+          shareMenuState={shareMenuState}
+          handlePrOpen={handlePrOpen}
+          canGoToOpener={canGoToOpener}
+          openerSessionId={openerSessionId}
+          openerRootSessionId={openerRootSessionId}
+          canArchive={canArchive}
+          contextMenuLabels={contextMenuLabels}
+          openParentPicker={openParentPicker}
+          onSelect={onSelect}
+          onTogglePin={onTogglePin}
+          onSnooze={onSnooze}
+          onBeginCustomSnooze={onBeginCustomSnooze}
+          onSettle={onSettle}
+          onMoveToFocus={onMoveToFocus}
+          onMarkUnread={onMarkUnread}
+          onBeginRename={onBeginRename}
+          onSetParentConversation={onSetParentConversation}
+          onCopyUrl={onCopyUrl}
+          onShareWithTeam={onShareWithTeam}
+          onArchive={onArchive}
         />
-        {canTogglePin ? (
-          <ContextMenu.Item
-            icon={item.isPinned ? PinOff : Pin}
-            onClick={() => {
-              onTogglePin?.(item.id, !item.isPinned);
-            }}
-          >
-            {item.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
-          </ContextMenu.Item>
-        ) : null}
-        {pinSectionMenu ? (
-          <ContextMenu.Submenu>
-            <ContextMenu.SubmenuTrigger icon={FolderInput}>
-              {pinSectionMenu.labels.moveToSection}
-            </ContextMenu.SubmenuTrigger>
-            <ContextMenu.SubmenuContent xstyle={themeStyles.glyph3}>
-              {pinSectionMenu.sections.map((section) => (
-                <ContextMenu.Item
-                  key={section.id ?? DEFAULT_PIN_SECTION_KEY}
-                  disabled={section.id === pinSectionMenu.currentSectionId}
-                  onClick={() => pinSectionMenu.onMove(item.id, section.id)}
-                >
-                  {section.name}
-                </ContextMenu.Item>
-              ))}
-              <ContextMenu.Separator />
-              <ContextMenu.Item icon={FolderPlus} onClick={() => pinSectionMenu.onCreate(item.id)}>
-                {pinSectionMenu.labels.newSection}
-              </ContextMenu.Item>
-            </ContextMenu.SubmenuContent>
-          </ContextMenu.Submenu>
-        ) : null}
-        {canSnooze ? (
-          <ContextMenu.Submenu>
-            <ContextMenu.SubmenuTrigger icon={AlarmClock}>
-              {contextMenuLabels.snooze}
-            </ContextMenu.SubmenuTrigger>
-            <ContextMenu.SubmenuContent xstyle={themeStyles.glyph4}>
-              {buildSnoozePresets(now).map((preset) => {
-                const label =
-                  preset.id === 'oneHour'
-                    ? contextMenuLabels.snoozeOneHour
-                    : preset.id === 'laterToday'
-                      ? contextMenuLabels.snoozeLaterToday
-                      : preset.id === 'tomorrowMorning'
-                        ? contextMenuLabels.snoozeTomorrowMorning
-                        : contextMenuLabels.snoozeNextWeek;
-                return (
-                  <ContextMenu.Item
-                    key={preset.id}
-                    onClick={() => onSnooze?.(item.id, preset.timestamp)}
-                  >
-                    <span {...stylex.props(themeStyles.row3)}>
-                      <span>{label}</span>
-                      <span {...stylex.props(themeStyles.hint2)}>{preset.countdown}</span>
-                    </span>
-                  </ContextMenu.Item>
-                );
-              })}
-              <ContextMenu.Separator />
-              <ContextMenu.Item
-                icon={Timer}
-                onClick={() => onBeginCustomSnooze?.(item.id, item.title)}
-              >
-                {contextMenuLabels.snoozeCustom}
-              </ContextMenu.Item>
-            </ContextMenu.SubmenuContent>
-          </ContextMenu.Submenu>
-        ) : null}
-        {canSettle ? (
-          <ContextMenu.Item icon={CheckCircle2} onClick={() => onSettle?.(item.id)}>
-            {contextMenuLabels.settle}
-          </ContextMenu.Item>
-        ) : null}
-        {canMoveToFocus ? (
-          <ContextMenu.Item icon={ArrowUpCircle} onClick={() => onMoveToFocus?.(item.id)}>
-            {contextMenuLabels.moveToFocus}
-          </ContextMenu.Item>
-        ) : null}
-        {canMarkUnread ? (
-          <ContextMenu.Item
-            icon={MailOpen}
-            onClick={() => {
-              onMarkUnread?.(item.id);
-            }}
-          >
-            {contextMenuLabels.markUnread}
-          </ContextMenu.Item>
-        ) : null}
-        {canRename ? (
-          <ContextMenu.Item
-            icon={Pencil}
-            onClick={() => {
-              onBeginRename(item.id, item.title);
-            }}
-          >
-            {contextMenuLabels.rename}
-          </ContextMenu.Item>
-        ) : null}
-        {canSetParent ? (
-          <SessionRowParentMenuItems
-            hasParent={Boolean(currentParentId)}
-            onSetParent={() =>
-              openParentPicker({
-                sessionId: item.id as SessionId,
-                sessionTitle: item.title,
-                onSelectParent: onSetParentConversation
-                  ? async (id, parentId) => {
-                      await onSetParentConversation(id, parentId);
-                    }
-                  : undefined,
-              })
-            }
-            onDetachParent={() =>
-              detachSessionParentWithToast(
-                onSetParentConversation ? () => onSetParentConversation(item.id, null) : undefined
-              )
-            }
-          />
-        ) : null}
-        {(openedByOpener ||
-          canTogglePin ||
-          canSnooze ||
-          canSettle ||
-          canMoveToFocus ||
-          canMarkUnread ||
-          canRename ||
-          canSetParent) &&
-        (canCopyUrl || branchName || shareMenuState) ? (
-          <ContextMenu.Separator />
-        ) : null}
-        {canCopyUrl ? (
-          <ContextMenu.Item
-            icon={Link2}
-            onClick={() => {
-              onCopyUrl?.(item.id);
-            }}
-          >
-            {contextMenuLabels.copyUrl}
-          </ContextMenu.Item>
-        ) : null}
-        {branchName ? (
-          <ContextMenu.Item
-            icon={GitBranch}
-            onClick={() => {
-              void copyTextToClipboard(branchName).catch(() => {});
-            }}
-          >
-            {contextMenuLabels.copyBranch}
-          </ContextMenu.Item>
-        ) : null}
-        {shareMenuState ? (
-          <ContextMenu.Item
-            disabled={shareMenuState !== 'share'}
-            icon={
-              shareMenuState === 'share' ? (
-                Users
-              ) : shareMenuState === 'loading' ? (
-                <Spinner size="small" label={null} />
-              ) : (
-                LockKeyhole
-              )
-            }
-            onClick={() => {
-              onShareWithTeam?.(item.id);
-            }}
-          >
-            {shareMenuState === 'share'
-              ? contextMenuLabels.shareWithTeam
-              : shareMenuState === 'unregistered'
-                ? contextMenuLabels.registerDeviceToShare
-                : shareMenuState === 'owner-only'
-                  ? contextMenuLabels.onlyOwnerCanShare
-                  : contextMenuLabels.loadingSharing}
-          </ContextMenu.Item>
-        ) : null}
-        {(openedByOpener ||
-          canTogglePin ||
-          canSnooze ||
-          canSettle ||
-          canMoveToFocus ||
-          canMarkUnread ||
-          canRename ||
-          canSetParent ||
-          canCopyUrl ||
-          branchName ||
-          shareMenuState) &&
-        (handlePrOpen || (canGoToOpener && openerSessionId) || isElectronRenderer()) ? (
-          <ContextMenu.Separator />
-        ) : null}
-        {handlePrOpen ? (
-          <ContextMenu.Item
-            icon={GitPullRequest}
-            onClick={() => {
-              handlePrOpen();
-            }}
-          >
-            {contextMenuLabels.openPr}
-          </ContextMenu.Item>
-        ) : null}
-        <SessionRowOpenedByMenuItems
-          goToOpener={
-            canGoToOpener && openerSessionId
-              ? () => onSelect?.(openerRootSessionId ?? openerSessionId, openerSessionId)
-              : undefined
-          }
-          goToOpenerLabel={contextMenuLabels.goToOpenerSession}
-        />
-        <SessionWindowMenuItem sessionId={item.id} />
-        {(openedByOpener ||
-          canTogglePin ||
-          canSnooze ||
-          canSettle ||
-          canMoveToFocus ||
-          canMarkUnread ||
-          canRename ||
-          canSetParent ||
-          canCopyUrl ||
-          branchName ||
-          shareMenuState ||
-          handlePrOpen ||
-          (canGoToOpener && openerSessionId) ||
-          isElectronRenderer()) &&
-        canArchive ? (
-          <ContextMenu.Separator />
-        ) : null}
-        {canArchive ? (
-          <ContextMenu.Item
-            icon={Archive}
-            onClick={() => {
-              onArchive?.(item.id);
-            }}
-          >
-            {contextMenuLabels.archive}
-          </ContextMenu.Item>
-        ) : null}
       </ContextMenu.Content>
     </ContextMenu.Root>
   ) : (
@@ -2083,6 +1878,331 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
 }, updatedItemRowPropsEqual);
 
 UpdatedItemRow.displayName = 'UpdatedItemRow';
+
+/**
+ * Isolated menu-items component inside `ContextMenu.Content`. Base UI's portal
+ * only mounts children when the menu opens, so `buildSnoozePresets(now)` and
+ * both submenu trees never evaluate during ordinary row renders.
+ */
+function UpdatedItemRowMenuItems({
+  item,
+  now,
+  openedByOpener,
+  canTogglePin,
+  pinSectionMenu,
+  canSnooze,
+  canSettle,
+  canMoveToFocus,
+  canMarkUnread,
+  canRename,
+  canSetParent,
+  currentParentId,
+  canCopyUrl,
+  branchName,
+  shareMenuState,
+  handlePrOpen,
+  canGoToOpener,
+  openerSessionId,
+  openerRootSessionId,
+  canArchive,
+  contextMenuLabels,
+  openParentPicker,
+  onSelect,
+  onTogglePin,
+  onSnooze,
+  onBeginCustomSnooze,
+  onSettle,
+  onMoveToFocus,
+  onMarkUnread,
+  onBeginRename,
+  onSetParentConversation,
+  onCopyUrl,
+  onShareWithTeam,
+  onArchive,
+}: {
+  item: SidebarUpdatedItem;
+  now: Date;
+  openedByOpener: Extract<SessionRowOpenedByTreeSlot, { kind: 'opener' }> | null;
+  canTogglePin: boolean;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  canSnooze: boolean;
+  canSettle: boolean;
+  canMoveToFocus: boolean;
+  canMarkUnread: boolean;
+  canRename: boolean;
+  canSetParent: boolean;
+  currentParentId: string | null;
+  canCopyUrl: boolean;
+  branchName: string | null;
+  shareMenuState: 'share' | 'loading' | 'unregistered' | 'owner-only' | null;
+  handlePrOpen?: () => void;
+  canGoToOpener: boolean;
+  openerSessionId: string | null;
+  openerRootSessionId: string | null;
+  canArchive: boolean;
+  contextMenuLabels: SidebarUpdatedContextMenuLabels;
+  openParentPicker: ReturnType<typeof useOpenParentConversationPicker>;
+  onSelect?: (id: string, tabSessionId?: string) => void;
+  onTogglePin?: (id: string, nextPinned: boolean) => void;
+  onSnooze?: (id: string, snoozedUntil: number) => void;
+  onBeginCustomSnooze?: (id: string, title: string) => void;
+  onSettle?: (id: string) => void;
+  onMoveToFocus?: (id: string) => void;
+  onMarkUnread?: (id: string) => void;
+  onBeginRename: (id: string, currentTitle: string) => void;
+  onSetParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
+  onCopyUrl?: (id: string) => void;
+  onShareWithTeam?: (id: string) => void;
+  onArchive?: (id: string) => void;
+}) {
+  return (
+    <>
+      <SessionRowOpenedByMenuItems
+        opener={openedByOpener}
+        goToOpenerLabel={contextMenuLabels.goToOpenerSession}
+      />
+      {canTogglePin ? (
+        <ContextMenu.Item
+          icon={item.isPinned ? PinOff : Pin}
+          onClick={() => {
+            onTogglePin?.(item.id, !item.isPinned);
+          }}
+        >
+          {item.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
+        </ContextMenu.Item>
+      ) : null}
+      {pinSectionMenu ? (
+        <ContextMenu.Submenu>
+          <ContextMenu.SubmenuTrigger icon={FolderInput}>
+            {pinSectionMenu.labels.moveToSection}
+          </ContextMenu.SubmenuTrigger>
+          <ContextMenu.SubmenuContent xstyle={themeStyles.glyph3}>
+            {pinSectionMenu.sections.map((section) => (
+              <ContextMenu.Item
+                key={section.id ?? DEFAULT_PIN_SECTION_KEY}
+                disabled={section.id === pinSectionMenu.currentSectionId}
+                onClick={() => pinSectionMenu.onMove(item.id, section.id)}
+              >
+                {section.name}
+              </ContextMenu.Item>
+            ))}
+            <ContextMenu.Separator />
+            <ContextMenu.Item icon={FolderPlus} onClick={() => pinSectionMenu.onCreate(item.id)}>
+              {pinSectionMenu.labels.newSection}
+            </ContextMenu.Item>
+          </ContextMenu.SubmenuContent>
+        </ContextMenu.Submenu>
+      ) : null}
+      {canSnooze ? (
+        <ContextMenu.Submenu>
+          <ContextMenu.SubmenuTrigger icon={AlarmClock}>
+            {contextMenuLabels.snooze}
+          </ContextMenu.SubmenuTrigger>
+          <ContextMenu.SubmenuContent xstyle={themeStyles.glyph4}>
+            {buildSnoozePresets(now).map((preset) => {
+              const label =
+                preset.id === 'oneHour'
+                  ? contextMenuLabels.snoozeOneHour
+                  : preset.id === 'laterToday'
+                    ? contextMenuLabels.snoozeLaterToday
+                    : preset.id === 'tomorrowMorning'
+                      ? contextMenuLabels.snoozeTomorrowMorning
+                      : contextMenuLabels.snoozeNextWeek;
+              return (
+                <ContextMenu.Item
+                  key={preset.id}
+                  onClick={() => onSnooze?.(item.id, preset.timestamp)}
+                >
+                  <span {...stylex.props(themeStyles.row3)}>
+                    <span>{label}</span>
+                    <span {...stylex.props(themeStyles.hint2)}>{preset.countdown}</span>
+                  </span>
+                </ContextMenu.Item>
+              );
+            })}
+            <ContextMenu.Separator />
+            <ContextMenu.Item
+              icon={Timer}
+              onClick={() => onBeginCustomSnooze?.(item.id, item.title)}
+            >
+              {contextMenuLabels.snoozeCustom}
+            </ContextMenu.Item>
+          </ContextMenu.SubmenuContent>
+        </ContextMenu.Submenu>
+      ) : null}
+      {canSettle ? (
+        <ContextMenu.Item icon={CheckCircle2} onClick={() => onSettle?.(item.id)}>
+          {contextMenuLabels.settle}
+        </ContextMenu.Item>
+      ) : null}
+      {canMoveToFocus ? (
+        <ContextMenu.Item icon={ArrowUpCircle} onClick={() => onMoveToFocus?.(item.id)}>
+          {contextMenuLabels.moveToFocus}
+        </ContextMenu.Item>
+      ) : null}
+      {canMarkUnread ? (
+        <ContextMenu.Item
+          icon={MailOpen}
+          onClick={() => {
+            onMarkUnread?.(item.id);
+          }}
+        >
+          {contextMenuLabels.markUnread}
+        </ContextMenu.Item>
+      ) : null}
+      {canRename ? (
+        <ContextMenu.Item
+          icon={Pencil}
+          onClick={() => {
+            onBeginRename(item.id, item.title);
+          }}
+        >
+          {contextMenuLabels.rename}
+        </ContextMenu.Item>
+      ) : null}
+      {canSetParent ? (
+        <SessionRowParentMenuItems
+          hasParent={Boolean(currentParentId)}
+          onSetParent={() =>
+            openParentPicker({
+              sessionId: item.id as SessionId,
+              sessionTitle: item.title,
+              onSelectParent: onSetParentConversation
+                ? async (id, parentId) => {
+                    await onSetParentConversation(id, parentId);
+                  }
+                : undefined,
+            })
+          }
+          onDetachParent={() =>
+            detachSessionParentWithToast(
+              onSetParentConversation ? () => onSetParentConversation(item.id, null) : undefined
+            )
+          }
+        />
+      ) : null}
+      {(openedByOpener ||
+        canTogglePin ||
+        canSnooze ||
+        canSettle ||
+        canMoveToFocus ||
+        canMarkUnread ||
+        canRename ||
+        canSetParent) &&
+      (canCopyUrl || branchName || shareMenuState) ? (
+        <ContextMenu.Separator />
+      ) : null}
+      {canCopyUrl ? (
+        <ContextMenu.Item
+          icon={Link2}
+          onClick={() => {
+            onCopyUrl?.(item.id);
+          }}
+        >
+          {contextMenuLabels.copyUrl}
+        </ContextMenu.Item>
+      ) : null}
+      {branchName ? (
+        <ContextMenu.Item
+          icon={GitBranch}
+          onClick={() => {
+            void copyTextToClipboard(branchName).catch(() => {});
+          }}
+        >
+          {contextMenuLabels.copyBranch}
+        </ContextMenu.Item>
+      ) : null}
+      {shareMenuState ? (
+        <ContextMenu.Item
+          disabled={shareMenuState !== 'share'}
+          icon={
+            shareMenuState === 'share' ? (
+              Users
+            ) : shareMenuState === 'loading' ? (
+              <Spinner size="small" label={null} />
+            ) : (
+              LockKeyhole
+            )
+          }
+          onClick={() => {
+            onShareWithTeam?.(item.id);
+          }}
+        >
+          {shareMenuState === 'share'
+            ? contextMenuLabels.shareWithTeam
+            : shareMenuState === 'unregistered'
+              ? contextMenuLabels.registerDeviceToShare
+              : shareMenuState === 'owner-only'
+                ? contextMenuLabels.onlyOwnerCanShare
+                : contextMenuLabels.loadingSharing}
+        </ContextMenu.Item>
+      ) : null}
+      {(openedByOpener ||
+        canTogglePin ||
+        canSnooze ||
+        canSettle ||
+        canMoveToFocus ||
+        canMarkUnread ||
+        canRename ||
+        canSetParent ||
+        canCopyUrl ||
+        branchName ||
+        shareMenuState) &&
+      (handlePrOpen || (canGoToOpener && openerSessionId) || isElectronRenderer()) ? (
+        <ContextMenu.Separator />
+      ) : null}
+      {handlePrOpen ? (
+        <ContextMenu.Item
+          icon={GitPullRequest}
+          onClick={() => {
+            handlePrOpen();
+          }}
+        >
+          {contextMenuLabels.openPr}
+        </ContextMenu.Item>
+      ) : null}
+      <SessionRowOpenedByMenuItems
+        goToOpener={
+          canGoToOpener && openerSessionId
+            ? () => onSelect?.(openerRootSessionId ?? openerSessionId, openerSessionId)
+            : undefined
+        }
+        goToOpenerLabel={contextMenuLabels.goToOpenerSession}
+      />
+      <SessionWindowMenuItem sessionId={item.id} />
+      {(openedByOpener ||
+        canTogglePin ||
+        canSnooze ||
+        canSettle ||
+        canMoveToFocus ||
+        canMarkUnread ||
+        canRename ||
+        canSetParent ||
+        canCopyUrl ||
+        branchName ||
+        shareMenuState ||
+        handlePrOpen ||
+        (canGoToOpener && openerSessionId) ||
+        isElectronRenderer()) &&
+      canArchive ? (
+        <ContextMenu.Separator />
+      ) : null}
+      {canArchive ? (
+        <ContextMenu.Item
+          icon={Archive}
+          onClick={() => {
+            onArchive?.(item.id);
+          }}
+        >
+          {contextMenuLabels.archive}
+        </ContextMenu.Item>
+      ) : null}
+    </>
+  );
+}
 
 const updatedStyles = stylex.create({
   swipeRoot: { borderRadius: 'var(--radius-md)' },
