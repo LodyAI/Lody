@@ -1385,8 +1385,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
    * the retained invitation qualifies, so a personal pairing identity never reads as one. */
   const retainedMember = (pairingOffer: PersonalPairingOffer) =>
     Effect.gen(function* () {
-      // No installation was ever created (e.g. a routing pin was written before identity
-      // preparation started): there is no signed request or claim to retain or corrupt.
       if (!(yield* installations.read())) return null;
       const p = yield* prepareRetained(pairingOffer);
       const saved = yield* memberOriginal(p);
@@ -1510,8 +1508,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       );
       return { state: 'committed' as const };
     });
-  /** Explicitly cancel a never-admitted pending member join on both the relay and local
-   * journal, so the user can switch to another invitation without being locked out. */
+  /** Cancel a never-admitted member join on the relay and journal to allow another invitation. */
   const cancelMember = (pairingOffer: PersonalPairingOffer, expectedRequestId?: string) =>
     Effect.gen(function* () {
       const found = yield* retainedMember(pairingOffer);
@@ -1565,7 +1562,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       requestId: string,
       recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
     ) => run(claimMember(pairingOffer, requestId, recoveryAnchor)),
-    /** Explicitly cancel a pre-CAS pending member join on the relay and local journal. */
     cancelMember: (pairingOffer: PersonalPairingOffer, expectedRequestId?: string) =>
       run(cancelMember(pairingOffer, expectedRequestId)),
     /** The retained invitation behind an identity offer, or null for a personal pairing. */

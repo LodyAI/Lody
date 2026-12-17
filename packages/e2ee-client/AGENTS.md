@@ -109,6 +109,7 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   only `cancelled` writes the terminal receipt that settles it. The old credential is
   pinned to that membership, so the new one gets a replacement identity, activated only
   after its own verified admission. An admitted or still-live join keeps refusing.
+  Its applicant may cancel it only before admission.
 - Automatic pairing approval signs only the ticked workspaces of a request the host
   verified under the entered 128-bit code; the relay never carries that code, and a
   wrong code ends nothing. Under an approver-shown code, scanning

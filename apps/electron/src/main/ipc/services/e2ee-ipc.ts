@@ -928,7 +928,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const cloud = await desktopE2eeCloudClient()
     let pending: Awaited<
       ReturnType<
-        Owner['bootstrap']['pendingMemberJoin'] extends (...a: never[]) => Effect.Effect<infer R, unknown>
+        Owner['bootstrap']['pendingMemberJoin'] extends (
+          ...a: never[]
+        ) => Effect.Effect<infer R, unknown>
           ? () => Promise<R>
           : never
       >

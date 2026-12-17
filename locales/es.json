@@ -7519,6 +7519,8 @@
   "e2ee.create.storageWeb": "Este navegador no puede guardar las claves de cifrado (puede estar en modo privado o con almacenamiento restringido). Sal del modo privado, permite el almacenamiento o usa la app de escritorio.",
   "e2ee.team.error.storageWeb": "Este navegador no puede guardar el acceso cifrado (puede estar en modo privado o con almacenamiento restringido). Tu invitación sigue intacta: sal del modo privado, permite el almacenamiento o usa la app de escritorio.",
   "e2ee.team.alreadyMember": "Ya eres miembro de este espacio de trabajo.",
+  "e2ee.team.previousJoinPending": "Este dispositivo ya tiene una solicitud pendiente para unirse a este espacio de trabajo con otra invitación.",
+  "e2ee.team.cancelPreviousJoin": "Cancelar esa solicitud y usar esta invitación",
   "e2ee.team.inviteExpired": "Esta invitación ha caducado o fue revocada. Pide a un administrador que envíe una nueva.",
   "e2ee.team.pinMismatch": "Esta invitación no coincide con el registro de seguridad del espacio. Pide a un administrador que envíe una nueva.",
   "e2ee.pairing.cameraDenied": "Se denegó el permiso de cámara. Permite el acceso en los ajustes del navegador o del sistema, o escribe o pega el código de emparejamiento de 28 caracteres.",

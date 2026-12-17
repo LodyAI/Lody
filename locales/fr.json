@@ -7519,6 +7519,8 @@
   "e2ee.create.storageWeb": "Ce navigateur ne peut pas enregistrer les clés de chiffrement (navigation privée ou stockage restreint). Quittez la navigation privée, autorisez le stockage ou utilisez l'application de bureau.",
   "e2ee.team.error.storageWeb": "Ce navigateur ne peut pas enregistrer l'accès chiffré (navigation privée ou stockage restreint). Votre invitation reste intacte : quittez la navigation privée, autorisez le stockage ou utilisez l'application de bureau.",
   "e2ee.team.alreadyMember": "Vous êtes déjà membre de cet espace de travail.",
+  "e2ee.team.previousJoinPending": "Cet appareil a déjà une demande en attente pour rejoindre cet espace de travail via une autre invitation.",
+  "e2ee.team.cancelPreviousJoin": "Annuler cette demande et utiliser cette invitation",
   "e2ee.team.inviteExpired": "Cette invitation a expiré ou a été révoquée. Demandez à un administrateur d'en envoyer une nouvelle.",
   "e2ee.team.pinMismatch": "Cette invitation ne correspond pas à l'enregistrement de sécurité de l'espace. Demandez à un administrateur d'en envoyer une nouvelle.",
   "e2ee.pairing.cameraDenied": "L'accès à la caméra a été refusé. Autorisez-la dans les réglages du navigateur ou du système, ou saisissez ou collez le code d'association de 28 caractères.",

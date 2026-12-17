@@ -617,7 +617,6 @@ export function personalEntry(options: PersonalEntryOptions) {
       const pending = await runtime.pendingMemberJoin!(invitation.workspaceId);
       check(accountId);
       if (!pending?.requestId) {
-        // Orphan pin saved before any local installation/claim original was created.
         await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
         check(accountId);
         return;
@@ -631,12 +630,8 @@ export function personalEntry(options: PersonalEntryOptions) {
       if (ended) await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
       check(accountId);
     };
-    /**
-     * A new invitation can reach a member who was already removed from the workspace before
-     * this browser reopened it. Open a temporary reader and refresh against the verified
-     * ledger/relay so `lose()` retires the stale ready pin on confirmed access loss; if
-     * still active, report `already_member`.
-     */
+    /** A new invitation can reach an already removed member: a temporary reader refreshes
+     * so `lose()` retires the stale ready pin on confirmed loss; else `already_member`. */
     const settleRemovedMemberPin = async (workspaceId: string) => {
       observe();
       const accountId = await execute(resolveAccount());

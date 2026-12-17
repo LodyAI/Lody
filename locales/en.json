@@ -7747,6 +7747,8 @@
   "e2ee.create.storageWeb": "This browser cannot save encryption keys (it may be in private mode or storage is restricted). Exit private mode, allow site storage, or use the desktop app.",
   "e2ee.team.error.storageWeb": "This browser cannot save encryption access (it may be in private mode or storage is restricted). Your invitation is still intact—exit private mode, allow site storage, or use the desktop app.",
   "e2ee.team.alreadyMember": "You are already a member of this workspace.",
+  "e2ee.team.previousJoinPending": "This device already has a pending request to join this workspace from another invitation.",
+  "e2ee.team.cancelPreviousJoin": "Cancel that request and use this invitation",
   "e2ee.team.inviteExpired": "This invitation has expired or been revoked. Ask an admin to send a new invitation.",
   "e2ee.team.pinMismatch": "This invitation does not match the workspace's security record. Ask an admin to send a new invitation.",
   "e2ee.pairing.cameraDenied": "Camera permission was denied. Allow camera access in your browser or system settings, or type or paste the 28-character pairing code instead.",
