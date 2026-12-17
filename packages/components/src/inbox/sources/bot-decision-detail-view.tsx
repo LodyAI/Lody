@@ -14,7 +14,9 @@ import { BotDecisionOptionsList } from '@/components/bot/bot-action-bar';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 
+const NARROW = '@media (max-width: 599px), (max-height: 479px)';
 const FIELD_FOCUS_RING = `inset 0 0 0 ${field.ringWidth} ${field.ring}`;
+const COMPOSER_MAX_HEIGHT = 160;
 
 const styles = stylex.create({
   root: {
@@ -31,14 +33,13 @@ const styles = stylex.create({
     overflowY: 'auto',
     display: 'flex',
     flexDirection: 'column',
-    gap: space[3],
-    paddingBlock: 14,
-    paddingInline: space[4],
+    gap: space[4],
+    paddingBlock: space[4],
+    paddingInline: { default: space[6], [NARROW]: space[3] },
   },
   quoteBox: {
     boxSizing: 'border-box',
-    maxHeight: 152,
-    overflowY: 'auto',
+    flexShrink: 0,
     paddingInlineStart: space[3],
     borderInlineStartWidth: 2,
     borderInlineStartStyle: 'solid',
@@ -52,8 +53,8 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[1.5],
     paddingTop: space[3],
-    paddingBottom: 10,
-    paddingInline: space[4],
+    paddingBottom: space[3],
+    paddingInline: { default: space[6], [NARROW]: space[3] },
     borderTopWidth: 1,
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
@@ -85,7 +86,7 @@ const styles = stylex.create({
     flex: 1,
     minWidth: 0,
     minHeight: 28,
-    maxHeight: 96,
+    maxHeight: COMPOSER_MAX_HEIGHT,
     paddingBlock: 4,
     paddingInline: 0,
     color: colors.label,
@@ -166,7 +167,7 @@ export function ActiveBotDecisionDetailView({
     if (!el) return;
     el.style.height = 'auto';
     if (el.scrollHeight > 0) {
-      el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
+      el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT)}px`;
     }
   }, [draft, itemKey]);
 

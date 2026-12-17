@@ -28,7 +28,7 @@ import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
+import { WINDOW_DRAG_EXEMPT_CLASS, WindowDragStrip } from '@/ui/window-drag-region';
 import { useOptionalInbox } from './inbox-context';
 import { filterInboxItems } from './model';
 import type {
@@ -58,6 +58,12 @@ const WARNING_FILM = `color-mix(in oklab, transparent, ${colors.warning} 14%)`;
 const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 13%)`;
 const DANGER_FILM = `color-mix(in oklab, transparent, ${colors.destructive} 14%)`;
 const SUCCESS_FILM = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
+const DETAIL_BACKDROP = `color-mix(in oklab, ${colors.overlay} 36%, transparent)`;
+
+const backdropFade = stylex.keyframes({
+  '0%': { opacity: 0 },
+  '100%': { opacity: 1 },
+});
 
 const islandPop = stylex.keyframes({
   '0%': { opacity: 0, transform: 'translateY(-8px) scale(0.92)' },
@@ -107,6 +113,37 @@ const styles = stylex.create({
       [NARROW]: 'max(8px, env(safe-area-inset-bottom, 0px))',
     },
     pointerEvents: 'none',
+  },
+  anchorOverlayExpanded: {
+    top: 0,
+    bottom: 0,
+    paddingTop: {
+      default: 52,
+      [NARROW]: 'calc(52px + env(safe-area-inset-top, 0px))',
+    },
+    paddingLeft: {
+      default: space[6],
+      [NARROW]: 'max(8px, env(safe-area-inset-left, 0px))',
+    },
+    paddingRight: {
+      default: space[6],
+      [NARROW]: 'max(8px, env(safe-area-inset-right, 0px))',
+    },
+    paddingBottom: {
+      default: space[6],
+      [NARROW]: 'max(12px, env(safe-area-inset-bottom, 0px))',
+    },
+  },
+  detailBackdrop: {
+    position: 'fixed',
+    inset: 0,
+    minHeight: '100dvh',
+    zIndex: 44,
+    backgroundColor: DETAIL_BACKDROP,
+    pointerEvents: 'auto',
+    animationName: { default: backdropFade, [REDUCED_MOTION]: 'none' },
+    animationDuration: duration.fast,
+    animationTimingFunction: ease.standard,
   },
 
   capsule: {
@@ -178,7 +215,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: 4,
-    width: 'min(480px, 100%)',
+    width: 'min(520px, 100%)',
     minWidth: 0,
     paddingBlock: 6,
     paddingInline: 8,
@@ -338,11 +375,8 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     display: 'flex',
     flexDirection: 'column',
-    width: 'min(560px, 100%)',
-    maxHeight: {
-      default: 'min(74vh, 640px)',
-      [NARROW]: 'min(74dvh, 100%, 640px)',
-    },
+    width: 'min(700px, 100%)',
+    maxHeight: 'min(100%, 900px)',
     overflow: 'hidden',
     minWidth: 0,
     borderRadius: 18,
@@ -355,6 +389,9 @@ const styles = stylex.create({
     animationDuration: '300ms',
     animationTimingFunction: SPRING,
   },
+  panelDetail: {
+    width: 'min(780px, 100%)',
+  },
   header: {
     flexShrink: 0,
     display: 'flex',
@@ -362,8 +399,8 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[2],
     minWidth: 0,
-    paddingBlock: 11,
-    paddingInline: { default: space[4], [NARROW]: space[3] },
+    paddingBlock: space[3],
+    paddingInline: { default: space[6], [NARROW]: space[3] },
     borderBottomWidth: 1,
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -420,7 +457,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 4,
     paddingBlock: 8,
-    paddingInline: { default: space[4], [NARROW]: space[3] },
+    paddingInline: { default: space[6], [NARROW]: space[3] },
     borderBottomWidth: 1,
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -474,8 +511,8 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
-    paddingBlock: space[3],
-    paddingInline: { default: space[4], [NARROW]: space[3] },
+    paddingBlock: space[4],
+    paddingInline: { default: space[6], [NARROW]: space[3] },
   },
   detailBody: {
     flex: 1,
@@ -913,7 +950,10 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && rootRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest('[data-base-ui-portal], [role="menu"]')) {
+      if (
+        target instanceof Element &&
+        target.closest('[data-base-ui-portal], [role="menu"], [data-window-drag-strip]')
+      ) {
         return;
       }
       close();
@@ -1130,98 +1170,114 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
       focusItem(detailItems[idx]?.id ?? null);
     };
     return (
-      <div ref={rootRef} {...stylex.props(styles.anchorOverlay)} data-global-inbox-anchor="">
+      <>
         <div
-          role="dialog"
-          aria-label={focusedItem.detailTitle || focusedItem.title}
-          data-global-inbox-panel="detail"
-          className={cn(stylex.props(styles.panel).className, WINDOW_DRAG_EXEMPT_CLASS)}
+          aria-hidden="true"
+          data-global-inbox-backdrop=""
+          {...stylex.props(styles.detailBackdrop)}
         >
-          <div {...stylex.props(styles.header)}>
-            <div {...stylex.props(styles.headerLeft)}>
-              <Button
-                icon
-                size="small"
-                variant="ghost"
-                onClick={() => focusItem(null)}
-                title={t('inbox.detail.backToList', 'Back to Inbox')}
-                aria-label={t('inbox.detail.backToList', 'Back to Inbox')}
-                data-global-inbox-back=""
-              >
-                <ArrowLeft size={15} aria-hidden="true" />
-              </Button>
-              <RowVisual visual={focusedItem.visual} />
-              <div {...stylex.props(styles.headerDetailMeta)}>
-                <span {...stylex.props(styles.headerDetailEyebrow)}>
-                  {canCycleDetail
-                    ? `${focusedItem.detailEyebrow || focusedItem.eyebrow} · ${focusedDetailIndex + 1} / ${detailItems.length}`
-                    : focusedItem.detailEyebrow || focusedItem.eyebrow}
-                </span>
-                <span {...stylex.props(styles.headerDetailTitle)}>
-                  {focusedItem.detailTitle || focusedItem.title}
-                </span>
+          <WindowDragStrip />
+        </div>
+        <div
+          ref={rootRef}
+          {...stylex.props(styles.anchorOverlay, styles.anchorOverlayExpanded)}
+          data-global-inbox-anchor=""
+        >
+          <div
+            role="dialog"
+            aria-label={focusedItem.detailTitle || focusedItem.title}
+            data-global-inbox-panel="detail"
+            className={cn(
+              stylex.props(styles.panel, styles.panelDetail).className,
+              WINDOW_DRAG_EXEMPT_CLASS
+            )}
+          >
+            <div {...stylex.props(styles.header)}>
+              <div {...stylex.props(styles.headerLeft)}>
+                <Button
+                  icon
+                  size="small"
+                  variant="ghost"
+                  onClick={() => focusItem(null)}
+                  title={t('inbox.detail.backToList', 'Back to Inbox')}
+                  aria-label={t('inbox.detail.backToList', 'Back to Inbox')}
+                  data-global-inbox-back=""
+                >
+                  <ArrowLeft size={15} aria-hidden="true" />
+                </Button>
+                <RowVisual visual={focusedItem.visual} />
+                <div {...stylex.props(styles.headerDetailMeta)}>
+                  <span {...stylex.props(styles.headerDetailEyebrow)}>
+                    {canCycleDetail
+                      ? `${focusedItem.detailEyebrow || focusedItem.eyebrow} · ${focusedDetailIndex + 1} / ${detailItems.length}`
+                      : focusedItem.detailEyebrow || focusedItem.eyebrow}
+                  </span>
+                  <span {...stylex.props(styles.headerDetailTitle)}>
+                    {focusedItem.detailTitle || focusedItem.title}
+                  </span>
+                </div>
+              </div>
+
+              <div {...stylex.props(styles.headerRight)}>
+                {focusedItem.onOpen ? (
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    onClick={() => {
+                      close();
+                      focusedItem.onOpen?.();
+                    }}
+                  >
+                    <CornerDownRight size={13} aria-hidden="true" />
+                    {focusedItem.openLabel || t('inbox.detail.openSource', 'Open')}
+                  </Button>
+                ) : null}
+                {canCycleDetail ? (
+                  <>
+                    <Button
+                      icon
+                      size="small"
+                      variant="ghost"
+                      onClick={goPrevDetail}
+                      title={t('bot.needsYouIsland.prev', 'Previous')}
+                      aria-label={t('bot.needsYouIsland.prev', 'Previous')}
+                    >
+                      <ChevronLeft size={15} aria-hidden="true" />
+                    </Button>
+                    <Button
+                      icon
+                      size="small"
+                      variant="ghost"
+                      onClick={goNextDetail}
+                      title={t('bot.needsYouIsland.next', 'Next')}
+                      aria-label={t('bot.needsYouIsland.next', 'Next')}
+                    >
+                      <ChevronRight size={15} aria-hidden="true" />
+                    </Button>
+                  </>
+                ) : null}
+                <Button
+                  icon
+                  size="small"
+                  variant="ghost"
+                  onClick={close}
+                  title={t('common.close', 'Close')}
+                  aria-label={t('common.close', 'Close')}
+                >
+                  <X size={15} aria-hidden="true" />
+                </Button>
               </div>
             </div>
 
-            <div {...stylex.props(styles.headerRight)}>
-              {focusedItem.onOpen ? (
-                <Button
-                  size="small"
-                  variant="ghost"
-                  onClick={() => {
-                    close();
-                    focusedItem.onOpen?.();
-                  }}
-                >
-                  <CornerDownRight size={13} aria-hidden="true" />
-                  {focusedItem.openLabel || t('inbox.detail.openSource', 'Open')}
-                </Button>
-              ) : null}
-              {canCycleDetail ? (
-                <>
-                  <Button
-                    icon
-                    size="small"
-                    variant="ghost"
-                    onClick={goPrevDetail}
-                    title={t('bot.needsYouIsland.prev', 'Previous')}
-                    aria-label={t('bot.needsYouIsland.prev', 'Previous')}
-                  >
-                    <ChevronLeft size={15} aria-hidden="true" />
-                  </Button>
-                  <Button
-                    icon
-                    size="small"
-                    variant="ghost"
-                    onClick={goNextDetail}
-                    title={t('bot.needsYouIsland.next', 'Next')}
-                    aria-label={t('bot.needsYouIsland.next', 'Next')}
-                  >
-                    <ChevronRight size={15} aria-hidden="true" />
-                  </Button>
-                </>
-              ) : null}
-              <Button
-                icon
-                size="small"
-                variant="ghost"
-                onClick={close}
-                title={t('common.close', 'Close')}
-                aria-label={t('common.close', 'Close')}
-              >
-                <X size={15} aria-hidden="true" />
-              </Button>
+            <div {...stylex.props(styles.detailBody)}>
+              {focusedItem.renderDetail({
+                close,
+                backToList: () => focusItem(null),
+              })}
             </div>
           </div>
-
-          <div {...stylex.props(styles.detailBody)}>
-            {focusedItem.renderDetail({
-              close,
-              backToList: () => focusItem(null),
-            })}
-          </div>
         </div>
-      </div>
+      </>
     );
   }
 
@@ -1257,7 +1313,11 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
     activeFilter === 'all' && visibleActionItems.length > 0 && visibleNoticeItems.length > 0;
 
   return (
-    <div ref={rootRef} {...stylex.props(styles.anchorOverlay)} data-global-inbox-anchor="">
+    <div
+      ref={rootRef}
+      {...stylex.props(styles.anchorOverlay, styles.anchorOverlayExpanded)}
+      data-global-inbox-anchor=""
+    >
       <div
         role="dialog"
         aria-label={t('inbox.title', 'Inbox')}
