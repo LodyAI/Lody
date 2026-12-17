@@ -471,6 +471,88 @@ fn projects_sessions_nullable_fields_prs_and_incremental_deltas_match_golden_con
     );
 }
 
+/// GitHub merge queue (`m = 'q'`): only an open PR is queued. A merged/closed lifecycle or a
+/// draft drops the stale mark, and `status` never carries a queued value so older apps that
+/// ignore unknown merge codes still show Open.
+#[test]
+fn merge_queue_mark_reaches_apps_only_for_open_pull_requests() {
+    let url = |n: u64| format!("https://github.com/LodyAI/Lody/pull/{n}");
+    let mut meta_rows = vec![
+        row(json!(["e", "session-s1"]), json!(true)),
+        row(json!(["m", "session-s1", "id"]), json!("s1")),
+        row(json!(["m", "session-s1", "title"]), json!("Queue")),
+        row(json!(["m", "session-s1", "machineId"]), json!("m1")),
+        row(
+            json!(["m", "session-s1", "createdAt"]),
+            json!("2026-12-01T10:00:00.000Z"),
+        ),
+        row(
+            json!(["m", "session-s1", "pullRequests"]),
+            json!([
+                { "url": url(1), "status": "open" },
+                { "url": url(2), "status": "open" },
+                { "url": url(3), "status": "merged" },
+                { "url": url(4), "status": "draft" },
+                { "url": url(5), "status": "open" },
+                { "url": url(6), "status": "open" }
+            ]),
+        ),
+        row(
+            json!(["m", "session-s1", "pullRequestState"]),
+            json!({
+                url(1): { "s": "s", "m": "q" },
+                url(2): { "s": "s", "m": "q" },
+                url(3): { "m": "q" },
+                url(4): { "m": "q" },
+                url(5): { "m": "c" },
+                url(6): { "m": "z" }
+            }),
+        ),
+    ];
+    // PR 2's association still says open, but the machine lifecycle register says closed.
+    meta_rows.push(row(
+        json!([
+            "m",
+            "session-s1",
+            "prLifecycle:machine:https://github.com/lodyai/lody/pull/2"
+        ]),
+        json!({ "s": "closed", "u": 10 }),
+    ));
+
+    let cat = merge_workspace_catalog(
+        &meta_rows,
+        &BTreeMap::new(),
+        &[],
+        &[],
+        &CatalogLabels::default(),
+    );
+    let prs = serde_json::to_value(&cat.sessions[0].pull_requests).expect("serialize PRs");
+    let wire: Vec<(Value, Value, Value)> = prs
+        .as_array()
+        .expect("PR array")
+        .iter()
+        .map(|pr| {
+            (
+                pr["number"].clone(),
+                pr["status"].clone(),
+                pr["merge"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wire,
+        vec![
+            (json!(1), json!("open"), json!("q")),
+            (json!(2), json!("closed"), Value::Null),
+            (json!(3), json!("merged"), Value::Null),
+            (json!(4), json!("draft"), Value::Null),
+            (json!(5), json!("open"), json!("c")),
+            (json!(6), json!("open"), Value::Null),
+        ]
+    );
+    assert_eq!(prs[0]["ci"], json!("s"));
+}
+
 #[test]
 fn project_rows_preserves_smoke_default_labels() {
     let meta_rows = vec![

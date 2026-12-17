@@ -65,6 +65,9 @@ pub struct PullRequestReference {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<String>,
+    /// GitHub merge state: `c` clean, `b` blocked, `d` conflicts, `h` behind, `u` unstable,
+    /// `q` in the merge queue. `q` is emitted only while `status` is `open`; `status` itself
+    /// never carries a queued value, so a client that ignores unknown merge codes shows Open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<String>,
 }
@@ -1420,13 +1423,17 @@ fn pull_request_references(
             .and_then(Value::as_str)
             .filter(|s| matches!(*s, "s" | "f" | "p" | "e" | "x"))
             .map(ToOwned::to_owned);
+        let status = lifecycle_status(meta, &parts.repository, parts.number)
+            .unwrap_or_else(|| raw_status.to_string());
+        // `q` (in GitHub's merge queue) only describes an open PR: a merged or closed
+        // lifecycle wins over a stale queue mark, matching `resolveSessionPullRequestDisplayStatus`.
         let merge = state_entry
             .and_then(|e| e.get("m"))
             .and_then(Value::as_str)
-            .filter(|m| matches!(*m, "c" | "b" | "d" | "h" | "u"))
+            .filter(|m| {
+                matches!(*m, "c" | "b" | "d" | "h" | "u") || (*m == "q" && status == "open")
+            })
             .map(ToOwned::to_owned);
-        let status = lifecycle_status(meta, &parts.repository, parts.number)
-            .unwrap_or_else(|| raw_status.to_string());
         refs.push(PullRequestReference {
             url: parts.url,
             repository: parts.repository,
