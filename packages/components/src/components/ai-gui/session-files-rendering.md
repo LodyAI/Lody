@@ -207,7 +207,9 @@ the extra thumbnail-load gap documented in the
 - `react-photo-view@1.2.7` is patched in root `patches/` to hard-clamp the MINIMUM
   pinch scale at `1` (no shrink-below-fit rubber band; max stays 6×). Do not replace
   this with an outer `overlayRender`/React state clamp; that fights PhotoView's touch
-  state.
+  state. The same patch cancels the open animation's timer and frames when a photo
+  unmounts; upstream leaves a 400 ms timer that fires after jsdom teardown in
+  tests as `window is not defined`.
 - One viewer, two presentations (`zoomable-image-viewer.css`): touch keeps the
   full-bleed overlay; desktop (`useIsMobile() === false`) gets a lightbox — the
   photo inset by a `transform: scale()`, a translucent + blurred mask
