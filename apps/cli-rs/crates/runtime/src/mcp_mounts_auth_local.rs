@@ -3,26 +3,15 @@ use lody_ports::{ControlPlanePort, MachineId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use zeroize::Zeroizing;
-
-#[path = "mcp_mounts_local_rpc.rs"]
-pub(crate) mod local_rpc;
 
 const MCP_AUTH_DIR_NAME: &str = "mcp-auth";
 
 /// Read-only access to the local private file store shared with the TypeScript MCP authentication service.
 pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
     fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure>;
-}
-
-/// Read-write access to the same local store, for the local `mcp/authentication` RPC.
-/// The caller verifies the requesting account before any write or removal.
-pub(crate) trait LocalMcpCredentialStore: LocalMcpCredentialResolver {
-    fn write(&self, key: &str, value: &[u8]) -> Result<(), CredentialFailure>;
-    /// Removing an absent entry succeeds.
-    fn remove(&self, key: &str) -> Result<(), CredentialFailure>;
 }
 
 pub(super) struct SystemMcpCredentialResolver<'a> {
@@ -48,45 +37,31 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
     }
 }
 
-/// Owner-only private file store without an account check; callers verify the account first.
-#[cfg_attr(
-    test,
-    allow(
-        dead_code,
-        reason = "integration tests include this module without the daemon composition"
-    )
-)]
+/// Test fixture for seeding and inspecting the shared private files without a daemon.
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the mount integration tests")]
 pub(crate) struct SystemMcpCredentialStore {
     root: PathBuf,
 }
 
-#[cfg_attr(
-    test,
-    allow(
-        dead_code,
-        reason = "integration tests include this module without the daemon composition"
-    )
-)]
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the mount integration tests")]
 impl SystemMcpCredentialStore {
-    pub(crate) fn from_data_dir(data_dir: &Path) -> Self {
+    pub(crate) fn from_data_dir(data_dir: &std::path::Path) -> Self {
         Self {
             root: data_dir.join(MCP_AUTH_DIR_NAME),
         }
     }
-}
 
-impl LocalMcpCredentialResolver for SystemMcpCredentialStore {
-    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+    pub(crate) fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
         file_vault::read(&self.root, key)
     }
-}
 
-impl LocalMcpCredentialStore for SystemMcpCredentialStore {
-    fn write(&self, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
+    pub(crate) fn write(&self, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
         file_vault::write(&self.root, key, value)
     }
 
-    fn remove(&self, key: &str) -> Result<(), CredentialFailure> {
+    pub(crate) fn remove(&self, key: &str) -> Result<(), CredentialFailure> {
         file_vault::remove(&self.root, key)
     }
 }
@@ -103,12 +78,12 @@ pub(crate) mod file_vault {
     use super::CredentialFailure;
     use sha2::{Digest, Sha256};
     use std::fs::{self, OpenOptions};
-    use std::io::{ErrorKind, Read, Write};
+    use std::io::{ErrorKind, Read};
     use std::path::{Path, PathBuf};
     use zeroize::Zeroizing;
 
     #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     const MAX_SECRET_BYTES: usize = 1024 * 1024;
 
@@ -191,7 +166,7 @@ pub(crate) mod file_vault {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     fn dir_is_empty(dir: &Path) -> Result<bool, CredentialFailure> {
         let mut entries = fs::read_dir(dir).map_err(|_| CredentialFailure::Unavailable)?;
         Ok(entries.next().is_none())
@@ -279,7 +254,11 @@ pub(crate) mod file_vault {
         Ok(true)
     }
 
+    #[cfg(test)]
     fn ensure_private_dir(dir: &Path) -> Result<(), CredentialFailure> {
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+
         let existed = stat_existing_dir(dir)?;
         if !existed {
             let mut builder = fs::DirBuilder::new();
@@ -357,7 +336,10 @@ pub(crate) mod file_vault {
         Ok(Some(raw))
     }
 
+    #[cfg(test)]
     pub(super) fn write(dir: &Path, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
+        use std::io::Write;
+
         if value.len() > MAX_SECRET_BYTES {
             return Err(CredentialFailure::Unavailable);
         }
@@ -414,6 +396,7 @@ pub(crate) mod file_vault {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn remove(dir: &Path, key: &str) -> Result<(), CredentialFailure> {
         if !validate_existing_dir(dir)? {
             return Ok(());
@@ -626,13 +609,12 @@ fn shared_refs(values: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-/// The TS `mcpConnectionIdentity` string a stored credential is bound to.
-pub(super) fn stdio_target_json(
+pub(super) fn stdio_target(
     connection: &Connection,
     command: &str,
     args: &[String],
-) -> Result<String, CredentialFailure> {
-    serde_json::to_string(&Target::Stdio {
+) -> Result<serde_json::Value, CredentialFailure> {
+    serde_json::to_value(&Target::Stdio {
         command,
         args,
         env_passthrough: connection.env_passthrough.as_deref(),
@@ -642,24 +624,14 @@ pub(super) fn stdio_target_json(
     .map_err(|_| CredentialFailure::Invalid)
 }
 
-pub(super) fn stdio_target(
-    connection: &Connection,
-    command: &str,
-    args: &[String],
-) -> Result<serde_json::Value, CredentialFailure> {
-    serde_json::from_str(&stdio_target_json(connection, command, args)?)
-        .map_err(|_| CredentialFailure::Invalid)
-}
-
-/// The TS `mcpConnectionIdentity` string a stored credential is bound to.
-pub(super) fn http_target_json(
+pub(super) fn http_target(
     connection: &Connection,
     url: &str,
-) -> Result<String, CredentialFailure> {
+) -> Result<serde_json::Value, CredentialFailure> {
     if connection.transport != "http" {
         return Err(CredentialFailure::Invalid);
     }
-    serde_json::to_string(&Target::Http {
+    serde_json::to_value(&Target::Http {
         url,
         authentication: "local",
         bearer_token: connection
@@ -669,12 +641,4 @@ pub(super) fn http_target_json(
         headers: shared_refs(&connection.headers),
     })
     .map_err(|_| CredentialFailure::Invalid)
-}
-
-pub(super) fn http_target(
-    connection: &Connection,
-    url: &str,
-) -> Result<serde_json::Value, CredentialFailure> {
-    serde_json::from_str(&http_target_json(connection, url)?)
-        .map_err(|_| CredentialFailure::Invalid)
 }

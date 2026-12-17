@@ -129,13 +129,6 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
         "local HTTP RPC must not advertise rpcSecretV2 via store: {initial_caps_entry}"
     );
     let initial_caps_clock = initial_caps_entry["c"].clone();
-    for capability in ["mcpLocalAuthentication", "mcpToolDiscovery"] {
-        assert_eq!(
-            initial_caps_entry["d"][capability],
-            json!(1),
-            "{initial_caps_entry}"
-        );
-    }
 
     // Initial HTTP list must keep providerSetup/rpcSecretV2 absent and avoid rewriting Meta.
     let (boot_list_code, boot_list_body) = send_unix_http(
@@ -239,45 +232,6 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     )
     .unwrap();
     assert_eq!(unknown_ws_code, 404);
-
-    // Local MCP credentials: same-machine RPC that fails closed without a verified account.
-    let mcp_server = json!({
-        "id": "docs-mcp", "name": "docs-mcp", "transport": "http", "createdAt": 1, "updatedAt": 1,
-        "connection": {"transport": "http", "url": "http://127.0.0.1:9/mcp", "authentication": "local"},
-    });
-    let mcp_rpc = |method: &str, extra: Value, params: Value| {
-        let mut body = json!({
-            "method": method,
-            "machineId": fixed_machine_id,
-            "workspaceId": lw_ws,
-            "params": params,
-        });
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        send_unix_http(control_sock, "POST", "/machine-rpc", tok, Some(&body)).unwrap()
-    };
-    let configure = json!({
-        "server": mcp_server,
-        "requesterUserId": "local:owner",
-        "action": "configure",
-        "authentication": {"mode": "manual", "bearerToken": "unverified-canary"},
-    });
-    let (code, body) = mcp_rpc("mcp/authentication", json!({}), configure.clone());
-    assert_eq!(code, 403, "{body}");
-    assert!(!body.contains("unverified-canary"));
-    let (code, body) = mcp_rpc(
-        "mcp/authentication",
-        json!({"ownerSessionId": "sess-agent-1"}),
-        configure,
-    );
-    assert_eq!(code, 403, "{body}");
-    let (code, body) = mcp_rpc(
-        "mcp/list-tools",
-        json!({}),
-        json!({"server": mcp_server, "requesterUserId": "local:owner"}),
-    );
-    assert_eq!(code, 403, "{body}");
 
     for bad_req in [
         json!({
